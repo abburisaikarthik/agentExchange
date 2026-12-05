@@ -171,6 +171,7 @@ impl Hub {
         )
         .await?;
         tx.commit().await?;
+        self.backfill_search().await?;
         Ok(())
     }
 

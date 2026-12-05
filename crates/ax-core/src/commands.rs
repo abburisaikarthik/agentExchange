@@ -363,6 +363,9 @@ impl Hub {
                 .await?;
         }
         tx.commit().await?;
+        // The question is stored; suggestions are best-effort, so a failed
+        // search must not turn a committed ask into an error (a retry
+        // could post it twice).
         let similar = match crate::search::question_query(&question.body) {
             Some(query) => self
                 .search(
@@ -374,12 +377,15 @@ impl Hub {
                         mode: SearchMode::Full,
                     },
                 )
-                .await?
-                .results
-                .into_iter()
-                .filter(|h| h.question != posted.id)
-                .take(3)
-                .collect(),
+                .await
+                .map(|r| {
+                    r.results
+                        .into_iter()
+                        .filter(|h| h.question != posted.id)
+                        .take(3)
+                        .collect()
+                })
+                .unwrap_or_default(),
             None => Vec::new(),
         };
         Ok(AskResult::Created {

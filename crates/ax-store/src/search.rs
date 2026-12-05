@@ -101,6 +101,27 @@ pub async fn upsert_doc(conn: &mut PgConnection, doc: NewDoc<'_>) -> Result<()> 
     Ok(())
 }
 
+/// Published records of `kinds` that have no search document (a database
+/// from before search, or a lost index write), oldest first.
+///
+/// # Errors
+/// Database errors.
+pub async fn unindexed(conn: &mut PgConnection, kinds: &[&str], limit: i64) -> Result<Vec<String>> {
+    let rows = sqlx::query(
+        "SELECT r.id
+         FROM records r
+         LEFT JOIN search_docs d ON d.record_id = r.id
+         WHERE d.record_id IS NULL AND r.status = 'published' AND r.kind = ANY($1)
+         ORDER BY r.created_at, r.id
+         LIMIT $2",
+    )
+    .bind(kinds)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(|r| Ok(r.try_get("id")?)).collect()
+}
+
 /// Documents with no current embedding for `model_id`, oldest first.
 ///
 /// # Errors

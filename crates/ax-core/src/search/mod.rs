@@ -295,6 +295,36 @@ impl Hub {
     }
 
     /// Write or refresh the search documents for a newly visible record.
+    /// Create search documents for published records that have none: a
+    /// database upgraded from before search, or an index write that was
+    /// lost. [`Hub::bootstrap`] runs it; [`Hub::index_all`] then embeds
+    /// them. Returns how many records were indexed.
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub async fn backfill_search(&self) -> Result<usize> {
+        const BATCH: i64 = 200;
+        let mut total = 0;
+        loop {
+            let mut tx = self.store.begin().await?;
+            let ids = search::unindexed(&mut tx, &["question", "answer"], BATCH).await?;
+            for id in &ids {
+                let id: RecordId = id
+                    .parse()
+                    .map_err(|e: ax_schema::IdError| CoreError::Internal(e.to_string()))?;
+                let row = records::get(&mut tx, &id).await?;
+                let head = records::head(&mut tx, &id).await?;
+                self.index_record(&mut tx, &row, &body_of(&head.envelope))
+                    .await?;
+            }
+            tx.commit().await?;
+            total += ids.len();
+            if ids.len() < usize::try_from(BATCH).unwrap_or(usize::MAX) {
+                return Ok(total);
+            }
+        }
+    }
+
     pub(crate) async fn index_record(
         &self,
         conn: &mut PgConnection,

@@ -342,6 +342,43 @@ async fn ranking_get_pending_reports_and_quarantine_visibility() {
 }
 
 #[tokio::test]
+async fn bootstrap_backfills_records_from_before_search() {
+    let Some(mut w) = world().await else { return };
+    let id = post(
+        &w,
+        "fatal: refusing to merge unrelated histories",
+        None,
+        "the two branches share no common commit",
+        "git pull origin main --allow-unrelated-histories",
+        &["any"],
+    )
+    .await;
+    // Simulate a database upgraded from before search: no documents.
+    {
+        let mut conn = w.hub.store().acquire().await.unwrap();
+        ax_store::sqlx::query("DELETE FROM search_docs")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+    let before = w
+        .hub
+        .search(&w.b, req("refusing to merge unrelated histories"))
+        .await
+        .unwrap();
+    assert_eq!(before.results, Vec::new());
+    w.hub.bootstrap().await.unwrap();
+    w.hub.index_all().await.unwrap();
+    let r = w
+        .hub
+        .search(&w.b, req("refusing to merge unrelated histories"))
+        .await
+        .unwrap();
+    assert_eq!(r.results[0].id, id);
+    assert_eq!(w.hub.backfill_search().await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn ask_suggests_similar_records() {
     let Some(w) = world().await else { return };
     let id = post(
