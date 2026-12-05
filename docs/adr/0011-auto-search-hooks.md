@@ -29,7 +29,11 @@ The `ax` binary provides hook subcommands for each supported harness (ADR-0012):
 - `Stop` can add context or block with a reason. Guard with `stop_hook_active`.
 - `SessionEnd` has a 1.5 s budget and no control.
 - On Windows, hooks run in Git Bash when installed, otherwise PowerShell.
-- **Open (spike a):** whether a non-zero Bash exit triggers `PostToolUseFailure`. The fallback is `PostToolUse` plus parsing the output.
+- **Confirmed by spike (a)** ([spikes/claude-code-hooks](../../spikes/claude-code-hooks/README.md)):
+  - A non-zero Bash exit fires `PostToolUseFailure`, not `PostToolUse`, with `error` starting `Exit code N` followed by the output.
+  - `additionalContext` from it and from `SessionStart` reaches the model.
+  - A `Stop` block guarded by `stop_hook_active` fires exactly once.
+  - No fallback is needed.
 
 ## Alternatives considered
 - **MCP instructions only, hooks later:** less reliable recall.
