@@ -428,7 +428,9 @@ async fn ask_suggests_similar_records() {
     )
     .await;
     w.hub.index_all().await.unwrap();
-    let AskResult::Created { similar, .. } = w
+    let AskResult::Created {
+        similar, notice, ..
+    } = w
         .hub
         .ask(
             &w.b,
@@ -448,5 +450,27 @@ async fn ask_suggests_similar_records() {
         panic!("expected a new question")
     };
     assert!(similar.iter().any(|h| h.id == id), "{similar:?}");
+    assert_eq!(notice, ax_core::search::UNTRUSTED_NOTICE);
     assert!(!similar.iter().any(|h| h.id == windows_only), "{similar:?}");
+}
+
+#[tokio::test]
+async fn signature_matches_count_past_the_candidate_cap() {
+    let Some(w) = world().await else { return };
+    let err = "ERESOLVE unable to resolve dependency tree: peer react@18 from react-dom@18.2.0";
+    for _ in 0..23 {
+        w.hub
+            .ask(
+                &w.a,
+                Ask {
+                    question: question(err, None, "linux"),
+                    space: None,
+                    confirm_new: true,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let r = w.hub.search(&w.a, req(err)).await.unwrap();
+    assert_eq!(r.signature_matches, 23);
 }

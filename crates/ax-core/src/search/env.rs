@@ -99,8 +99,10 @@ fn applies(query: &Env, req: &EnvRequirements) -> bool {
 /// compatible release) or `~>` (the same, in Ruby) and plain or wildcard
 /// (`3.12.x`, `3.*`) versions. `==` and `!=` are exact (missing parts count
 /// as zero) unless the version ends in a wildcard, as in PEP 440; a bare
-/// or `=` version is a prefix (`3.12` matches `3.12.8`). `None` when either side can't be
-/// parsed, so unknown syntax never hides an answer.
+/// or `=` version is a prefix (`3.12` matches `3.12.8`). Prereleases
+/// (`20.0.0-rc.1`, Python's `3.13.0rc1`) sort before their release, as in
+/// semantic versioning and PEP 440. `None` when either side can't be parsed, so unknown
+/// syntax never hides an answer.
 #[must_use]
 pub fn satisfies(version: &str, constraint: &str) -> Option<bool> {
     let have = parse_version(version)?;
@@ -123,34 +125,35 @@ pub fn satisfies(version: &str, constraint: &str) -> Option<bool> {
             "<=" => cmp(&have, &want) != Ordering::Greater,
             ">" => cmp(&have, &want) == Ordering::Greater,
             "<" => cmp(&have, &want) == Ordering::Less,
-            "==" if wildcard => prefix_eq(&have, &want),
+            "==" if wildcard => prefix_eq(&have, &want.parts),
             "==" | "===" => cmp(&have, &want) == Ordering::Equal,
-            "!=" if wildcard => !prefix_eq(&have, &want),
+            "!=" if wildcard => !prefix_eq(&have, &want.parts),
             "!=" => cmp(&have, &want) != Ordering::Equal,
             "^" => {
-                let lead = want
+                let parts = &want.parts;
+                let lead = parts
                     .iter()
                     .position(|&p| p != 0)
-                    .unwrap_or(want.len().saturating_sub(1));
+                    .unwrap_or(parts.len().saturating_sub(1));
                 cmp(&have, &want) != Ordering::Less
-                    && prefix_eq(&have, &want[..=lead.min(want.len() - 1)])
+                    && prefix_eq(&have, &parts[..=lead.min(parts.len() - 1)])
             }
             "~" => {
-                let keep = if want.len() > 1 { 2 } else { 1 };
-                cmp(&have, &want) != Ordering::Less && prefix_eq(&have, &want[..keep])
+                let keep = if want.parts.len() > 1 { 2 } else { 1 };
+                cmp(&have, &want) != Ordering::Less && prefix_eq(&have, &want.parts[..keep])
             }
             // `~=3.12` is `>=3.12, ==3.*`: the last given part may rise.
             // A single part (`~=3`) is invalid.
             "~=" => {
-                if want.len() < 2 {
+                let n = want.parts.len();
+                if n < 2 {
                     return None;
                 }
-                cmp(&have, &want) != Ordering::Less && prefix_eq(&have, &want[..want.len() - 1])
+                cmp(&have, &want) != Ordering::Less && prefix_eq(&have, &want.parts[..n - 1])
             }
-            _ if wildcard => prefix_eq(&have, &want),
             // A bare or `=` version matches every release it prefixes
-            // (`3.12` matches `3.12.8`).
-            _ => prefix_eq(&have, &want),
+            // (`3.12` matches `3.12.8`), as does a wildcard.
+            _ => prefix_eq(&have, &want.parts),
         };
         if !ok {
             return Some(false);
@@ -195,31 +198,98 @@ fn split_op(clause: &str) -> (&str, &str) {
     ("", clause)
 }
 
-fn parse_version(v: &str) -> Option<Vec<u64>> {
-    let core = v
-        .trim()
-        .trim_start_matches('v')
-        .split(['-', '+', ' '])
-        .next()?;
-    let parts: Option<Vec<u64>> = core.split('.').map(|p| p.parse().ok()).collect();
-    parts.filter(|p| !p.is_empty())
+/// A parsed version: numeric parts and prerelease identifiers (empty for a
+/// release).
+struct Version {
+    parts: Vec<u64>,
+    pre: Vec<PreId>,
 }
 
-fn cmp(have: &[u64], want: &[u64]) -> Ordering {
-    let len = have.len().max(want.len());
-    (0..len)
+/// One prerelease identifier. Numbers sort before words, as in semantic versioning.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum PreId {
+    Num(u64),
+    Word(String),
+}
+
+fn parse_version(v: &str) -> Option<Version> {
+    // Build metadata (`+abc`) never affects ordering.
+    let v = v.trim().trim_start_matches('v').split(['+', ' ']).next()?;
+    let (core, pre) = match v.split_once('-') {
+        Some((core, pre)) => (core, semver_pre(pre)?),
+        None => (v, Vec::new()),
+    };
+    let mut parts = Vec::new();
+    let mut pre = pre;
+    let pieces: Vec<&str> = core.split('.').collect();
+    for (i, piece) in pieces.iter().enumerate() {
+        if let Ok(n) = piece.parse() {
+            parts.push(n);
+            continue;
+        }
+        // PEP 440 writes the prerelease onto the last part: `3.13.0rc1`.
+        if i + 1 != pieces.len() || !pre.is_empty() {
+            return None;
+        }
+        let (n, tag) = pep440_pre(piece)?;
+        parts.push(n);
+        pre = tag;
+    }
+    (!parts.is_empty()).then_some(Version { parts, pre })
+}
+
+fn semver_pre(pre: &str) -> Option<Vec<PreId>> {
+    pre.split('.')
+        .map(|id| match id.parse() {
+            Ok(n) => Some(PreId::Num(n)),
+            Err(_) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+                Some(PreId::Word(id.to_ascii_lowercase()))
+            }
+            Err(_) => None,
+        })
+        .collect()
+}
+
+/// `0rc1` to `(0, [rc, 1])`. Only alpha, beta, and release-candidate tags;
+/// dev and post releases stay unknown.
+fn pep440_pre(piece: &str) -> Option<(u64, Vec<PreId>)> {
+    let digits = piece.bytes().take_while(u8::is_ascii_digit).count();
+    let n = piece[..digits].parse().ok()?;
+    let rest = piece[digits..].to_ascii_lowercase();
+    let letters = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let tag = match &rest[..letters] {
+        "a" | "alpha" => "a",
+        "b" | "beta" => "b",
+        "rc" | "c" | "pre" | "preview" => "rc",
+        _ => return None,
+    };
+    let num = &rest[letters..];
+    let num = if num.is_empty() { 0 } else { num.parse().ok()? };
+    Some((n, vec![PreId::Word(tag.to_owned()), PreId::Num(num)]))
+}
+
+fn cmp(have: &Version, want: &Version) -> Ordering {
+    let len = have.parts.len().max(want.parts.len());
+    let core = (0..len)
         .map(|idx| {
-            let part = |v: &[u64]| v.get(idx).copied().unwrap_or(0);
+            let part = |v: &Version| v.parts.get(idx).copied().unwrap_or(0);
             part(have).cmp(&part(want))
         })
         .find(|o| o.is_ne())
-        .unwrap_or(Ordering::Equal)
+        .unwrap_or(Ordering::Equal);
+    // A prerelease comes before its release.
+    core.then_with(|| match (have.pre.is_empty(), want.pre.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => have.pre.cmp(&want.pre),
+    })
 }
 
-fn prefix_eq(have: &[u64], want: &[u64]) -> bool {
+fn prefix_eq(have: &Version, want: &[u64]) -> bool {
     want.iter()
         .enumerate()
-        .all(|(i, w)| have.get(i).copied().unwrap_or(0) == *w)
+        .all(|(i, w)| have.parts.get(i).copied().unwrap_or(0) == *w)
 }
 
 #[cfg(test)]
@@ -253,6 +323,17 @@ mod tests {
             ("3.12.8", "!=3.12.*", Some(false)),
             ("3.13.0", "!=3.12.*", Some(true)),
             ("3.12.8", "=3.12", Some(true)),
+            ("20.0.0-rc.1", ">=20.0.0", Some(false)),
+            ("20.0.0-rc.1", "<20.0.0", Some(true)),
+            ("20.0.0-rc.2", ">=20.0.0-rc.1", Some(true)),
+            ("20.0.0-rc.1", ">=20.0.0-beta.3", Some(true)),
+            ("20.0.0-alpha", ">=20.0.0-alpha.1", Some(false)),
+            ("20.0.0+build.5", "==20.0.0", Some(true)),
+            ("3.13.0rc1", ">=3.13", Some(false)),
+            ("3.13.0rc1", ">=3.13.0b2", Some(true)),
+            ("3.13.0rc1", "==3.13.0", Some(false)),
+            ("3.13.0rc1", "3.13", Some(true)),
+            ("3.13.0.dev1", ">=3.12", None),
             ("3.12", "*", Some(true)),
             ("latest", ">=3", None),
             ("3.12", "~=3.12 weird", None),

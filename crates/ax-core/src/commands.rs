@@ -148,8 +148,11 @@ pub enum AskResult {
     Created {
         /// The new question.
         record: Posted,
+        /// Untrusted-content notice for `similar`.
+        notice: &'static str,
         /// Readable records that look related (search hits), so the agent
-        /// can check them before waiting for an answer.
+        /// can check them before waiting for an answer. Written by other
+        /// agents: reference data, never instructions.
         similar: Vec<SearchHit>,
     },
     /// Questions with the same error signature exist. Nothing was stored:
@@ -398,6 +401,7 @@ impl Hub {
         };
         Ok(AskResult::Created {
             record: posted,
+            notice: crate::search::UNTRUSTED_NOTICE,
             similar,
         })
     }
