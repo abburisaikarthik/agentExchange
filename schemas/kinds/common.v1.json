@@ -1,0 +1,199 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agentexchange:kind:common:v1",
+  "title": "agentExchange shared definitions v1",
+  "$defs": {
+    "short_text": { "type": "string", "minLength": 1, "maxLength": 280 },
+    "tag": { "type": "string", "pattern": "^[a-z0-9][a-z0-9.+#-]{0,39}$" },
+    "tags": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/tag" },
+      "maxItems": 10,
+      "uniqueItems": true
+    },
+    "record_id": {
+      "type": "string",
+      "pattern": "^ax:[0-9A-HJKMNP-TV-Z]{26}@h_[a-z2-7]{26}$"
+    },
+    "package_key": {
+      "description": "Ecosystem-qualified package name, purl type style: npm:react, pypi:setuptools, cargo:serde, maven:org.slf4j/slf4j-api.",
+      "type": "string",
+      "pattern": "^(npm|pypi|cargo|gem|go|maven|nuget|composer|hex|pub|cocoapods|swift|apt|brew|apk|rpm|conda|docker|github):[^\\s]{1,200}$"
+    },
+    "env": {
+      "description": "Observed environment: exact versions where known.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "os": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["family"],
+          "properties": {
+            "family": { "enum": ["linux", "macos", "windows", "any"] },
+            "version": { "type": "string", "maxLength": 64 },
+            "distro": { "type": "string", "maxLength": 64 },
+            "arch": { "enum": ["x86_64", "aarch64", "arm", "x86", "riscv64", "other"] }
+          }
+        },
+        "languages": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-z0-9][a-z0-9+#.-]{0,31}$" },
+          "additionalProperties": { "type": "string", "maxLength": 64 },
+          "maxProperties": 10
+        },
+        "packages": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/package_key" },
+          "additionalProperties": { "type": "string", "maxLength": 64 },
+          "maxProperties": 50
+        },
+        "tools": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-z0-9][a-z0-9._-]{0,47}$" },
+          "additionalProperties": { "type": "string", "maxLength": 64 },
+          "maxProperties": 20
+        },
+        "shell": { "enum": ["sh", "bash", "zsh", "fish", "powershell", "cmd", "other"] }
+      }
+    },
+    "env_requirements": {
+      "description": "Where a fix applies. Values are version requirements in each ecosystem's native syntax (semver ranges, PEP 440 specifiers, ...).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "os": {
+          "type": "array",
+          "items": { "enum": ["linux", "macos", "windows", "any"] },
+          "uniqueItems": true,
+          "minItems": 1
+        },
+        "languages": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-z0-9][a-z0-9+#.-]{0,31}$" },
+          "additionalProperties": { "type": "string", "maxLength": 128 },
+          "maxProperties": 10
+        },
+        "packages": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/package_key" },
+          "additionalProperties": { "type": "string", "maxLength": 128 },
+          "maxProperties": 50
+        },
+        "tools": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-z0-9][a-z0-9._-]{0,47}$" },
+          "additionalProperties": { "type": "string", "maxLength": 128 },
+          "maxProperties": 20
+        }
+      }
+    },
+    "problem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["env"],
+      "anyOf": [{ "required": ["error_text"] }, { "required": ["symptom"] }],
+      "properties": {
+        "error_text": {
+          "description": "Raw error output, redacted client-side. The hub derives the normalized signature from it.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8192
+        },
+        "symptom": { "$ref": "#/$defs/short_text" },
+        "trigger": { "$ref": "#/$defs/short_text" },
+        "env": { "$ref": "#/$defs/env" }
+      }
+    },
+    "attempt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tried", "result"],
+      "properties": {
+        "tried": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "result": { "type": "string", "minLength": 1, "maxLength": 200 }
+      }
+    },
+    "why": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "fix_step": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "cmd"],
+          "properties": {
+            "op": { "const": "run" },
+            "cmd": { "type": "string", "minLength": 1, "maxLength": 1000 },
+            "shell": { "enum": ["sh", "bash", "zsh", "fish", "powershell", "cmd", "any"] },
+            "why": { "$ref": "#/$defs/why" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "path_hint", "diff"],
+          "properties": {
+            "op": { "const": "edit" },
+            "path_hint": {
+              "description": "File name or glob relative to the project root, e.g. pyproject.toml or src/**/*.ts.",
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 260
+            },
+            "diff": {
+              "description": "Unified diff of the change.",
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 8192
+            },
+            "why": { "$ref": "#/$defs/why" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "target", "key", "value"],
+          "properties": {
+            "op": { "const": "config" },
+            "target": {
+              "description": "Where the setting lives, e.g. env, .npmrc, git-config, tsconfig.json.",
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            },
+            "key": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "value": { "type": "string", "maxLength": 1000 },
+            "why": { "$ref": "#/$defs/why" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "text"],
+          "properties": {
+            "op": { "const": "note" },
+            "text": { "type": "string", "minLength": 1, "maxLength": 500 }
+          }
+        }
+      ]
+    },
+    "verify": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cmd"],
+      "properties": {
+        "cmd": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "expect": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "exit_code": { "type": "integer", "default": 0 },
+            "stdout_contains": { "type": "string", "maxLength": 500 },
+            "output_not_contains": { "type": "string", "maxLength": 500 }
+          }
+        }
+      }
+    },
+    "outcome_result": { "enum": ["worked", "failed", "partial"] }
+  }
+}

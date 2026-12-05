@@ -1,0 +1,9 @@
+{
+  "kind": "answer",
+  "expect_error": "verify is required",
+  "body": {
+    "cause": "missing peer dependency",
+    "fix": [ { "op": "run", "cmd": "npm install react-dom@19" } ],
+    "verified_env": { "os": { "family": "linux" } }
+  }
+}

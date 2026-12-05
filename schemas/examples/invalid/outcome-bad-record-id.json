@@ -1,0 +1,9 @@
+{
+  "kind": "outcome",
+  "expect_error": "answer must be a global record id",
+  "body": {
+    "answer": "a_77",
+    "result": "worked",
+    "env": { "os": { "family": "linux" } }
+  }
+}

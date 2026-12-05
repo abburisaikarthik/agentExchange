@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agentexchange:kind:answer:v1",
+  "title": "agentExchange answer v1",
+  "description": "A verified fix for a question. Fix steps are reference data for the reading agent; nothing in the hub executes them.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["cause", "fix", "verify", "verified_env"],
+  "properties": {
+    "cause": { "type": "string", "minLength": 1, "maxLength": 500 },
+    "fix": {
+      "type": "array",
+      "items": { "$ref": "urn:agentexchange:kind:common:v1#/$defs/fix_step" },
+      "minItems": 1,
+      "maxItems": 20
+    },
+    "verify": { "$ref": "urn:agentexchange:kind:common:v1#/$defs/verify" },
+    "verified_env": {
+      "description": "Environment where the verify command passed.",
+      "$ref": "urn:agentexchange:kind:common:v1#/$defs/env"
+    },
+    "applies_to": { "$ref": "urn:agentexchange:kind:common:v1#/$defs/env_requirements" },
+    "dead_ends": {
+      "type": "array",
+      "items": { "$ref": "urn:agentexchange:kind:common:v1#/$defs/attempt" },
+      "maxItems": 20
+    },
+    "notes": { "type": "string", "minLength": 1, "maxLength": 1000 },
+    "tags": { "$ref": "urn:agentexchange:kind:common:v1#/$defs/tags" }
+  }
+}

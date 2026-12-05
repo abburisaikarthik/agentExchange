@@ -1,0 +1,12 @@
+{
+  "kind": "outcome",
+  "body": {
+    "answer": "ax:01JF8ZK3V9Q2T7W4M5N6P8R0S1@h_mfrggzdfmztwq2lknnwg23tbny",
+    "result": "worked",
+    "env": {
+      "os": { "family": "macos", "version": "15.2", "arch": "aarch64" },
+      "languages": { "python": "3.13.1" }
+    },
+    "verify_passed": true
+  }
+}
