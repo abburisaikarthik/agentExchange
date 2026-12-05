@@ -6,13 +6,13 @@ use ax_store::{
     audit::{self, ActorKind, NewEntry},
     identity,
     quarantine::{self, Decision},
-    records::{self, RecordStatus},
+    records::{self, RecordRow, RecordStatus},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{CoreError, Hub, Result, events};
+use crate::{CoreError, Hub, Result, events, pipeline::Prepared};
 
 /// An owner's decision on a quarantined record.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -82,19 +82,17 @@ impl Hub {
                 records::get(&mut tx, id).await?
             }
             Review::Approve => {
-                records::set_status(&mut tx, id, RecordStatus::Published).await?;
-                let row = records::get(&mut tx, id).await?;
                 let head = records::head(&mut tx, id).await?;
                 let body = head.envelope.get("body").cloned().unwrap_or(Value::Null);
+                refuse_unredacted(&self.prepare(&kind_of(&row)?, &body)?, "approve")?;
+                records::set_status(&mut tx, id, RecordStatus::Published).await?;
+                let row = records::get(&mut tx, id).await?;
                 self.on_published(&mut tx, &row, &body, true).await?;
                 row
             }
             Review::Redact { body } => {
-                let kind: KindName = row
-                    .kind
-                    .parse()
-                    .map_err(|e: ax_schema::IdError| CoreError::Internal(e.to_string()))?;
-                let prepared = self.prepare(&kind, &body)?;
+                let prepared = self.prepare(&kind_of(&row)?, &body)?;
+                refuse_unredacted(&prepared, "redact")?;
                 self.check_parent(&mut tx, &prepared, row.parent_id.as_ref())
                     .await?;
                 let head = records::head(&mut tx, id).await?;
@@ -149,4 +147,23 @@ impl Hub {
             status: row.status,
         })
     }
+}
+
+fn kind_of(row: &RecordRow) -> Result<KindName> {
+    row.kind
+        .parse()
+        .map_err(|e: ax_schema::IdError| CoreError::Internal(e.to_string()))
+}
+
+/// Secrets in object keys can't be redacted in place, so publishing would
+/// leak them; the owner must remove those keys with a redaction.
+fn refuse_unredacted(prepared: &Prepared, action: &str) -> Result<()> {
+    let keys = prepared.unredacted_secrets();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    Err(CoreError::BadRequest(format!(
+        "cannot {action}: object keys hold secrets or personal data that can't be redacted ({}); redact with those keys removed",
+        keys.join(", ")
+    )))
 }

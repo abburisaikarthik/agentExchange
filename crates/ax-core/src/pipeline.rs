@@ -1,7 +1,7 @@
 //! The shared write pipeline: prepare (validate, scan, signature) and commit
 //! (seal, store, index, hold, audit), plus the effects of publishing.
 
-use ax_scan::{Finding, Verdict};
+use ax_scan::{Category, Finding, Verdict};
 use ax_schema::{
     AgentRef, KindName, ParentRule, RecordId, Source, Timestamp, UnsignedEnvelope, kinds,
     select_strings,
@@ -36,6 +36,20 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    /// Pointers of secrets or personal data the scanner could not redact
+    /// because they sit in object keys. Such a body is never published,
+    /// not even by an owner's review.
+    pub fn unredacted_secrets(&self) -> Vec<&str> {
+        self.findings
+            .iter()
+            .filter(|f| {
+                matches!(f.category, Category::Secret | Category::Pii)
+                    && f.pointer.ends_with("#key")
+            })
+            .map(|f| f.pointer.as_str())
+            .collect()
+    }
+
     /// The primary exact signature hash, if the body has error text.
     pub fn primary_hash(&self) -> Option<[u8; 16]> {
         self.sig_keys

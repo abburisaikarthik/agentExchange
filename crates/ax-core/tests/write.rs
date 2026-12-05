@@ -382,6 +382,61 @@ async fn secrets_are_redacted_before_signing() {
 }
 
 #[tokio::test]
+async fn secrets_in_object_keys_are_never_published() {
+    let Some(w) = world().await else { return };
+    let token = format!("ghp_{}", "Qm7Wn6Ep5R".repeat(4).get(..36).unwrap());
+    let mut leaky = question(ERR);
+    leaky["problem"]["env"]["packages"] = json!({ format!("npm:{token}"): "1.0" });
+    let res = w
+        .hub
+        .post_solution(
+            &w.a,
+            PostSolution {
+                question: leaky.clone(),
+                answer: answer("python -m pip install -U setuptools"),
+                space: None,
+                confirm_new: true,
+            },
+        )
+        .await
+        .unwrap();
+    let QuestionRef::Created(q) = &res.question else {
+        panic!()
+    };
+    // A key can't be rewritten, so the scanner holds the record.
+    assert_eq!(q.status, RecordStatus::Quarantined);
+
+    // Neither approving nor a redaction that keeps the key publishes it.
+    for review in [
+        Review::Approve,
+        Review::Redact {
+            body: leaky.clone(),
+        },
+    ] {
+        let err = w
+            .hub
+            .review(w.owner, &q.id, review, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "bad_request", "{err:?}");
+    }
+    let reviewed = w
+        .hub
+        .review(
+            w.owner,
+            &q.id,
+            Review::Redact {
+                body: question(ERR),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reviewed.status, RecordStatus::Published);
+    assert!(!stored_body(&w, &q.id).await.to_string().contains(&token));
+}
+
+#[tokio::test]
 async fn risky_fix_is_quarantined_then_reviewed() {
     let Some(w) = world().await else { return };
     let res = w
