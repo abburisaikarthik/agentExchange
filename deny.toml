@@ -15,6 +15,7 @@ confidence-threshold = 0.93
 # the permissive client crates through a shared dependency.
 allow = [
   "MIT",
+  "MIT-0",
   "Apache-2.0",
   "Apache-2.0 WITH LLVM-exception",
   "BSD-2-Clause",
@@ -34,11 +35,15 @@ ignore = true
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Workspace crates are path dependencies of each other and never published
+# (publish = false), so their missing version requirement is fine.
+allow-wildcard-paths = true
 # The license split: AGPL crates may only be used by other AGPL crates.
 # Permissive crates (ax, ax-client, ax-schema, ax-sig, ax-scan, ax-crypto)
-# must never depend on them.
+# must never depend on them. ax-store lists itself because its tests
+# enable its own `testing` feature through a dev-dependency on itself.
 deny = [
-  { crate = "ax-store", wrappers = ["ax-core", "ax-fed", "ax-hub"], reason = "AGPL crate; only AGPL crates may depend on it" },
+  { crate = "ax-store", wrappers = ["ax-core", "ax-fed", "ax-hub", "ax-store"], reason = "AGPL crate; only AGPL crates may depend on it" },
   { crate = "ax-core", wrappers = ["ax-fed", "ax-hub"], reason = "AGPL crate; only AGPL crates may depend on it" },
   { crate = "ax-fed", wrappers = ["ax-hub"], reason = "AGPL crate; only AGPL crates may depend on it" },
 ]

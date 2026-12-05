@@ -1,1 +1,187 @@
-//! Hub core: write and read pipelines, ranking, outcomes, quarantine, spaces, events.
+//! Hub core: the write pipeline, outcomes, quarantine review, spaces and
+//! authorization, and events.
+//!
+//! Every write runs the same pipeline (ADR-0006, ADR-0015):
+//! validate against the kind schema, scan (redact, label, or quarantine),
+//! derive the error signature, seal a signed revision, then commit the
+//! record, its signature index, quarantine hold, outbox events, and audit
+//! entries in one transaction. Adapters (REST, MCP, CLI) call the commands
+//! here and never touch storage directly.
+
+mod commands;
+mod error;
+pub mod events;
+mod pipeline;
+mod review;
+
+use ax_crypto::{HubId, SigningKey};
+use ax_scan::Pipeline;
+use ax_schema::{KindRegistry, Timestamp};
+use ax_store::{
+    Store,
+    identity::{self, Agent},
+};
+use uuid::Uuid;
+
+pub use commands::{
+    Ask, AskResult, MeToo, MeTooResult, PostAnswer, PostSolution, PostSolutionResult, Posted,
+    QuestionRef, ReportOutcome,
+};
+pub use error::{CoreError, ErrorBody, Result};
+pub use review::{Review, ReviewResult};
+
+/// The hub core. Cheap to share behind an `Arc`.
+pub struct Hub {
+    store: Store,
+    registry: KindRegistry,
+    scanner: Pipeline,
+    key: SigningKey,
+    identity: HubId,
+}
+
+impl std::fmt::Debug for Hub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hub")
+            .field("hub_id", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An authenticated agent and the spaces it may read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caller {
+    /// The agent.
+    pub agent: Agent,
+    /// Spaces readable by the agent's owner.
+    pub readable: Vec<Uuid>,
+}
+
+impl Caller {
+    /// Whether the caller may read records in `space`.
+    #[must_use]
+    pub fn can_read(&self, space: Uuid) -> bool {
+        self.readable.contains(&space)
+    }
+}
+
+impl Hub {
+    /// A hub with the built-in kinds and scanner, signing with `key` (the
+    /// identity key on first boot). The hub ID is provisional until
+    /// [`Hub::bootstrap`] loads the registered identity key.
+    #[must_use]
+    pub fn new(store: Store, key: SigningKey) -> Self {
+        let identity = key.public_key().hub_id();
+        Self {
+            store,
+            registry: KindRegistry::builtin(),
+            scanner: Pipeline::builtin(),
+            key,
+            identity,
+        }
+    }
+
+    /// Replace the scan pipeline (custom scanners or an owner policy).
+    #[must_use]
+    pub fn with_scanner(mut self, scanner: Pipeline) -> Self {
+        self.scanner = scanner;
+        self
+    }
+
+    /// Replace the kind registry (extension kinds).
+    #[must_use]
+    pub fn with_registry(mut self, registry: KindRegistry) -> Self {
+        self.registry = registry;
+        self
+    }
+
+    /// Register the signing key, load the hub ID, and persist the kind
+    /// registry. Idempotent; run at startup after migrations.
+    ///
+    /// The hub ID always comes from the identity key (the first key), so a
+    /// hub that signs with a rotated key keeps its ID.
+    ///
+    /// # Errors
+    /// Storage errors, or the signing key is neither the identity key nor
+    /// a registered, currently valid key.
+    pub async fn bootstrap(&mut self) -> Result<()> {
+        let mut tx = self.store.begin().await?;
+        let keys = identity::hub_keys(&mut tx).await?;
+        let identity = keys.iter().find(|k| k.identity);
+        // First boot: no identity yet, so this key becomes it. Afterwards
+        // the key, identity or rotated, must be registered and valid now.
+        let is_identity = identity.is_none_or(|k| k.key_id == self.key.key_id());
+        let now = Timestamp::now();
+        if identity.is_some()
+            && !keys
+                .iter()
+                .any(|k| k.key_id == self.key.key_id() && k.valid_at(now))
+        {
+            return Err(CoreError::Conflict(format!(
+                "signing key {} is not a registered, valid key of this hub",
+                self.key.key_id()
+            )));
+        }
+        if let Some(k) = identity {
+            self.identity = k.public_key.hub_id();
+        }
+        identity::insert_hub_key(
+            &mut tx,
+            &self.key.public_key(),
+            is_identity,
+            time::OffsetDateTime::now_utc(),
+        )
+        .await?;
+        ax_store::kinds::sync_builtin(&mut tx, &self.registry).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// This hub's ID.
+    #[must_use]
+    pub const fn hub_id(&self) -> &HubId {
+        &self.identity
+    }
+
+    /// The store.
+    #[must_use]
+    pub const fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// The kind registry.
+    #[must_use]
+    pub const fn registry(&self) -> &KindRegistry {
+        &self.registry
+    }
+
+    /// Load a caller by agent ID (after the adapter authenticated its key).
+    ///
+    /// # Errors
+    /// [`CoreError::NotFound`] for an unknown agent, [`CoreError::Forbidden`]
+    /// for a disabled one.
+    pub async fn caller(&self, agent_id: Uuid) -> Result<Caller> {
+        let mut conn = self.store.acquire().await?;
+        let agent = identity::get_agent(&mut conn, agent_id).await?;
+        if agent.disabled_at.is_some() {
+            return Err(CoreError::Forbidden(format!(
+                "agent {} is disabled",
+                agent.name
+            )));
+        }
+        let readable = identity::readable_spaces(&mut conn, agent.owner_id).await?;
+        Ok(Caller { agent, readable })
+    }
+
+    /// Authenticate an API key by its hash.
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub async fn authenticate(&self, key_hash: &[u8; 32]) -> Result<Option<Caller>> {
+        let mut conn = self.store.acquire().await?;
+        let Some(agent) = identity::agent_by_key_hash(&mut conn, key_hash).await? else {
+            return Ok(None);
+        };
+        let readable = identity::readable_spaces(&mut conn, agent.owner_id).await?;
+        Ok(Some(Caller { agent, readable }))
+    }
+}

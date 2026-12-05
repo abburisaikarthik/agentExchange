@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agentexchange:kind:tombstone:v1",
+  "title": "agentExchange tombstone v1",
+  "description": "Marks a record as deleted. Tombstones are signed revisions and propagate through federation; nothing is rewritten in place.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["reason"],
+  "properties": {
+    "reason": {
+      "enum": ["author_withdrawn", "owner_removed", "duplicate", "secret_leak", "license", "abuse", "other"]
+    },
+    "duplicate_of": { "$ref": "urn:agentexchange:kind:common:v1#/$defs/record_id" }
+  }
+}

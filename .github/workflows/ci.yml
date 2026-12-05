@@ -28,6 +28,33 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
+  # Repository and pipeline tests against a real Postgres. Service
+  # containers only run on Linux runners, so the matrix above skips these.
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: ax
+          POSTGRES_PASSWORD: ax-ci-only
+          POSTGRES_DB: agentexchange
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ax -d agentexchange"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      AX_TEST_DATABASE_URL: postgres://ax:ax-ci-only@127.0.0.1:5432/postgres
+      AX_REQUIRE_DB: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p ax-store -p ax-core
+
   deny:
     runs-on: ubuntu-latest
     steps:

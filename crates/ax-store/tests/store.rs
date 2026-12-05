@@ -1,0 +1,735 @@
+//! Integration tests against a real Postgres (see `ax_store::testing`).
+
+#![allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::many_single_char_names
+)]
+
+use ax_crypto::SigningKey;
+use ax_schema::{
+    AgentRef, Envelope, KindName, KindRegistry, License, RecordId, Source, Timestamp,
+    UnsignedEnvelope,
+};
+use ax_store::{
+    StoreError,
+    audit::{self, ActorKind, NewEntry},
+    identity::{self, Visibility},
+    kinds, outbox,
+    quarantine::{self, Decision},
+    records::{self, NewRecord, QuestionState, RecordStatus, SigKeyRow, SigLevel, SignatureQuery},
+    signals::{self, OutcomeReport, OutcomeResult},
+    testing::TestDb,
+};
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+struct Fixture {
+    db: TestDb,
+    key: SigningKey,
+    owner: Uuid,
+    space: Uuid,
+    agent: identity::Agent,
+}
+
+async fn fixture() -> Option<Fixture> {
+    let db = TestDb::new().await?;
+    let key = SigningKey::generate().unwrap();
+    let mut conn = db.store().acquire().await.unwrap();
+    identity::insert_hub_key(
+        &mut conn,
+        &key.public_key(),
+        true,
+        time::OffsetDateTime::UNIX_EPOCH,
+    )
+    .await
+    .unwrap();
+    kinds::sync_builtin(&mut conn, &KindRegistry::builtin())
+        .await
+        .unwrap();
+    let owner = identity::create_owner(&mut conn, "tester").await.unwrap();
+    let space = identity::create_space(
+        &mut conn,
+        owner.id,
+        "default",
+        Visibility::Private,
+        &License::cc0(),
+    )
+    .await
+    .unwrap();
+    let agent = identity::create_agent(&mut conn, owner.id, "claude-code@laptop", space.id)
+        .await
+        .unwrap();
+    drop(conn);
+    Some(Fixture {
+        db,
+        key,
+        owner: owner.id,
+        space: space.id,
+        agent,
+    })
+}
+
+fn question_body(error: &str) -> Value {
+    json!({
+        "problem": {
+            "error_text": error,
+            "env": { "os": { "family": "linux" } },
+        },
+        "attempts": [],
+    })
+}
+
+fn seal(
+    key: &SigningKey,
+    id: RecordId,
+    rev: u32,
+    kind: KindName,
+    author: &AgentRef,
+    parent: Option<RecordId>,
+    prev: Option<&Envelope>,
+    body: Value,
+) -> Envelope {
+    UnsignedEnvelope {
+        id,
+        rev,
+        kind,
+        kind_version: 1,
+        origin: key.public_key().hub_id(),
+        author: author.clone(),
+        created_at: Timestamp::now(),
+        license: License::cc0(),
+        source: Source::Live,
+        source_url: None,
+        parent,
+        prev_hash: prev.map(|p| p.content_hash),
+        body,
+    }
+    .seal(key)
+    .unwrap()
+}
+
+async fn insert(
+    conn: &mut PgConnection,
+    f: &Fixture,
+    env: &Envelope,
+    status: RecordStatus,
+) -> records::RecordRow {
+    records::insert(
+        conn,
+        NewRecord {
+            envelope: env,
+            raw: &env.to_json(),
+            space_id: f.space,
+            author_agent_id: Some(f.agent.id),
+            status,
+            risk_flags: &[],
+            findings: &json!([]),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn new_id(f: &Fixture) -> RecordId {
+    RecordId::generate(&f.key.public_key().hub_id())
+}
+
+#[tokio::test]
+async fn records_and_revision_chain() {
+    let Some(f) = fixture().await else { return };
+    let mut conn = f.db.store().acquire().await.unwrap();
+
+    let id = new_id(&f);
+    let v1 = seal(
+        &f.key,
+        id.clone(),
+        1,
+        KindName::question(),
+        &f.agent.agent_ref,
+        None,
+        None,
+        question_body("ModuleNotFoundError: No module named 'foo'"),
+    );
+    let row = insert(&mut conn, &f, &v1, RecordStatus::Published).await;
+    assert_eq!(row.head_rev, 1);
+    assert_eq!(row.question_state, Some(QuestionState::Open));
+    assert_eq!(row.author_ref, f.agent.agent_ref.as_str());
+
+    // The stored envelope verifies byte-for-byte after a jsonb round trip.
+    let head = records::head(&mut conn, &id).await.unwrap();
+    let pk = f.key.public_key();
+    let back = Envelope::verify_json(&head.envelope, |_, _| Some(pk)).unwrap();
+    assert_eq!(back, v1);
+
+    // Revision 2 must chain to revision 1.
+    let bad = seal(
+        &f.key,
+        id.clone(),
+        2,
+        KindName::question(),
+        &f.agent.agent_ref,
+        None,
+        None,
+        question_body("x"),
+    );
+    let err = records::append(
+        &mut conn,
+        &bad,
+        &bad.to_json(),
+        &json!([]),
+        RecordStatus::Published,
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, StoreError::Corrupt(_) | StoreError::Conflict { .. }),
+        "{err}"
+    );
+
+    let v2 = seal(
+        &f.key,
+        id.clone(),
+        2,
+        KindName::question(),
+        &f.agent.agent_ref,
+        None,
+        Some(&v1),
+        question_body("ModuleNotFoundError: No module named 'bar'"),
+    );
+    let row = records::append(
+        &mut conn,
+        &v2,
+        &v2.to_json(),
+        &json!([]),
+        RecordStatus::Published,
+        &["risky.sudo".to_owned()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(row.head_rev, 2);
+    assert_eq!(row.risk_flags, vec!["risky.sudo".to_owned()]);
+    let history = records::history(&mut conn, &id).await.unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history[0].seq < history[1].seq);
+    assert_eq!(history[1].content_hash, v2.content_hash);
+
+    // Replaying revision 2 conflicts.
+    let err = records::append(
+        &mut conn,
+        &v2,
+        &v2.to_json(),
+        &json!([]),
+        RecordStatus::Published,
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, StoreError::Conflict { .. }), "{err}");
+
+    // Question state transitions report whether they changed anything.
+    assert!(
+        records::set_question_state(&mut conn, &id, QuestionState::Answered)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !records::set_question_state(&mut conn, &id, QuestionState::Answered)
+            .await
+            .unwrap()
+    );
+
+    let missing = new_id(&f);
+    assert!(matches!(
+        records::get(&mut conn, &missing).await,
+        Err(StoreError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn revisions_and_audit_are_append_only() {
+    let Some(f) = fixture().await else { return };
+    let mut conn = f.db.store().acquire().await.unwrap();
+    let id = new_id(&f);
+    let v1 = seal(
+        &f.key,
+        id.clone(),
+        1,
+        KindName::question(),
+        &f.agent.agent_ref,
+        None,
+        None,
+        question_body("error: linker `cc` not found"),
+    );
+    insert(&mut conn, &f, &v1, RecordStatus::Published).await;
+    audit::append(
+        &mut conn,
+        NewEntry {
+            actor_kind: ActorKind::System,
+            actor_id: "hub",
+            action: "hub.started",
+            target: None,
+            detail: &json!({}),
+        },
+    )
+    .await
+    .unwrap();
+
+    for sql in [
+        "UPDATE revisions SET findings = '[1]'",
+        "DELETE FROM revisions",
+        "TRUNCATE revisions CASCADE",
+        "UPDATE audit_log SET action = 'x.y'",
+        "DELETE FROM audit_log",
+        "TRUNCATE audit_log",
+    ] {
+        let err = sqlx::query(sql).execute(&mut *conn).await.unwrap_err();
+        assert!(err.to_string().contains("append-only"), "{sql}: {err}");
+    }
+}
+
+#[tokio::test]
+async fn identity_and_keys() {
+    let Some(f) = fixture().await else { return };
+    let mut conn = f.db.store().acquire().await.unwrap();
+
+    let hash = [7u8; 32];
+    let key_id = identity::insert_agent_key(&mut conn, f.agent.id, "ax_abcd", &hash)
+        .await
+        .unwrap();
+    let found = identity::agent_by_key_hash(&mut conn, &hash).await.unwrap();
+    assert_eq!(found.as_ref().map(|a| a.id), Some(f.agent.id));
+    assert_eq!(
+        identity::agent_by_key_hash(&mut conn, &[8u8; 32])
+            .await
+            .unwrap(),
+        None
+    );
+
+    identity::revoke_agent_key(&mut conn, key_id).await.unwrap();
+    assert_eq!(
+        identity::agent_by_key_hash(&mut conn, &hash).await.unwrap(),
+        None
+    );
+
+    let hash2 = [9u8; 32];
+    identity::insert_agent_key(&mut conn, f.agent.id, "ax_efgh", &hash2)
+        .await
+        .unwrap();
+    identity::disable_agent(&mut conn, f.agent.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        identity::agent_by_key_hash(&mut conn, &hash2)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Names are unique per owner; an agent can't default to another owner's space.
+    let err = identity::create_agent(&mut conn, f.owner, "claude-code@laptop", f.space)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::Conflict { .. }), "{err}");
+    let other = identity::create_owner(&mut conn, "other").await.unwrap();
+    let err = identity::create_agent(&mut conn, other.id, "a", f.space)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::NotFound(_)), "{err}");
+
+    // Readable spaces: own plus public.
+    let public = identity::create_space(
+        &mut conn,
+        other.id,
+        "pub",
+        Visibility::Public,
+        &License::cc0(),
+    )
+    .await
+    .unwrap();
+    let private = identity::create_space(
+        &mut conn,
+        other.id,
+        "priv",
+        Visibility::Private,
+        &License::cc0(),
+    )
+    .await
+    .unwrap();
+    let readable = identity::readable_spaces(&mut conn, f.owner).await.unwrap();
+    assert!(readable.contains(&f.space));
+    assert!(readable.contains(&public.id));
+    assert!(!readable.contains(&private.id));
+
+    // Hub keys: idempotent insert, only one identity key.
+    let again = identity::insert_hub_key(
+        &mut conn,
+        &f.key.public_key(),
+        true,
+        time::OffsetDateTime::UNIX_EPOCH,
+    )
+    .await
+    .unwrap();
+    assert!(again.identity);
+    let second = SigningKey::generate().unwrap();
+    let err = identity::insert_hub_key(
+        &mut conn,
+        &second.public_key(),
+        true,
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, StoreError::Conflict { .. }), "{err}");
+    identity::insert_hub_key(
+        &mut conn,
+        &second.public_key(),
+        false,
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    let keys = identity::hub_keys(&mut conn).await.unwrap();
+    assert_eq!(keys.len(), 2);
+    assert!(keys[0].identity);
+    assert!(keys[0].valid_at(Timestamp::now()));
+}
+
+#[tokio::test]
+async fn kinds_round_trip() {
+    let Some(f) = fixture().await else { return };
+    let mut conn = f.db.store().acquire().await.unwrap();
+    let registry = KindRegistry::builtin();
+    // Syncing twice is a no-op.
+    kinds::sync_builtin(&mut conn, &registry).await.unwrap();
+    let stored = kinds::list(&mut conn).await.unwrap();
+    assert_eq!(stored.len(), registry.iter().count());
+    for s in &stored {
+        let spec = registry
+            .get(&s.name.parse().unwrap(), s.version)
+            .expect("stored kind is registered");
+        assert_eq!(&s.config, spec.config());
+        assert_eq!(&s.schema, spec.schema());
+        assert!(s.builtin);
+    }
+}
+
+#[tokio::test]
+async fn signature_index_respects_spaces_and_status() {
+    let Some(f) = fixture().await else { return };
+    let mut conn = f.db.store().acquire().await.unwrap();
+
+    let key = |b: u8, ord: u16| SigKeyRow {
+        level: SigLevel::Exact,
+        sig_version: 1,
+        hash: [b; 16],
+        ord,
+        text: format!("key {b}"),
+    };
+    let mk = |error: &str| question_body(error);
+
+    let a = new_id(&f);
+    let va = seal(
+        &f.key,
+        a.clone(),
+        1,
+        KindName::question(),
+        &f.agent.agent_ref,
+        None,
+        None,
+        mk("a"),
+    );
+    insert(&mut conn, &f, &va, RecordStatus::Published).await;
+    records::replace_signature_keys(&mut conn, &a, &[key(1, 0), key(2, 1)])
+        .await
+        .unwrap();
+
+    let b = new_id(&f);
+    let vb = seal(
+        &f.key,
+        b.clone(),
+        1,
+        KindName::question(),
+        &f.agent.agent_ref,
+        None,
+        None,
+        mk("b"),
+    );
+    insert(&mut conn, &f, &vb, RecordStatus::Published).await;
+    records::replace_signature_keys(&mut conn, &b, &[key(2, 0)])
+        .await
+        .unwrap();
+
+    let c = new_id(&f);
+    let vc = seal(
+        &f.key,
+        c.clone(),
+        1,
+        KindName::question(),
+        &f.agent.agent_ref,
+        None,
+        None,
+        mk("c"),
+    );
+    insert(&mut conn, &f, &vc, RecordStatus::Quarantined).await;
+    records::replace_signature_keys(&mut conn, &c, &[key(1, 0), key(2, 1)])
+        .await
+        .unwrap();
+
+    let q = SignatureQuery {
+        level: SigLevel::Exact,
+        sig_version: 1,
+        hashes: &[[1; 16], [2; 16]],
+        spaces: &[f.space],
+        kinds: &["question"],
+        statuses: &[RecordStatus::Published],
+        limit: 10,
+    };
+    let hits = records::find_by_signature(&mut conn, q).await.unwrap();
+    let ids: Vec<_> = hits.iter().map(|h| h.record_id.clone()).collect();
+    assert_eq!(ids, vec![a.clone(), b.clone()]);
+    assert_eq!(hits[0].shared, 2);
+
+    // Other spaces see nothing.
+    let none = records::find_by_signature(
+        &mut conn,
+        SignatureQuery {
+            spaces: &[Uuid::now_v7()],
+            ..q
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(none, Vec::new());
+
+    // Replacing the keys drops old ones.
+    records::replace_signature_keys(&mut conn, &a, &[])
+        .await
+        .unwrap();
+    let hits = records::find_by_signature(&mut conn, q).await.unwrap();
+    assert_eq!(
+        hits.iter().map(|h| &h.record_id).collect::<Vec<_>>(),
+        vec![&b]
+    );
+}
+
+#[tokio::test]
+async fn quarantine_outcomes_me_too_outbox() {
+    let Some(f) = fixture().await else { return };
+    let mut conn = f.db.store().acquire().await.unwrap();
+
+    let q = new_id(&f);
+    let vq = seal(
+        &f.key,
+        q.clone(),
+        1,
+        KindName::question(),
+        &f.agent.agent_ref,
+        None,
+        None,
+        question_body("npm ERR! code ERESOLVE"),
+    );
+    insert(&mut conn, &f, &vq, RecordStatus::Quarantined).await;
+    quarantine::hold(&mut conn, &q, 1).await.unwrap();
+    assert!(quarantine::hold(&mut conn, &q, 1).await.is_err());
+    let pending = quarantine::pending(&mut conn, &[f.space], 10)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].record_id, q);
+    quarantine::decide(&mut conn, &q, 1, Decision::Approved, f.owner, Some("fine"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        quarantine::decide(&mut conn, &q, 1, Decision::Rejected, f.owner, None).await,
+        Err(StoreError::NotFound(_))
+    ));
+    records::set_status(&mut conn, &q, Decision::Approved.status())
+        .await
+        .unwrap();
+    assert_eq!(
+        quarantine::pending(&mut conn, &[f.space], 10)
+            .await
+            .unwrap(),
+        Vec::new()
+    );
+
+    // Outcomes: the latest report per agent wins.
+    let env = json!({ "os": { "family": "linux" } });
+    let report = |result| OutcomeReport {
+        answer_id: &q,
+        agent_id: f.agent.id,
+        outcome_record_id: None,
+        is_author: true,
+        result,
+        verify_passed: Some(true),
+        env: &env,
+        at: time::OffsetDateTime::now_utc(),
+    };
+    assert_eq!(
+        signals::upsert_outcome(&mut conn, report(OutcomeResult::Worked))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        signals::upsert_outcome(&mut conn, report(OutcomeResult::Failed))
+            .await
+            .unwrap(),
+        Some(OutcomeResult::Worked)
+    );
+    let counts = signals::outcome_counts(&mut conn, &q).await.unwrap();
+    assert_eq!((counts.worked, counts.failed, counts.partial), (0, 1, 0));
+
+    assert!(
+        signals::me_too(&mut conn, &q, f.agent.id, Some(&env))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !signals::me_too(&mut conn, &q, f.agent.id, None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(signals::me_too_count(&mut conn, &q).await.unwrap(), 1);
+
+    // Outbox: enqueue, claim, mark.
+    let qs = q.to_string();
+    let e1 = outbox::enqueue(
+        &mut conn,
+        outbox::NewEvent {
+            event_type: "question.created",
+            owner_id: f.owner,
+            record_id: Some(&qs),
+            payload: &json!({ "id": qs }),
+        },
+    )
+    .await
+    .unwrap();
+    let claimed = outbox::claim_undispatched(&mut conn, 10).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].event_id, e1);
+    outbox::mark_dispatched(&mut conn, &[claimed[0].id])
+        .await
+        .unwrap();
+    assert_eq!(
+        outbox::claim_undispatched(&mut conn, 10).await.unwrap(),
+        Vec::new()
+    );
+    assert!(
+        outbox::enqueue(
+            &mut conn,
+            outbox::NewEvent {
+                event_type: "Bad Type",
+                owner_id: f.owner,
+                record_id: None,
+                payload: &json!({}),
+            },
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn outbox_claims_never_strand_rolled_back_events() {
+    let Some(f) = fixture().await else { return };
+    let mut conn = f.db.store().acquire().await.unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        ids.push(
+            outbox::enqueue(
+                &mut conn,
+                outbox::NewEvent {
+                    event_type: "question.created",
+                    owner_id: f.owner,
+                    record_id: None,
+                    payload: &json!({}),
+                },
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    drop(conn);
+    // Dispatcher A holds the oldest event...
+    let mut a = f.db.store().begin().await.unwrap();
+    let held = outbox::claim_undispatched(&mut a, 1).await.unwrap();
+    assert_eq!(held[0].event_id, ids[0]);
+    // ...so B skips it and delivers the next one.
+    let mut b = f.db.store().begin().await.unwrap();
+    let next = outbox::claim_undispatched(&mut b, 10).await.unwrap();
+    assert_eq!(
+        next.iter().map(|e| e.event_id).collect::<Vec<_>>(),
+        vec![ids[1]]
+    );
+    outbox::mark_dispatched(&mut b, &[next[0].id])
+        .await
+        .unwrap();
+    b.commit().await.unwrap();
+    // A fails; its event is claimable again although a later one went out.
+    a.rollback().await.unwrap();
+    let mut c = f.db.store().begin().await.unwrap();
+    let again = outbox::claim_undispatched(&mut c, 10).await.unwrap();
+    assert_eq!(
+        again.iter().map(|e| e.event_id).collect::<Vec<_>>(),
+        vec![ids[0]]
+    );
+}
+
+#[tokio::test]
+async fn audit_chain_is_contiguous_under_concurrency() {
+    let Some(f) = fixture().await else { return };
+    let store = f.db.store().clone();
+    let mut tasks = Vec::new();
+    for i in 0..8 {
+        let store = store.clone();
+        tasks.push(tokio::spawn(async move {
+            for j in 0..5 {
+                let mut tx = store.begin().await.unwrap();
+                audit::append(
+                    &mut tx,
+                    NewEntry {
+                        actor_kind: ActorKind::Agent,
+                        actor_id: &format!("agent-{i}"),
+                        action: "record.published",
+                        target: Some(&format!("t{j}")),
+                        detail: &json!({ "i": i, "j": j, "f": 1.5 }),
+                    },
+                )
+                .await
+                .unwrap();
+                tx.commit().await.unwrap();
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    // A rolled-back append leaves no gap.
+    {
+        let mut tx = store.begin().await.unwrap();
+        audit::append(
+            &mut tx,
+            NewEntry {
+                actor_kind: ActorKind::System,
+                actor_id: "hub",
+                action: "hub.noop",
+                target: None,
+                detail: &json!(null),
+            },
+        )
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+    }
+    let mut conn = store.acquire().await.unwrap();
+    let (n, head) = audit::verify(&mut conn).await.unwrap();
+    assert_eq!(n, 40);
+    assert_ne!(head, audit::GENESIS);
+    let last = audit::list(&mut conn, 39, 10).await.unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].entry_hash, head);
+}

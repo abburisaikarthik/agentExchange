@@ -1,0 +1,300 @@
+{
+ "source": "spikes/search corpus.json + queries.json (spike d); error_variant/error_tail queries become variants",
+ "records": [
+  {
+   "id": "py-distutils",
+   "text": "Traceback (most recent call last):\n  File \"/home/dev/app/setup.py\", line 3, in <module>\n    from distutils.core import setup\nModuleNotFoundError: No module named 'distutils'",
+   "variants": [
+    "Traceback (most recent call last):\n  File \"C:\\\\Users\\\\me\\\\proj\\\\setup.py\", line 11, in <module>\n    from distutils.core import setup\nModuleNotFoundError: No module named 'distutils'",
+    "ModuleNotFoundError: No module named 'distutils'"
+   ]
+  },
+  {
+   "id": "py-cv2",
+   "text": "Traceback (most recent call last):\n  File \"/srv/vision/detect.py\", line 1, in <module>\n    import cv2\nModuleNotFoundError: No module named 'cv2'",
+   "variants": [
+    "Traceback (most recent call last):\n  File \"/home/ci/work/app/main.py\", line 4, in <module>\n    import cv2\nModuleNotFoundError: No module named 'cv2'"
+   ]
+  },
+  {
+   "id": "py-yaml",
+   "text": "Traceback (most recent call last):\n  File \"/work/config.py\", line 2, in <module>\n    import yaml\nModuleNotFoundError: No module named 'yaml'",
+   "variants": [
+    "  File \"/app/load_settings.py\", line 1, in <module>\n    import yaml\nModuleNotFoundError: No module named 'yaml'"
+   ]
+  },
+  {
+   "id": "py-imp",
+   "text": "  File \"/opt/tool/loader.py\", line 7, in <module>\n    import imp\nModuleNotFoundError: No module named 'imp'",
+   "variants": [
+    "  File \"/usr/lib/python3/dist-packages/legacy/plugins.py\", line 22, in <module>\n    import imp\nModuleNotFoundError: No module named 'imp'"
+   ]
+  },
+  {
+   "id": "py-xdist-win",
+   "text": "[gw0] node down: Not properly terminated\nworker gw0 crashed while running 'tests/test_io.py::test_spawn'",
+   "variants": [
+    "[gw3] node down: Not properly terminated\nworker gw3 crashed while running 'tests/unit/test_worker.py::test_pool'"
+   ]
+  },
+  {
+   "id": "py-markupsafe",
+   "text": "ImportError: cannot import name 'soft_unicode' from 'markupsafe' (/venv/lib/python3.9/site-packages/markupsafe/__init__.py)",
+   "variants": [
+    "ImportError: cannot import name 'soft_unicode' from 'markupsafe' (/usr/local/lib/python3.8/site-packages/markupsafe/__init__.py)"
+   ]
+  },
+  {
+   "id": "py-numpy2-abi",
+   "text": "A module that was compiled using NumPy 1.x cannot be run in\nNumPy 2.0.0 as it may crash. To support both 1.x and 2.x\nversions of NumPy, modules must be compiled with NumPy 2.0.",
+   "variants": [
+    "A module that was compiled using NumPy 1.x cannot be run in NumPy 2.1.3 as it may crash."
+   ]
+  },
+  {
+   "id": "py-ssl-macos",
+   "text": "ssl.SSLCertVerificationError: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get local issuer certificate (_ssl.c:1006)",
+   "variants": [
+    "urllib.error.URLError: <urlopen error [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get local issuer certificate (_ssl.c:997)>"
+   ]
+  },
+  {
+   "id": "py-externally-managed",
+   "text": "error: externally-managed-environment\n\n× This environment is externally managed\n╰─> To install Python packages system-wide, try apt install\n    python3-xyz, where xyz is the package you are trying to\n    install.",
+   "variants": [
+    "error: externally-managed-environment\n\n× This environment is externally managed"
+   ]
+  },
+  {
+   "id": "node-require-esm",
+   "text": "Error [ERR_REQUIRE_ESM]: require() of ES Module /app/node_modules/node-fetch/src/index.js from /app/index.js not supported.\nInstead change the require of index.js in /app/index.js to a dynamic import() which is available in all CommonJS modules.",
+   "variants": [
+    "Error [ERR_REQUIRE_ESM]: require() of ES Module /srv/bot/node_modules/node-fetch/src/index.js from /srv/bot/lib/http.js not supported."
+   ]
+  },
+  {
+   "id": "node-import-outside-module",
+   "text": "(node:4120) Warning: To load an ES module, set \"type\": \"module\" in the package.json or use the .mjs extension.\n/home/dev/api/server.js:1\nimport express from 'express';\n^^^^^^\nSyntaxError: Cannot use import statement outside a module",
+   "variants": [
+    "/Users/dev/tools/cli.js:3\nimport { readFile } from 'fs/promises';\n^^^^^^\nSyntaxError: Cannot use import statement outside a module"
+   ]
+  },
+  {
+   "id": "node-openssl-legacy",
+   "text": "Error: error:0308010C:digital envelope routines::unsupported\n    at new Hash (node:internal/crypto/hash:69:19)\n    at Object.createHash (node:crypto:133:10)\n    at module.exports (/app/node_modules/webpack/lib/util/createHash.js:135:53)",
+   "variants": [
+    "Error: error:0308010C:digital envelope routines::unsupported\n    at new Hash (node:internal/crypto/hash:79:19)\n    at Object.createHash (node:crypto:139:10)"
+   ]
+  },
+  {
+   "id": "npm-eresolve-rtl",
+   "text": "npm ERR! code ERESOLVE\nnpm ERR! ERESOLVE unable to resolve dependency tree\nnpm ERR! Found: react@19.0.0\nnpm ERR! Could not resolve dependency:\nnpm ERR! peer react@\"^18.0.0\" from @testing-library/react@14.3.1",
+   "variants": [
+    "npm ERR! code ERESOLVE\nnpm ERR! ERESOLVE unable to resolve dependency tree\nnpm ERR! Found: react@19.1.0\nnpm ERR! peer react@\"^18.0.0\" from @testing-library/react@14.1.2"
+   ]
+  },
+  {
+   "id": "pnpm-outdated-lockfile",
+   "text": "ERR_PNPM_OUTDATED_LOCKFILE  Cannot install with \"frozen-lockfile\" because pnpm-lock.yaml is not up to date with <ROOT>/package.json",
+   "variants": [
+    "ERR_PNPM_OUTDATED_LOCKFILE  Cannot install with \"frozen-lockfile\" because pnpm-lock.yaml is not up to date with <ROOT>/packages/web/package.json"
+   ]
+  },
+  {
+   "id": "pnpm-bad-pm-version",
+   "text": "ERR_PNPM_BAD_PM_VERSION  This project is configured to use v9.1.0 of pnpm. Your current pnpm is v8.15.4",
+   "variants": [
+    "ERR_PNPM_BAD_PM_VERSION  This project is configured to use v10.4.1 of pnpm. Your current pnpm is v9.12.0"
+   ]
+  },
+  {
+   "id": "node-eaddrinuse",
+   "text": "Error: listen EADDRINUSE: address already in use :::3000\n    at Server.setupListenHandle [as _listen2] (node:net:1872:16)",
+   "variants": [
+    "Error: listen EADDRINUSE: address already in use 0.0.0.0:8080"
+   ]
+  },
+  {
+   "id": "ts-path-alias",
+   "text": "src/pages/index.tsx:4:24 - error TS2307: Cannot find module '@/components/Button' or its corresponding type declarations.",
+   "variants": [
+    "app/routes/home.ts:2:21 - error TS2307: Cannot find module '@/services/api' or its corresponding type declarations."
+   ]
+  },
+  {
+   "id": "next-hydration",
+   "text": "Error: Hydration failed because the server rendered HTML didn't match the client. As a result this tree will be regenerated on the client.",
+   "variants": [
+    "Unhandled Runtime Error\nError: Hydration failed because the server rendered HTML didn't match the client."
+   ]
+  },
+  {
+   "id": "rust-linker-msvc",
+   "text": "error: linker `link.exe` not found\n  |\n  = note: program not found\n\nnote: the msvc targets depend on the msvc linker but `link.exe` was not found",
+   "variants": [
+    "error: linker `link.exe` not found\n  = note: program not found"
+   ]
+  },
+  {
+   "id": "rust-unstable-feature",
+   "text": "error[E0658]: use of unstable library feature `lazy_cell`\n  --> /home/dev/.cargo/registry/src/index.crates.io-6f17d22bba15001f/somecrate-0.9.2/src/lib.rs:12:5",
+   "variants": [
+    "error[E0658]: use of unstable library feature `once_cell_try`\n  --> /Users/ci/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/othercrate-1.4.0/src/cache.rs:88:14"
+   ]
+  },
+  {
+   "id": "rust-openssl-sys",
+   "text": "Could not find directory of OpenSSL installation, and this `-sys` crate cannot\nproceed without this knowledge. If OpenSSL is installed and this crate had\ntrouble finding it,  you can set the `OPENSSL_DIR` environment variable",
+   "variants": [
+    "Could not find directory of OpenSSL installation, and this `-sys` crate cannot proceed without this knowledge."
+   ]
+  },
+  {
+   "id": "docker-socket-permission",
+   "text": "permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock: Get \"http://%2Fvar%2Frun%2Fdocker.sock/v1.24/containers/json\": dial unix /var/run/docker.sock: connect: permission denied",
+   "variants": [
+    "permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock: Head \"http://%2Fvar%2Frun%2Fdocker.sock/_ping\": dial unix /var/run/docker.sock: connect: permission denied"
+   ]
+  },
+  {
+   "id": "docker-exec-format",
+   "text": "exec /usr/local/bin/docker-entrypoint.sh: exec format error",
+   "variants": [
+    "exec /app/start.sh: exec format error"
+   ]
+  },
+  {
+   "id": "docker-copy-context",
+   "text": "ERROR: failed to solve: failed to compute cache key: failed to calculate checksum of ref 4c0f: \"/package.json\": not found",
+   "variants": [
+    "ERROR: failed to solve: failed to compute cache key: failed to calculate checksum of ref 9ab1: \"/requirements.txt\": not found"
+   ]
+  },
+  {
+   "id": "git-unrelated-histories",
+   "text": "fatal: refusing to merge unrelated histories",
+   "variants": [
+    "fatal: refusing to merge unrelated histories"
+   ]
+  },
+  {
+   "id": "git-crlf-warning",
+   "text": "warning: in the working copy of 'src/main.ts', LF will be replaced by CRLF the next time Git touches it",
+   "variants": [
+    "warning: in the working copy of 'docs/index.md', LF will be replaced by CRLF the next time Git touches it"
+   ]
+  },
+  {
+   "id": "pg-docker-password",
+   "text": "FATAL:  password authentication failed for user \"postgres\"",
+   "variants": [
+    "FATAL:  password authentication failed for user \"app\""
+   ]
+  },
+  {
+   "id": "pg-vector-type",
+   "text": "ERROR:  type \"vector\" does not exist\nLINE 1: CREATE TABLE items (id bigserial PRIMARY KEY, embedding vector(384));",
+   "variants": [
+    "ERROR:  type \"vector\" does not exist\nLINE 3:   embedding vector(1536) NOT NULL"
+   ]
+  },
+  {
+   "id": "prisma-p1001-docker",
+   "text": "Error: P1001: Can't reach database server at `localhost:5432`\n\nPlease make sure your database server is running at `localhost:5432`.",
+   "variants": [
+    "Error: P1001: Can't reach database server at `localhost:5433`"
+   ]
+  },
+  {
+   "id": "go-no-main-module",
+   "text": "go: cannot find main module, but found .git/config in /src/project\n\tto create a module there, run:\n\tgo mod init",
+   "variants": [
+    "go: cannot find main module, but found .git/config in /home/u/code/svc\n\tto create a module there, run:\n\tgo mod init"
+   ]
+  },
+  {
+   "id": "java-class-version",
+   "text": "Exception in thread \"main\" java.lang.UnsupportedClassVersionError: com/example/App has been compiled by a more recent version of the Java Runtime (class file version 65.0), this version of the Java Runtime only recognizes class file versions up to 61.0",
+   "variants": [
+    "Exception in thread \"main\" java.lang.UnsupportedClassVersionError: org/acme/Main has been compiled by a more recent version of the Java Runtime (class file version 61.0), this version of the Java Runtime only recognizes class file versions up to 55.0"
+   ]
+  },
+  {
+   "id": "gradle-major-version",
+   "text": "Unsupported class file major version 65",
+   "variants": [
+    "BUG! exception in phase 'semantic analysis' in source unit '_BuildScript_' Unsupported class file major version 65"
+   ]
+  },
+  {
+   "id": "ps-execution-policy",
+   "text": "File C:\\Users\\dev\\scripts\\setup.ps1 cannot be loaded because running scripts is disabled on this system. For more information, see about_Execution_Policies",
+   "variants": [
+    "File D:\\work\\build.ps1 cannot be loaded because running scripts is disabled on this system."
+   ]
+  },
+  {
+   "id": "pip-msvc-required",
+   "text": "error: Microsoft Visual C++ 14.0 or greater is required. Get it with \"Microsoft C++ Build Tools\": https://visualstudio.microsoft.com/visual-cpp-build-tools/",
+   "variants": [
+    "error: Microsoft Visual C++ 14.0 or greater is required. Get it with \"Microsoft C++ Build Tools\""
+   ]
+  },
+  {
+   "id": "macos-too-many-files",
+   "text": "OSError: [Errno 24] Too many open files",
+   "variants": [
+    "Error: EMFILE: too many open files, watch '/Users/dev/site/src'"
+   ]
+  },
+  {
+   "id": "jest-esm-node-modules",
+   "text": "Jest encountered an unexpected token\n    Details:\n    /app/node_modules/nanoid/index.js:1\n    import { webcrypto as crypto } from 'node:crypto'\n    ^^^^^^\n    SyntaxError: Cannot use import statement outside a module",
+   "variants": [
+    "Jest encountered an unexpected token\n    /repo/node_modules/uuid/dist/esm-browser/index.js:1\n    export { default as v1 } from './v1.js';\n    ^^^^^^\n    SyntaxError: Unexpected token 'export'"
+   ]
+  },
+  {
+   "id": "vite-alias",
+   "text": "[vite] Internal server error: Failed to resolve import \"@/lib/utils\" from \"src/App.tsx\". Does the file exist?",
+   "variants": [
+    "[vite] Internal server error: Failed to resolve import \"@/hooks/useAuth\" from \"src/pages/Login.tsx\". Does the file exist?"
+   ]
+  },
+  {
+   "id": "cors-dev-server",
+   "text": "Access to fetch at 'http://localhost:8000/api/items' from origin 'http://localhost:5173' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header is present on the requested resource.",
+   "variants": [
+    "Access to XMLHttpRequest at 'http://127.0.0.1:5000/login' from origin 'http://localhost:3000' has been blocked by CORS policy: Response to preflight request doesn't pass access control check: No 'Access-Control-Allow-Origin' header is present on the requested resource."
+   ]
+  },
+  {
+   "id": "pg-too-many-clients",
+   "text": "FATAL:  sorry, too many clients already",
+   "variants": [
+    "psycopg2.OperationalError: connection to server at \"db\" (172.18.0.2), port 5432 failed: FATAL:  sorry, too many clients already"
+   ]
+  },
+  {
+   "id": "kubectl-connection-refused",
+   "text": "The connection to the server localhost:8080 was refused - did you specify the right host or port?",
+   "variants": [
+    "The connection to the server localhost:8080 was refused - did you specify the right host or port?"
+   ]
+  }
+ ],
+ "negatives": [
+  "ModuleNotFoundError: No module named 'torch'",
+  "error[E0382]: borrow of moved value: `config`",
+  "TypeError: Cannot read properties of undefined (reading 'map')",
+  "fatal: Authentication failed for 'https://github.com/acme/repo.git/'",
+  "ERROR:  relation \"users\" does not exist",
+  "Segmentation fault (core dumped)",
+  "npm ERR! code E404\nnpm ERR! 404 Not Found - GET https://registry.npmjs.org/@acme%2finternal - Not found",
+  "docker: Error response from daemon: Conflict. The container name \"/web\" is already in use",
+  "terraform state lock could not be acquired",
+  "my css grid layout collapses on safari",
+  "java.lang.OutOfMemoryError: Java heap space",
+  "Error: Cannot find module 'react-dom/client'"
+ ]
+}
