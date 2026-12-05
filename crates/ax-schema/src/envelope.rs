@@ -232,6 +232,14 @@ pub enum EnvelopeError {
     /// The signature does not verify.
     #[error("bad signature")]
     BadSignature,
+    /// The record ID names a different hub than `origin`.
+    #[error("record {id} does not belong to origin hub {origin}")]
+    OriginMismatch {
+        /// The record ID.
+        id: String,
+        /// The stated origin.
+        origin: String,
+    },
     /// The envelope could not be canonicalized.
     #[error(transparent)]
     Crypto(#[from] ax_crypto::Error),
@@ -294,12 +302,21 @@ impl Envelope {
         if ax_crypto::hash_json(&unsigned)? != stated {
             return Err(EnvelopeError::HashMismatch);
         }
+        let envelope: Self = serde_json::from_value(raw.clone())
+            .map_err(|e| EnvelopeError::Malformed(e.to_string()))?;
+        // A record ID names its origin hub; a mismatch is conflicting
+        // provenance.
+        if envelope.unsigned.id.hub() != &envelope.unsigned.origin {
+            return Err(EnvelopeError::OriginMismatch {
+                id: envelope.unsigned.id.to_string(),
+                origin: envelope.unsigned.origin.to_string(),
+            });
+        }
         let key = key_for(&sig.key_id, created_at)
             .ok_or_else(|| EnvelopeError::UnknownKey(sig.key_id.to_string()))?;
         key.verify_revision(&stated, &sig.sig)
             .map_err(|_| EnvelopeError::BadSignature)?;
-
-        serde_json::from_value(raw.clone()).map_err(|e| EnvelopeError::Malformed(e.to_string()))
+        Ok(envelope)
     }
 
     /// Serialize to JSON for storage or transport.
@@ -401,6 +418,22 @@ mod tests {
         assert!(matches!(
             Envelope::verify_json(&alg, keys(&key)),
             Err(EnvelopeError::UnsupportedAlg(_))
+        ));
+    }
+
+    #[test]
+    fn record_id_must_match_origin() {
+        let key = SigningKey::generate().unwrap();
+        let other = SigningKey::generate().unwrap().public_key().hub_id();
+        let env = UnsignedEnvelope {
+            id: RecordId::generate(&other),
+            ..sample(&key)
+        }
+        .seal(&key)
+        .unwrap();
+        assert!(matches!(
+            Envelope::verify_json(&env.to_json(), keys(&key)),
+            Err(EnvelopeError::OriginMismatch { .. })
         ));
     }
 

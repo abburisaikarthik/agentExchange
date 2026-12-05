@@ -33,7 +33,7 @@ async fn world() -> Option<World> {
     let db = TestDb::new().await?;
     let key = SigningKey::generate().unwrap();
     let key_pk = key.public_key();
-    let hub = Hub::new(db.store().clone(), key);
+    let mut hub = Hub::new(db.store().clone(), key);
     hub.bootstrap().await.unwrap();
     hub.bootstrap().await.unwrap();
 
@@ -379,6 +379,46 @@ async fn secrets_are_redacted_before_signing() {
     let body = stored_body(&w, &q.id).await;
     assert!(!body.to_string().contains(&token));
     assert!(body.to_string().contains("ModuleNotFoundError"));
+}
+
+#[tokio::test]
+async fn rotated_signing_key_keeps_the_hub_id() {
+    let Some(w) = world().await else { return };
+    let hub_id = w.hub.hub_id().clone();
+    let rotated = SigningKey::generate().unwrap();
+    let unregistered = SigningKey::generate().unwrap();
+    {
+        let mut conn = w.db.store().acquire().await.unwrap();
+        identity::insert_hub_key(
+            &mut conn,
+            &rotated.public_key(),
+            false,
+            time::OffsetDateTime::now_utc() - time::Duration::seconds(1),
+        )
+        .await
+        .unwrap();
+    }
+    let mut hub = Hub::new(w.db.store().clone(), unregistered);
+    assert_eq!(hub.bootstrap().await.unwrap_err().code(), "conflict");
+
+    let mut hub = Hub::new(w.db.store().clone(), rotated);
+    assert_ne!(hub.hub_id(), &hub_id, "provisional ID before bootstrap");
+    hub.bootstrap().await.unwrap();
+    assert_eq!(hub.hub_id(), &hub_id);
+    let a = hub.caller(w.a.agent.id).await.unwrap();
+    let res = hub
+        .post_solution(
+            &a,
+            PostSolution {
+                question: question("error: rotated keys keep the hub id"),
+                answer: answer("python -m pip install -U setuptools"),
+                space: None,
+                confirm_new: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.answer.id.hub(), &hub_id);
 }
 
 #[tokio::test]

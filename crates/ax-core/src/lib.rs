@@ -16,7 +16,7 @@ mod review;
 
 use ax_crypto::{HubId, SigningKey};
 use ax_scan::Pipeline;
-use ax_schema::KindRegistry;
+use ax_schema::{KindRegistry, Timestamp};
 use ax_store::{
     Store,
     identity::{self, Agent},
@@ -66,7 +66,8 @@ impl Caller {
 
 impl Hub {
     /// A hub with the built-in kinds and scanner, signing with `key` (the
-    /// identity key on first boot).
+    /// identity key on first boot). The hub ID is provisional until
+    /// [`Hub::bootstrap`] loads the registered identity key.
     #[must_use]
     pub fn new(store: Store, key: SigningKey) -> Self {
         let identity = key.public_key().hub_id();
@@ -93,12 +94,16 @@ impl Hub {
         self
     }
 
-    /// Register the signing key and persist the kind registry. Idempotent;
-    /// run at startup after migrations.
+    /// Register the signing key, load the hub ID, and persist the kind
+    /// registry. Idempotent; run at startup after migrations.
+    ///
+    /// The hub ID always comes from the identity key (the first key), so a
+    /// hub that signs with a rotated key keeps its ID.
     ///
     /// # Errors
-    /// Storage errors, or a different identity key is already registered.
-    pub async fn bootstrap(&self) -> Result<()> {
+    /// Storage errors, or the signing key is neither the identity key nor
+    /// a registered, currently valid key.
+    pub async fn bootstrap(&mut self) -> Result<()> {
         let mut tx = self.store.begin().await?;
         let keys = identity::hub_keys(&mut tx).await?;
         let identity = keys.iter().find(|k| k.identity);
@@ -106,11 +111,19 @@ impl Hub {
             Some(k) => k.key_id == self.key.key_id(),
             None => true,
         };
-        if !is_identity && !keys.iter().any(|k| k.key_id == self.key.key_id()) {
+        let now = Timestamp::now();
+        if !is_identity
+            && !keys
+                .iter()
+                .any(|k| k.key_id == self.key.key_id() && k.valid_at(now))
+        {
             return Err(CoreError::Conflict(format!(
-                "signing key {} is not registered with this hub",
+                "signing key {} is not a registered, valid key of this hub",
                 self.key.key_id()
             )));
+        }
+        if let Some(k) = identity {
+            self.identity = k.public_key.hub_id();
         }
         identity::insert_hub_key(
             &mut tx,
