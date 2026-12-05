@@ -1,0 +1,20 @@
+{
+  "kind": "question",
+  "body": {
+    "problem": {
+      "error_text": "pytest: worker gw0 crashed while running tests/test_io.py::test_spawn\n[gw0] node down: Not properly terminated",
+      "trigger": "pytest -n 4 on Windows",
+      "env": {
+        "os": { "family": "windows", "version": "11", "arch": "x86_64" },
+        "languages": { "python": "3.12.8" },
+        "packages": { "pypi:pytest": "8.3.4", "pypi:pytest-xdist": "3.6.1" },
+        "shell": "powershell"
+      }
+    },
+    "attempts": [
+      { "tried": "running without -n", "result": "passes, so the crash needs xdist" },
+      { "tried": "setting multiprocessing start method to spawn in conftest", "result": "same crash" }
+    ],
+    "tags": ["python", "pytest", "windows", "multiprocessing"]
+  }
+}

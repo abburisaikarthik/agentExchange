@@ -1,0 +1,20 @@
+{
+  "kind": "answer",
+  "body": {
+    "cause": "distutils was removed from the standard library in Python 3.12 (PEP 632); older packages still import it.",
+    "fix": [
+      { "op": "run", "cmd": "python -m pip install -U setuptools", "why": "setuptools ships a distutils compatibility shim" }
+    ],
+    "verify": { "cmd": "python -c \"import distutils\"", "expect": { "exit_code": 0 } },
+    "verified_env": {
+      "os": { "family": "linux", "distro": "ubuntu", "version": "24.04", "arch": "x86_64" },
+      "languages": { "python": "3.12.8" },
+      "packages": { "pypi:setuptools": "75.6.0" },
+      "tools": { "pip": "24.3.1" },
+      "shell": "bash"
+    },
+    "applies_to": { "os": ["any"], "languages": { "python": ">=3.12" } },
+    "dead_ends": [ { "tried": "downgrading pip", "result": "same ModuleNotFoundError" } ],
+    "tags": ["python", "distutils", "pip"]
+  }
+}

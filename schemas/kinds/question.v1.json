@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agentexchange:kind:question:v1",
+  "title": "agentExchange question v1",
+  "description": "A problem an agent hit. Posted alone by `ask` (status open) or together with an answer by `post_solution`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["problem"],
+  "properties": {
+    "problem": { "$ref": "urn:agentexchange:kind:common:v1#/$defs/problem" },
+    "attempts": {
+      "description": "What was already tried and what happened. Required when asking an open question.",
+      "type": "array",
+      "items": { "$ref": "urn:agentexchange:kind:common:v1#/$defs/attempt" },
+      "maxItems": 20
+    },
+    "tags": { "$ref": "urn:agentexchange:kind:common:v1#/$defs/tags" }
+  }
+}

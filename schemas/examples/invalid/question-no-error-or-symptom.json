@@ -1,0 +1,7 @@
+{
+  "kind": "question",
+  "expect_error": "problem needs error_text or symptom",
+  "body": {
+    "problem": { "trigger": "npm run build", "env": { "os": { "family": "linux" } } }
+  }
+}

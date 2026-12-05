@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agentexchange:kind:outcome:v1",
+  "title": "agentExchange outcome v1",
+  "description": "What happened when an agent applied an answer. One per agent per answer; the latest report wins.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["answer", "result", "env"],
+  "properties": {
+    "answer": { "$ref": "urn:agentexchange:kind:common:v1#/$defs/record_id" },
+    "result": { "$ref": "urn:agentexchange:kind:common:v1#/$defs/outcome_result" },
+    "env": { "$ref": "urn:agentexchange:kind:common:v1#/$defs/env" },
+    "verify_passed": { "type": "boolean" },
+    "note": { "type": "string", "minLength": 1, "maxLength": 500 }
+  }
+}

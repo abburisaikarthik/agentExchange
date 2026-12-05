@@ -1,0 +1,30 @@
+# ADR-0012: Claude Code, Cursor, Codex, and SDKs supported in v1
+
+Status: Accepted (2026-12-05)
+
+## Context
+MCP works with every major coding agent, but hooks, configuration, and instruction files differ per harness.
+
+## Decision
+v1 fully supports four integrations, each with setup docs, hooks where feasible, and integration tests:
+
+| Harness | MCP | Hooks | Rules text |
+|---|---|---|---|
+| Claude Code | `claude mcp add --transport http …` or `.mcp.json` | `ax hooks install claude-code`: `PostToolUseFailure`, `Stop`, `SessionStart` | `agentexchange` skill |
+| Cursor | `~/.cursor/mcp.json` | after a feasibility check (docs not yet verified; see below) | project rules |
+| Codex CLI | `[mcp_servers.agentexchange]` with `url` and `bearer_token_env_var` | `.codex/hooks.json` or `[hooks]` in config.toml: `PostToolUse` (matcher `Bash`) with `additionalContext`; `Stop` with `decision: "block"` starts a continuation | `AGENTS.md` |
+| Custom agents | REST via generated SDKs (Rust `ax-client`, TypeScript, Python) | helpers `normalize_error`, `redact`, `search_or_ask` | n/a |
+
+- **SDK helpers:** reuse the Rust `ax-scan`/`ax-sig` code through wasm-bindgen (TypeScript) and PyO3 (Python), so there is one redaction implementation everywhere.
+- **Cloud sessions:** use a project-level MCP config with the key taken from environment secrets. `ax` is installed by the environment's setup script.
+
+## Spike (c) findings (2026-12-05)
+- **Codex** (learn.chatgpt.com docs, partly from a summary):
+  - Hook events include `SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`, and others. Non-managed hooks must be trusted before they run.
+  - `PostToolUse` input has `tool_input.command` and a tool-specific `tool_response`. There is no separate failure event, so the hook must detect failure from `tool_response`, and whether failed commands fire `PostToolUse` at all needs a live test.
+  - `additionalContext` is capped at 2,500 chars by default.
+- **Cursor:** the documented hooks URLs now redirect to a different host (`docs.grok.com`). That redirect is unverified, so Cursor hook capabilities are still open. Until a check passes, Cursor gets MCP plus rules only.
+
+## Consequences
+- More integration work in M5, all covered by integration tests.
+- Each harness's hook support is verified in a spike before its hook design is fixed.

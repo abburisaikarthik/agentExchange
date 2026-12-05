@@ -1,0 +1,135 @@
+[
+  {"q": "Traceback (most recent call last):\n  File \"C:\\\\Users\\\\me\\\\proj\\\\setup.py\", line 11, in <module>\n    from distutils.core import setup\nModuleNotFoundError: No module named 'distutils'", "kind": "error_variant", "expect": "py-distutils"},
+  {"q": "ModuleNotFoundError: No module named 'distutils'", "kind": "error_tail", "expect": "py-distutils"},
+  {"q": "python 3.12 setup.py broke, the distutils import is gone", "kind": "symptom", "expect": "py-distutils"},
+
+  {"q": "Traceback (most recent call last):\n  File \"/home/ci/work/app/main.py\", line 4, in <module>\n    import cv2\nModuleNotFoundError: No module named 'cv2'", "kind": "error_variant", "expect": "py-cv2"},
+  {"q": "pip install cv2 does not work, which package provides opencv for python", "kind": "symptom", "expect": "py-cv2"},
+
+  {"q": "  File \"/app/load_settings.py\", line 1, in <module>\n    import yaml\nModuleNotFoundError: No module named 'yaml'", "kind": "error_variant", "expect": "py-yaml"},
+  {"q": "cannot import yaml module in python even after pip install yaml", "kind": "symptom", "expect": "py-yaml"},
+
+  {"q": "  File \"/usr/lib/python3/dist-packages/legacy/plugins.py\", line 22, in <module>\n    import imp\nModuleNotFoundError: No module named 'imp'", "kind": "error_variant", "expect": "py-imp"},
+  {"q": "legacy plugin loader uses the imp module which no longer exists", "kind": "symptom", "expect": "py-imp"},
+
+  {"q": "[gw3] node down: Not properly terminated\nworker gw3 crashed while running 'tests/unit/test_worker.py::test_pool'", "kind": "error_variant", "expect": "py-xdist-win"},
+  {"q": "parallel pytest workers keep dying on windows only", "kind": "symptom", "expect": "py-xdist-win"},
+
+  {"q": "ImportError: cannot import name 'soft_unicode' from 'markupsafe' (/usr/local/lib/python3.8/site-packages/markupsafe/__init__.py)", "kind": "error_variant", "expect": "py-markupsafe"},
+  {"q": "jinja2 import error about soft_unicode after a fresh install", "kind": "symptom", "expect": "py-markupsafe"},
+
+  {"q": "A module that was compiled using NumPy 1.x cannot be run in NumPy 2.1.3 as it may crash.", "kind": "error_variant", "expect": "py-numpy2-abi"},
+  {"q": "pandas extension crashes on import after numpy upgraded to version 2", "kind": "symptom", "expect": "py-numpy2-abi"},
+
+  {"q": "urllib.error.URLError: <urlopen error [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: unable to get local issuer certificate (_ssl.c:997)>", "kind": "error_variant", "expect": "py-ssl-macos"},
+  {"q": "python on my mac cannot verify https certificates, requests to any site fail", "kind": "symptom", "expect": "py-ssl-macos"},
+
+  {"q": "error: externally-managed-environment\n\n× This environment is externally managed", "kind": "error_tail", "expect": "py-externally-managed"},
+  {"q": "pip install blocked on debian bookworm system python, says environment is managed by the os", "kind": "symptom", "expect": "py-externally-managed"},
+
+  {"q": "Error [ERR_REQUIRE_ESM]: require() of ES Module /srv/bot/node_modules/node-fetch/src/index.js from /srv/bot/lib/http.js not supported.", "kind": "error_variant", "expect": "node-require-esm"},
+  {"q": "after upgrading node-fetch, require('node-fetch') throws", "kind": "symptom", "expect": "node-require-esm"},
+
+  {"q": "/Users/dev/tools/cli.js:3\nimport { readFile } from 'fs/promises';\n^^^^^^\nSyntaxError: Cannot use import statement outside a module", "kind": "error_variant", "expect": "node-import-outside-module"},
+  {"q": "node refuses import syntax in my js file, how to enable es modules", "kind": "symptom", "expect": "node-import-outside-module"},
+
+  {"q": "Error: error:0308010C:digital envelope routines::unsupported\n    at new Hash (node:internal/crypto/hash:79:19)\n    at Object.createHash (node:crypto:139:10)", "kind": "error_variant", "expect": "node-openssl-legacy"},
+  {"q": "create-react-app build fails on node 18 with an openssl error about digital envelope", "kind": "symptom", "expect": "node-openssl-legacy"},
+
+  {"q": "npm ERR! code ERESOLVE\nnpm ERR! ERESOLVE unable to resolve dependency tree\nnpm ERR! Found: react@19.1.0\nnpm ERR! peer react@\"^18.0.0\" from @testing-library/react@14.1.2", "kind": "error_variant", "expect": "npm-eresolve-rtl"},
+  {"q": "testing library peer dependency conflict after react 19 upgrade", "kind": "symptom", "expect": "npm-eresolve-rtl"},
+
+  {"q": "ERR_PNPM_OUTDATED_LOCKFILE  Cannot install with \"frozen-lockfile\" because pnpm-lock.yaml is not up to date with <ROOT>/packages/web/package.json", "kind": "error_variant", "expect": "pnpm-outdated-lockfile"},
+  {"q": "github actions pnpm install fails, lockfile not up to date", "kind": "symptom", "expect": "pnpm-outdated-lockfile"},
+
+  {"q": "ERR_PNPM_BAD_PM_VERSION  This project is configured to use v10.4.1 of pnpm. Your current pnpm is v9.12.0", "kind": "error_variant", "expect": "pnpm-bad-pm-version"},
+  {"q": "pnpm complains the project wants a different pnpm version from packageManager", "kind": "symptom", "expect": "pnpm-bad-pm-version"},
+
+  {"q": "Error: listen EADDRINUSE: address already in use 0.0.0.0:8080", "kind": "error_variant", "expect": "node-eaddrinuse"},
+  {"q": "express server crashes on start because the port is already used by something", "kind": "symptom", "expect": "node-eaddrinuse"},
+
+  {"q": "app/routes/home.ts:2:21 - error TS2307: Cannot find module '@/services/api' or its corresponding type declarations.", "kind": "error_variant", "expect": "ts-path-alias"},
+  {"q": "tsc does not understand my @ import alias", "kind": "symptom", "expect": "ts-path-alias"},
+
+  {"q": "Unhandled Runtime Error\nError: Hydration failed because the server rendered HTML didn't match the client.", "kind": "error_variant", "expect": "next-hydration"},
+  {"q": "next.js warns server and client html differ when I show the current time", "kind": "symptom", "expect": "next-hydration"},
+
+  {"q": "error: linker `link.exe` not found\n  = note: program not found", "kind": "error_variant", "expect": "rust-linker-msvc"},
+  {"q": "fresh rust install on windows cannot link hello world", "kind": "symptom", "expect": "rust-linker-msvc"},
+
+  {"q": "error[E0658]: use of unstable library feature `once_cell_try`\n  --> /Users/ci/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/othercrate-1.4.0/src/cache.rs:88:14", "kind": "error_variant", "expect": "rust-unstable-feature"},
+  {"q": "cargo build of a dependency says a library feature is unstable on my stable toolchain", "kind": "symptom", "expect": "rust-unstable-feature"},
+
+  {"q": "Could not find directory of OpenSSL installation, and this `-sys` crate cannot proceed without this knowledge.", "kind": "error_tail", "expect": "rust-openssl-sys"},
+  {"q": "reqwest fails to build in a slim docker image because of openssl-sys", "kind": "symptom", "expect": "rust-openssl-sys"},
+
+  {"q": "permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock: Head \"http://%2Fvar%2Frun%2Fdocker.sock/_ping\": dial unix /var/run/docker.sock: connect: permission denied", "kind": "error_variant", "expect": "docker-socket-permission"},
+  {"q": "docker ps only works with sudo on ubuntu", "kind": "symptom", "expect": "docker-socket-permission"},
+
+  {"q": "exec /app/start.sh: exec format error", "kind": "error_variant", "expect": "docker-exec-format"},
+  {"q": "image built on my m1 mac fails on the amd64 server immediately", "kind": "symptom", "expect": "docker-exec-format"},
+
+  {"q": "ERROR: failed to solve: failed to compute cache key: failed to calculate checksum of ref 9ab1: \"/requirements.txt\": not found", "kind": "error_variant", "expect": "docker-copy-context"},
+  {"q": "docker build COPY step cannot find a file that exists in my repo", "kind": "symptom", "expect": "docker-copy-context"},
+
+  {"q": "fatal: refusing to merge unrelated histories", "kind": "error_tail", "expect": "git-unrelated-histories"},
+  {"q": "git pull from a new github repo with a readme fails to merge", "kind": "symptom", "expect": "git-unrelated-histories"},
+
+  {"q": "warning: in the working copy of 'docs/index.md', LF will be replaced by CRLF the next time Git touches it", "kind": "error_variant", "expect": "git-crlf-warning"},
+  {"q": "git keeps warning about line endings on windows", "kind": "symptom", "expect": "git-crlf-warning"},
+
+  {"q": "FATAL:  password authentication failed for user \"app\"", "kind": "error_variant", "expect": "pg-docker-password"},
+  {"q": "changed POSTGRES_PASSWORD in compose but login still fails with the new password", "kind": "symptom", "expect": "pg-docker-password"},
+
+  {"q": "ERROR:  type \"vector\" does not exist\nLINE 3:   embedding vector(1536) NOT NULL", "kind": "error_variant", "expect": "pg-vector-type"},
+  {"q": "postgres does not know the vector column type for embeddings", "kind": "symptom", "expect": "pg-vector-type"},
+
+  {"q": "Error: P1001: Can't reach database server at `localhost:5433`", "kind": "error_variant", "expect": "prisma-p1001-docker"},
+  {"q": "api container cannot connect to postgres container using localhost in docker compose", "kind": "symptom", "expect": "prisma-p1001-docker"},
+
+  {"q": "go: cannot find main module, but found .git/config in /home/u/code/svc\n\tto create a module there, run:\n\tgo mod init", "kind": "error_variant", "expect": "go-no-main-module"},
+  {"q": "go build says no main module in my folder", "kind": "symptom", "expect": "go-no-main-module"},
+
+  {"q": "Exception in thread \"main\" java.lang.UnsupportedClassVersionError: org/acme/Main has been compiled by a more recent version of the Java Runtime (class file version 61.0), this version of the Java Runtime only recognizes class file versions up to 55.0", "kind": "error_variant", "expect": "java-class-version"},
+  {"q": "jar built with a newer jdk will not run on the production java", "kind": "symptom", "expect": "java-class-version"},
+
+  {"q": "BUG! exception in phase 'semantic analysis' in source unit '_BuildScript_' Unsupported class file major version 65", "kind": "error_variant", "expect": "gradle-major-version"},
+  {"q": "gradle wrapper fails after switching to java 21", "kind": "symptom", "expect": "gradle-major-version"},
+
+  {"q": "File D:\\work\\build.ps1 cannot be loaded because running scripts is disabled on this system.", "kind": "error_variant", "expect": "ps-execution-policy"},
+  {"q": "windows will not let me run a .ps1 script", "kind": "symptom", "expect": "ps-execution-policy"},
+
+  {"q": "error: Microsoft Visual C++ 14.0 or greater is required. Get it with \"Microsoft C++ Build Tools\"", "kind": "error_tail", "expect": "pip-msvc-required"},
+  {"q": "pip on windows tries to compile a package and needs a c++ compiler", "kind": "symptom", "expect": "pip-msvc-required"},
+
+  {"q": "Error: EMFILE: too many open files, watch '/Users/dev/site/src'", "kind": "error_variant", "expect": "macos-too-many-files"},
+  {"q": "file watcher crashes on macos with too many files open", "kind": "symptom", "expect": "macos-too-many-files"},
+
+  {"q": "Jest encountered an unexpected token\n    /repo/node_modules/uuid/dist/esm-browser/index.js:1\n    export { default as v1 } from './v1.js';\n    ^^^^^^\n    SyntaxError: Unexpected token 'export'", "kind": "error_variant", "expect": "jest-esm-node-modules"},
+  {"q": "jest cannot parse an esm package from node_modules", "kind": "symptom", "expect": "jest-esm-node-modules"},
+
+  {"q": "[vite] Internal server error: Failed to resolve import \"@/hooks/useAuth\" from \"src/pages/Login.tsx\". Does the file exist?", "kind": "error_variant", "expect": "vite-alias"},
+  {"q": "vite does not resolve @ path alias even though tsconfig has it", "kind": "symptom", "expect": "vite-alias"},
+
+  {"q": "Access to XMLHttpRequest at 'http://127.0.0.1:5000/login' from origin 'http://localhost:3000' has been blocked by CORS policy: Response to preflight request doesn't pass access control check: No 'Access-Control-Allow-Origin' header is present on the requested resource.", "kind": "error_variant", "expect": "cors-dev-server"},
+  {"q": "frontend on vite cannot call my local backend, browser blocks it", "kind": "symptom", "expect": "cors-dev-server"},
+
+  {"q": "psycopg2.OperationalError: connection to server at \"db\" (172.18.0.2), port 5432 failed: FATAL:  sorry, too many clients already", "kind": "error_variant", "expect": "pg-too-many-clients"},
+  {"q": "postgres rejects new connections under load test, max connections reached", "kind": "symptom", "expect": "pg-too-many-clients"},
+
+  {"q": "The connection to the server localhost:8080 was refused - did you specify the right host or port?", "kind": "error_tail", "expect": "kubectl-connection-refused"},
+  {"q": "kubectl get pods cannot connect to any cluster", "kind": "symptom", "expect": "kubectl-connection-refused"},
+
+  {"q": "ModuleNotFoundError: No module named 'torch'", "kind": "negative", "expect": null},
+  {"q": "error[E0382]: borrow of moved value: `config`", "kind": "negative", "expect": null},
+  {"q": "TypeError: Cannot read properties of undefined (reading 'map')", "kind": "negative", "expect": null},
+  {"q": "fatal: Authentication failed for 'https://github.com/acme/repo.git/'", "kind": "negative", "expect": null},
+  {"q": "ERROR:  relation \"users\" does not exist", "kind": "negative", "expect": null},
+  {"q": "Segmentation fault (core dumped)", "kind": "negative", "expect": null},
+  {"q": "npm ERR! code E404\nnpm ERR! 404 Not Found - GET https://registry.npmjs.org/@acme%2finternal - Not found", "kind": "negative", "expect": null},
+  {"q": "docker: Error response from daemon: Conflict. The container name \"/web\" is already in use", "kind": "negative", "expect": null},
+  {"q": "terraform state lock could not be acquired", "kind": "negative", "expect": null},
+  {"q": "my css grid layout collapses on safari", "kind": "negative", "expect": null},
+  {"q": "java.lang.OutOfMemoryError: Java heap space", "kind": "negative", "expect": null},
+  {"q": "Error: Cannot find module 'react-dom/client'", "kind": "negative", "expect": null}
+]

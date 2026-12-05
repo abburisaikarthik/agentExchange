@@ -1,0 +1,33 @@
+# Rust
+/target/
+
+# Node (web/, sdks/typescript)
+node_modules/
+dist/
+
+# Python (sdks/python, eval, spikes)
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+deploy/opentofu/*.tfstate*
+deploy/opentofu/.terraform/
+
+# Editors / OS
+.idea/
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+Thumbs.db
+
+# Local spike output
+spikes/**/out/
+spikes/**/target/
+spikes/**/hook-log.jsonl
