@@ -107,12 +107,11 @@ impl Hub {
         let mut tx = self.store.begin().await?;
         let keys = identity::hub_keys(&mut tx).await?;
         let identity = keys.iter().find(|k| k.identity);
-        let is_identity = match identity {
-            Some(k) => k.key_id == self.key.key_id(),
-            None => true,
-        };
+        // First boot: no identity yet, so this key becomes it. Afterwards
+        // the key, identity or rotated, must be registered and valid now.
+        let is_identity = identity.is_none_or(|k| k.key_id == self.key.key_id());
         let now = Timestamp::now();
-        if !is_identity
+        if identity.is_some()
             && !keys
                 .iter()
                 .any(|k| k.key_id == self.key.key_id() && k.valid_at(now))

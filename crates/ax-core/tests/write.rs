@@ -457,6 +457,23 @@ async fn rotated_signing_key_keeps_the_hub_id() {
         .await
         .unwrap();
     assert_eq!(res.answer.id.hub(), &hub_id);
+
+    // A revoked key can't restart the hub, identity key or not.
+    let seed = SigningKey::generate().unwrap().secret_bytes();
+    let db = TestDb::new().await.unwrap();
+    let mut first = Hub::new(db.store().clone(), SigningKey::from_secret_bytes(&seed));
+    first.bootstrap().await.unwrap();
+    let mut conn = db.store().acquire().await.unwrap();
+    identity::revoke_hub_key(
+        &mut conn,
+        &SigningKey::from_secret_bytes(&seed).key_id(),
+        time::OffsetDateTime::now_utc() - time::Duration::seconds(1),
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let mut again = Hub::new(db.store().clone(), SigningKey::from_secret_bytes(&seed));
+    assert_eq!(again.bootstrap().await.unwrap_err().code(), "conflict");
 }
 
 #[tokio::test]

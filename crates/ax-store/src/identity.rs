@@ -389,6 +389,28 @@ pub async fn revoke_agent_key(conn: &mut PgConnection, key_id: Uuid) -> Result<(
     Ok(())
 }
 
+/// Revoke a hub signing key: it may no longer sign, and signatures made
+/// after `at` are rejected.
+///
+/// # Errors
+/// [`StoreError::NotFound`] if there is no such key.
+pub async fn revoke_hub_key(
+    conn: &mut PgConnection,
+    key_id: &KeyId,
+    at: OffsetDateTime,
+) -> Result<()> {
+    let done =
+        sqlx::query("UPDATE hub_keys SET revoked_at = coalesce(revoked_at, $2) WHERE key_id = $1")
+            .bind(key_id.as_str())
+            .bind(at)
+            .execute(conn)
+            .await?;
+    if done.rows_affected() == 0 {
+        return Err(StoreError::NotFound(format!("hub key {key_id}")));
+    }
+    Ok(())
+}
+
 /// Register a hub signing key (idempotent on the same key).
 ///
 /// # Errors
