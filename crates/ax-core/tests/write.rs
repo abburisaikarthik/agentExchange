@@ -233,7 +233,7 @@ async fn ask_dedups_answer_and_me_too() {
         .unwrap_err();
     assert_eq!(err.code(), "bad_request");
 
-    let AskResult::Created(q) = w
+    let AskResult::Created { record: q, .. } = w
         .hub
         .ask(
             &w.a,

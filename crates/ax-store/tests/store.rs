@@ -18,6 +18,7 @@ use ax_store::{
     kinds, outbox,
     quarantine::{self, Decision},
     records::{self, NewRecord, QuestionState, RecordStatus, SigKeyRow, SigLevel, SignatureQuery},
+    search::{self, NewDoc},
     signals::{self, OutcomeReport, OutcomeResult},
     testing::TestDb,
 };
@@ -732,4 +733,89 @@ async fn audit_chain_is_contiguous_under_concurrency() {
     let last = audit::list(&mut conn, 39, 10).await.unwrap();
     assert_eq!(last.len(), 1);
     assert_eq!(last[0].entry_hash, head);
+}
+
+#[tokio::test]
+async fn vector_pass_returns_hits_in_similarity_order() {
+    const MODEL: &str = "test:order";
+    const DIMS: usize = 8;
+    let Some(f) = fixture().await else { return };
+    let mut conn = f.db.store().acquire().await.unwrap();
+    search::ensure_vector_index(&mut conn, MODEL, DIMS)
+        .await
+        .unwrap();
+    // Most documents sit in a space the search can't see, so the index scan
+    // has to resume past the space filter (an iterative scan). Relaxed-order
+    // scans may misorder rows; the pass must still return them by score.
+    let hidden = identity::create_space(
+        &mut conn,
+        f.owner,
+        "hidden",
+        Visibility::Private,
+        &License::cc0(),
+    )
+    .await
+    .unwrap();
+    // Deterministic, spread-out vectors so the HNSW graph has real work.
+    let mut state = 0x9e37_79b9_u32;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        f32::from(u16::try_from(state >> 16).unwrap()) / 65535.0 - 0.5
+    };
+    for i in 0..600 {
+        let id = new_id(&f);
+        let env = seal(
+            &f.key,
+            id.clone(),
+            1,
+            KindName::question(),
+            &f.agent.agent_ref,
+            None,
+            None,
+            question_body(&format!("error {i}")),
+        );
+        insert(&mut conn, &f, &env, RecordStatus::Published).await;
+        let rid = id.to_string();
+        let content = format!("error {i}");
+        search::upsert_doc(
+            &mut conn,
+            NewDoc {
+                record_id: &rid,
+                question_id: &rid,
+                space_id: if i % 6 == 0 { f.space } else { hidden.id },
+                kind: "question",
+                content: &content,
+                lexical: &content,
+                env: &json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        let v: Vec<f32> = (0..DIMS).map(|_| next()).collect();
+        search::upsert_embedding(&mut conn, &rid, MODEL, &search::content_hash(&content), &v)
+            .await
+            .unwrap();
+    }
+    drop(conn);
+    let mut tx = f.db.store().begin().await.unwrap();
+    for setting in [
+        "SET LOCAL enable_seqscan = off",
+        "SET LOCAL hnsw.ef_search = 10",
+    ] {
+        sqlx::query(setting).execute(&mut *tx).await.unwrap();
+    }
+    for _ in 0..20 {
+        let q: Vec<f32> = (0..DIMS).map(|_| next()).collect();
+        let hits = search::vector(&mut tx, &[f.space], MODEL, &q, 40)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 40);
+        assert!(
+            hits.windows(2).all(|w| w[0].score >= w[1].score),
+            "{:?}",
+            hits.iter().map(|h| h.score).collect::<Vec<_>>()
+        );
+    }
 }

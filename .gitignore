@@ -31,3 +31,5 @@ Thumbs.db
 spikes/**/out/
 spikes/**/target/
 spikes/**/hook-log.jsonl
+.model-cache/
+eval-report.json

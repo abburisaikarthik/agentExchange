@@ -593,6 +593,33 @@ pub struct SignatureQuery<'a> {
     pub limit: i64,
 }
 
+/// How many records match `q` (its `limit` is ignored).
+///
+/// # Errors
+/// Database errors.
+pub async fn count_by_signature(conn: &mut PgConnection, q: SignatureQuery<'_>) -> Result<u64> {
+    if q.hashes.is_empty() || q.spaces.is_empty() {
+        return Ok(0);
+    }
+    let hashes: Vec<Vec<u8>> = q.hashes.iter().map(|h| h.to_vec()).collect();
+    let statuses: Vec<&str> = q.statuses.iter().map(|s| s.as_str()).collect();
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT k.record_id)
+         FROM signature_keys k JOIN records r ON r.id = k.record_id
+         WHERE k.sig_version = $1 AND k.level = $2 AND k.hash = ANY($3)
+           AND r.space_id = ANY($4) AND r.kind = ANY($5) AND r.status = ANY($6)",
+    )
+    .bind(to_i32(q.sig_version)?)
+    .bind(q.level.as_str())
+    .bind(&hashes)
+    .bind(q.spaces)
+    .bind(q.kinds)
+    .bind(&statuses)
+    .fetch_one(conn)
+    .await?;
+    u64::try_from(n).map_err(corrupt)
+}
+
 /// Records sharing signature hashes with a query, most shared first, then
 /// by how central the matching key is to the record.
 ///

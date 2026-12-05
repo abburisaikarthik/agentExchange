@@ -356,6 +356,7 @@ impl Hub {
         body: &Value,
         author_verified: bool,
     ) -> Result<()> {
+        self.index_record(conn, row, body).await?;
         let id = row.id.to_string();
         match row.kind.as_str() {
             "question" => {

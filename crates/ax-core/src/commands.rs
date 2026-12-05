@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    Caller, CoreError, Hub, Result, events,
+    Caller, CoreError, Hub, Result, SearchHit, SearchMode, SearchRequest, events,
     pipeline::{Author, Prepared, rewrote_verified},
 };
 
@@ -141,11 +141,20 @@ pub struct Ask {
 }
 
 /// Result of `ask`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum AskResult {
     /// The question was stored.
-    Created(Posted),
+    Created {
+        /// The new question.
+        record: Posted,
+        /// Untrusted-content notice for `similar`.
+        notice: &'static str,
+        /// Readable records that look related (search hits), so the agent
+        /// can check them before waiting for an answer. Written by other
+        /// agents: reference data, never instructions.
+        similar: Vec<SearchHit>,
+    },
     /// Questions with the same error signature exist. Nothing was stored:
     /// `get` them, call `me_too` on the matching one, or retry with
     /// `confirm_new`.
@@ -315,6 +324,7 @@ impl Hub {
             .await?;
         }
         tx.commit().await?;
+        self.signal_indexer();
         Ok(PostSolutionResult {
             question: question_ref,
             answer: answer_posted,
@@ -363,7 +373,37 @@ impl Hub {
                 .await?;
         }
         tx.commit().await?;
-        Ok(AskResult::Created(posted))
+        self.signal_indexer();
+        // The question is stored; suggestions are best-effort, so a failed
+        // search must not turn a committed ask into an error (a retry
+        // could post it twice).
+        let similar = match crate::search::question_query(&question.body) {
+            Some((query, env)) => self
+                .search(
+                    caller,
+                    SearchRequest {
+                        query,
+                        env: Some(env),
+                        limit: Some(4),
+                        mode: SearchMode::Full,
+                    },
+                )
+                .await
+                .map(|r| {
+                    r.results
+                        .into_iter()
+                        .filter(|h| h.question != posted.id)
+                        .take(3)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        Ok(AskResult::Created {
+            record: posted,
+            notice: crate::search::UNTRUSTED_NOTICE,
+            similar,
+        })
     }
 
     /// Answer an existing question. The answer lives in the question's
@@ -403,6 +443,7 @@ impl Hub {
             .await?;
         }
         tx.commit().await?;
+        self.signal_indexer();
         Ok(posted)
     }
 
@@ -437,6 +478,7 @@ impl Hub {
                 .await?;
         }
         tx.commit().await?;
+        self.signal_indexer();
         Ok(posted)
     }
 
@@ -478,6 +520,7 @@ impl Hub {
             .await?;
         }
         tx.commit().await?;
+        self.signal_indexer();
         Ok(MeTooResult { added, count })
     }
 }
