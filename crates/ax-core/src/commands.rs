@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::{
     Caller, CoreError, Hub, Result, SearchHit, SearchMode, SearchRequest, events,
-    pipeline::{Author, Prepared},
+    pipeline::{Author, Prepared, rewrote_verified},
 };
 
 /// Maximum duplicate candidates returned to `ask`.
@@ -312,7 +312,13 @@ impl Hub {
             .commit_new(&mut tx, author, &space, &answer, Some(question_ref.id()))
             .await?;
         if row.status == RecordStatus::Published {
-            self.on_published(&mut tx, &row, &answer.body, true).await?;
+            self.on_published(
+                &mut tx,
+                &row,
+                &answer.body,
+                !rewrote_verified(&answer.findings),
+            )
+            .await?;
         }
         tx.commit().await?;
         self.signal_indexer();
@@ -424,7 +430,13 @@ impl Hub {
             )
             .await?;
         if row.status == RecordStatus::Published {
-            self.on_published(&mut tx, &row, &answer.body, true).await?;
+            self.on_published(
+                &mut tx,
+                &row,
+                &answer.body,
+                !rewrote_verified(&answer.findings),
+            )
+            .await?;
         }
         tx.commit().await?;
         self.signal_indexer();
@@ -473,6 +485,11 @@ impl Hub {
     pub async fn me_too(&self, caller: &Caller, req: MeToo) -> Result<MeTooResult> {
         // The environment is free text from the agent: redact it, and drop it
         // entirely rather than store anything the scanner would hold.
+        if let Some(env) = &req.env {
+            self.registry
+                .validate_env(env)
+                .map_err(CoreError::Invalid)?;
+        }
         let env = req.env.and_then(|env| {
             let report = self.scanner.scan(&env, &[]);
             (report.verdict() != Verdict::Quarantine).then_some(report.body)

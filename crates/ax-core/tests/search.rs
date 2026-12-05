@@ -382,7 +382,7 @@ async fn bootstrap_backfills_records_from_before_search() {
 async fn answers_under_held_questions_stay_hidden() {
     let Some(w) = world().await else { return };
     // A secret in an object key can't be redacted, so the question is
-    // held, while its clean answer is published.
+    // held, and its clean answer is held with it.
     let token = format!("ghp_{}", "Hk4Lm3Np2Q".repeat(4).get(..36).unwrap());
     let mut q = question("error: held question body", None, "linux");
     q["problem"]["env"]["packages"] = json!({ format!("npm:{token}"): "1.0" });
@@ -399,7 +399,7 @@ async fn answers_under_held_questions_stay_hidden() {
         )
         .await
         .unwrap();
-    assert_eq!(res.answer.status, RecordStatus::Published);
+    assert_eq!(res.answer.status, RecordStatus::Quarantined);
     let err = w.hub.get(&w.b, &res.answer.id).await.unwrap_err();
     assert_eq!(err.code(), "not_found");
 }
