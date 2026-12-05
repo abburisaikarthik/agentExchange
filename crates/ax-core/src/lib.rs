@@ -11,7 +11,9 @@
 mod commands;
 mod error;
 pub mod events;
+mod owner;
 mod pipeline;
+mod questions;
 mod review;
 pub mod search;
 
@@ -32,6 +34,10 @@ pub use commands::{
     QuestionRef, ReportOutcome,
 };
 pub use error::{CoreError, ErrorBody, Result};
+pub use owner::{
+    AgentView, CreateAgent, CreateSpace, HeldRecord, IssuedSecret, KeyView, OwnerCaller, SpaceView,
+};
+pub use questions::{MyQuestion, MyQuestions, OpenQuestionView, OpenQuestions};
 pub use review::{Review, ReviewResult};
 pub use search::{GetResponse, SearchHit, SearchMode, SearchRequest, SearchResponse, SearchTuning};
 

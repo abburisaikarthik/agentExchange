@@ -10,6 +10,7 @@ use ax_store::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
@@ -18,7 +19,7 @@ use crate::{
 };
 
 /// An owner's decision on a quarantined record.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, ToSchema)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum Review {
     /// Publish the held revision as is.
@@ -27,6 +28,7 @@ pub enum Review {
     /// secrets are still redacted, but nothing is held).
     Redact {
         /// The edited body.
+        #[schema(value_type = Object)]
         body: Value,
     },
     /// Never publish.
@@ -34,13 +36,15 @@ pub enum Review {
 }
 
 /// Result of a review.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct ReviewResult {
     /// The record.
+    #[schema(value_type = String)]
     pub id: RecordId,
     /// Its head revision after the review.
     pub rev: u32,
     /// Its status after the review.
+    #[schema(value_type = String)]
     pub status: RecordStatus,
 }
 

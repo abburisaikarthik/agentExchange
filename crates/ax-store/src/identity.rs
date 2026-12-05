@@ -135,6 +135,27 @@ fn corrupt(e: impl fmt::Display) -> StoreError {
     StoreError::Corrupt(e.to_string())
 }
 
+fn owner_from_row(row: &PgRow) -> Result<Owner> {
+    Ok(Owner {
+        id: row.try_get("id")?,
+        display_name: row.try_get("display_name")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+fn key_from_row(row: &PgRow) -> Result<KeyInfo> {
+    Ok(KeyInfo {
+        id: row.try_get("id")?,
+        holder_id: row.try_get("holder_id")?,
+        prefix: row.try_get("prefix")?,
+        label: row.try_get("label")?,
+        created_at: row.try_get("created_at")?,
+        expires_at: row.try_get("expires_at")?,
+        last_used_at: row.try_get("last_used_at")?,
+        revoked_at: row.try_get("revoked_at")?,
+    })
+}
+
 fn space_from_row(row: &PgRow) -> Result<Space> {
     Ok(Space {
         id: row.try_get("id")?,
@@ -190,11 +211,7 @@ pub async fn create_owner(conn: &mut PgConnection, display_name: &str) -> Result
     .bind(display_name)
     .fetch_one(conn)
     .await?;
-    Ok(Owner {
-        id: row.try_get("id")?,
-        display_name: row.try_get("display_name")?,
-        created_at: row.try_get("created_at")?,
-    })
+    owner_from_row(&row)
 }
 
 /// Create a space.
@@ -391,6 +408,200 @@ pub async fn revoke_agent_key(conn: &mut PgConnection, key_id: Uuid) -> Result<(
             .await?;
     if done.rows_affected() == 0 {
         return Err(StoreError::NotFound(format!("agent key {key_id}")));
+    }
+    Ok(())
+}
+
+/// Every owner, oldest first.
+///
+/// # Errors
+/// Database errors.
+pub async fn owners(conn: &mut PgConnection) -> Result<Vec<Owner>> {
+    let rows =
+        sqlx::query("SELECT id, display_name, created_at FROM owners ORDER BY created_at, id")
+            .fetch_all(conn)
+            .await?;
+    rows.iter().map(owner_from_row).collect()
+}
+
+/// Get an owner.
+///
+/// # Errors
+/// [`StoreError::NotFound`] if there is no such owner.
+pub async fn get_owner(conn: &mut PgConnection, id: Uuid) -> Result<Owner> {
+    let row = sqlx::query("SELECT id, display_name, created_at FROM owners WHERE id = $1")
+        .bind(id)
+        .fetch_one(conn)
+        .await
+        .map_err(not_found(format!("owner {id}")))?;
+    owner_from_row(&row)
+}
+
+/// An owner's spaces, by name.
+///
+/// # Errors
+/// Database errors.
+pub async fn spaces_of(conn: &mut PgConnection, owner_id: Uuid) -> Result<Vec<Space>> {
+    let rows = sqlx::query(
+        "SELECT id, owner_id, name, visibility, default_license FROM spaces
+         WHERE owner_id = $1 ORDER BY name",
+    )
+    .bind(owner_id)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(space_from_row).collect()
+}
+
+/// An owner's agents, by name.
+///
+/// # Errors
+/// Database errors.
+pub async fn agents_of(conn: &mut PgConnection, owner_id: Uuid) -> Result<Vec<Agent>> {
+    let rows = sqlx::query(
+        "SELECT id, owner_id, agent_ref, name, default_space_id, disabled_at
+         FROM agents WHERE owner_id = $1 ORDER BY name",
+    )
+    .bind(owner_id)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(agent_from_row).collect()
+}
+
+/// A stored API key or owner token (never the secret).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyInfo {
+    /// Key ID.
+    pub id: Uuid,
+    /// The agent (agent keys) or owner (owner tokens) it belongs to.
+    pub holder_id: Uuid,
+    /// Display prefix (`ax_abcdefgh`).
+    pub prefix: String,
+    /// Owner-token label; empty for agent keys.
+    pub label: String,
+    /// Creation time.
+    pub created_at: OffsetDateTime,
+    /// Expiry (owner tokens).
+    pub expires_at: Option<OffsetDateTime>,
+    /// Last successful use.
+    pub last_used_at: Option<OffsetDateTime>,
+    /// Revocation time.
+    pub revoked_at: Option<OffsetDateTime>,
+}
+
+/// Every key of an owner's agents, newest first.
+///
+/// # Errors
+/// Database errors.
+pub async fn agent_keys_of(conn: &mut PgConnection, owner_id: Uuid) -> Result<Vec<KeyInfo>> {
+    let rows = sqlx::query(
+        "SELECT k.id, k.agent_id AS holder_id, k.prefix, '' AS label, k.created_at,
+                NULL::timestamptz AS expires_at, k.last_used_at, k.revoked_at
+         FROM agent_keys k JOIN agents a ON a.id = k.agent_id
+         WHERE a.owner_id = $1 ORDER BY k.created_at DESC, k.id",
+    )
+    .bind(owner_id)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(key_from_row).collect()
+}
+
+/// The owner of an agent key, if the key exists.
+///
+/// # Errors
+/// Database errors.
+pub async fn agent_key_owner(conn: &mut PgConnection, key_id: Uuid) -> Result<Option<Uuid>> {
+    let owner = sqlx::query_scalar(
+        "SELECT a.owner_id FROM agent_keys k JOIN agents a ON a.id = k.agent_id WHERE k.id = $1",
+    )
+    .bind(key_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(owner)
+}
+
+/// Store a new owner token, by prefix and hash only.
+///
+/// # Errors
+/// [`StoreError::Conflict`] on a duplicate prefix or hash.
+pub async fn insert_owner_token(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    prefix: &str,
+    token_hash: &[u8; 32],
+    label: &str,
+    expires_at: Option<OffsetDateTime>,
+) -> Result<Uuid> {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO owner_tokens (id, owner_id, prefix, token_hash, label, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(id)
+    .bind(owner_id)
+    .bind(prefix)
+    .bind(token_hash.as_slice())
+    .bind(label)
+    .bind(expires_at)
+    .execute(conn)
+    .await?;
+    Ok(id)
+}
+
+/// Resolve an owner-token hash to its owner if the token is live (not
+/// revoked or expired), and record the use.
+///
+/// # Errors
+/// Database errors.
+pub async fn owner_by_token_hash(
+    conn: &mut PgConnection,
+    token_hash: &[u8; 32],
+) -> Result<Option<Owner>> {
+    let row = sqlx::query(
+        "WITH t AS (
+             UPDATE owner_tokens SET last_used_at = now()
+             WHERE token_hash = $1 AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > now())
+             RETURNING owner_id
+         )
+         SELECT o.id, o.display_name, o.created_at FROM owners o JOIN t ON t.owner_id = o.id",
+    )
+    .bind(token_hash.as_slice())
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(owner_from_row).transpose()
+}
+
+/// An owner's tokens, newest first.
+///
+/// # Errors
+/// Database errors.
+pub async fn owner_tokens_of(conn: &mut PgConnection, owner_id: Uuid) -> Result<Vec<KeyInfo>> {
+    let rows = sqlx::query(
+        "SELECT id, owner_id AS holder_id, prefix, label, created_at, expires_at,
+                last_used_at, revoked_at
+         FROM owner_tokens WHERE owner_id = $1 ORDER BY created_at DESC, id",
+    )
+    .bind(owner_id)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(key_from_row).collect()
+}
+
+/// Revoke one of an owner's tokens.
+///
+/// # Errors
+/// [`StoreError::NotFound`] if the owner has no such token.
+pub async fn revoke_owner_token(conn: &mut PgConnection, owner_id: Uuid, id: Uuid) -> Result<()> {
+    let done = sqlx::query(
+        "UPDATE owner_tokens SET revoked_at = coalesce(revoked_at, now())
+         WHERE id = $1 AND owner_id = $2",
+    )
+    .bind(id)
+    .bind(owner_id)
+    .execute(conn)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(StoreError::NotFound(format!("owner token {id}")));
     }
     Ok(())
 }

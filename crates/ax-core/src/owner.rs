@@ -1,0 +1,609 @@
+//! Owner operations (ADR-0013, ADR-0014): agents and their keys, spaces,
+//! owner tokens, and the review queue. Agent keys can never reach these.
+
+use ax_crypto::{Token, TokenKind};
+use ax_schema::{License, RecordId};
+use ax_store::{
+    StoreError,
+    audit::{self, ActorKind, NewEntry},
+    identity::{self, Agent, KeyInfo, Owner, Space, Visibility},
+    quarantine, records,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::{CoreError, Hub, Result, events};
+
+/// Tries before giving up on a display-prefix collision (40 random bits,
+/// so a second try is already vanishingly rare).
+const MINT_TRIES: usize = 4;
+
+/// An authenticated owner and the spaces it controls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerCaller {
+    /// The owner.
+    pub owner: Owner,
+    /// The owner's own spaces (review and settings reach only these).
+    pub spaces: Vec<Uuid>,
+}
+
+/// A freshly minted secret: shown once, never stored.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct IssuedSecret {
+    /// Key ID, for revocation.
+    pub id: Uuid,
+    /// Display prefix, as listings show it.
+    pub prefix: String,
+    /// The full secret. Store it now; the hub keeps only a hash.
+    pub secret: String,
+}
+
+/// A stored key or token (never the secret).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct KeyView {
+    /// Key ID.
+    pub id: Uuid,
+    /// Display prefix.
+    pub prefix: String,
+    /// Label (owner tokens).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// Creation time (RFC 3339).
+    pub created_at: String,
+    /// Expiry (owner tokens).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    /// Last use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+    /// Revocation time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<String>,
+}
+
+/// An agent install with its keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct AgentView {
+    /// Agent ID.
+    pub id: Uuid,
+    /// Name (`claude-code@laptop`).
+    pub name: String,
+    /// The opaque reference written into envelopes.
+    pub agent_ref: String,
+    /// Default space name.
+    pub default_space: String,
+    /// Disabled agents can't authenticate.
+    pub disabled: bool,
+    /// Its keys, newest first.
+    pub keys: Vec<KeyView>,
+}
+
+/// A space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct SpaceView {
+    /// Space ID.
+    pub id: Uuid,
+    /// Name, unique per owner.
+    pub name: String,
+    /// `private`, `team`, or `public`.
+    pub visibility: String,
+    /// License for agent-created records (SPDX).
+    pub default_license: String,
+}
+
+/// Create an agent install.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateAgent {
+    /// Name, unique per owner (`claude-code@laptop`).
+    pub name: String,
+    /// Default space name; the owner's only or `default` space if absent.
+    #[serde(default)]
+    pub space: Option<String>,
+}
+
+/// Create a space.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSpace {
+    /// Name: lowercase letters, digits, and dashes, up to 40 characters.
+    pub name: String,
+    /// `private` (default), `team`, or `public`.
+    #[serde(default)]
+    pub visibility: Option<String>,
+}
+
+/// A held revision waiting for the owner.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct HeldRecord {
+    /// The record.
+    #[schema(value_type = String)]
+    pub id: RecordId,
+    /// The held revision.
+    pub rev: u32,
+    /// Kind.
+    pub kind: String,
+    /// Space name.
+    pub space: String,
+    /// When it was held (RFC 3339).
+    pub held_at: String,
+    /// Scanner findings on the held revision.
+    #[schema(value_type = Vec<Object>)]
+    pub findings: Value,
+    /// The held body, as the scanner left it.
+    #[schema(value_type = Object)]
+    pub body: Value,
+}
+
+fn rfc3339(t: OffsetDateTime) -> String {
+    ax_schema::Timestamp::from_datetime(t).to_string()
+}
+
+fn key_view(k: KeyInfo) -> KeyView {
+    KeyView {
+        id: k.id,
+        prefix: k.prefix,
+        label: k.label,
+        created_at: rfc3339(k.created_at),
+        expires_at: k.expires_at.map(rfc3339),
+        last_used_at: k.last_used_at.map(rfc3339),
+        revoked_at: k.revoked_at.map(rfc3339),
+    }
+}
+
+fn space_view(s: &Space) -> SpaceView {
+    SpaceView {
+        id: s.id,
+        name: s.name.clone(),
+        visibility: s.visibility.as_str().to_owned(),
+        default_license: s.default_license.as_str().to_owned(),
+    }
+}
+
+impl Hub {
+    /// Authenticate an owner token by its hash.
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub async fn authenticate_owner(&self, token_hash: &[u8; 32]) -> Result<Option<OwnerCaller>> {
+        let mut conn = self.store.acquire().await?;
+        let Some(owner) = identity::owner_by_token_hash(&mut conn, token_hash).await? else {
+            return Ok(None);
+        };
+        let spaces = identity::spaces_of(&mut conn, owner.id)
+            .await?
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        Ok(Some(OwnerCaller { owner, spaces }))
+    }
+
+    /// The hub's first owner, created with a private `default` space if
+    /// there is none yet (single-owner hubs, ADR-0003).
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub async fn ensure_owner(&self, display_name: &str) -> Result<Owner> {
+        let mut tx = self.store.begin().await?;
+        // Serialize first-boot setup so two hub processes can't both
+        // create an owner.
+        ax_store::sqlx::query("SELECT pg_advisory_xact_lock(hashtext('ax.ensure_owner'))")
+            .execute(&mut *tx)
+            .await?;
+        if let Some(owner) = identity::owners(&mut tx).await?.into_iter().next() {
+            return Ok(owner);
+        }
+        let owner = identity::create_owner(&mut tx, display_name).await?;
+        identity::create_space(
+            &mut tx,
+            owner.id,
+            "default",
+            Visibility::Private,
+            &License::cc0(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(owner)
+    }
+
+    /// Mint an owner token. Run by the hub operator (`ax-hub owner token`)
+    /// until the passkey device flow issues them (M4).
+    ///
+    /// # Errors
+    /// [`CoreError::BadRequest`] for a bad label or lifetime; storage
+    /// errors.
+    pub async fn issue_owner_token(
+        &self,
+        owner_id: Uuid,
+        label: &str,
+        lifetime: Option<time::Duration>,
+    ) -> Result<IssuedSecret> {
+        if label.is_empty() || label.chars().count() > 100 {
+            return Err(CoreError::BadRequest(
+                "a token label is 1 to 100 characters".into(),
+            ));
+        }
+        if lifetime.is_some_and(|d| !d.is_positive()) {
+            return Err(CoreError::BadRequest(
+                "a token lifetime must be positive".into(),
+            ));
+        }
+        let expires_at = lifetime.map(|d| OffsetDateTime::now_utc() + d);
+        let mut tx = self.store.begin().await?;
+        identity::get_owner(&mut tx, owner_id).await?;
+        let issued = mint(&mut tx, TokenKind::Owner, owner_id, label, expires_at).await?;
+        audit::append(
+            &mut tx,
+            NewEntry {
+                actor_kind: ActorKind::System,
+                actor_id: "hub",
+                action: events::audit::OWNER_TOKEN_ISSUED,
+                target: Some(&owner_id.to_string()),
+                detail: &json!({ "token": issued.id, "prefix": issued.prefix, "label": label }),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(issued)
+    }
+
+    /// The owner's tokens.
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub async fn owner_tokens(&self, owner: &OwnerCaller) -> Result<Vec<KeyView>> {
+        let mut conn = self.store.acquire().await?;
+        Ok(identity::owner_tokens_of(&mut conn, owner.owner.id)
+            .await?
+            .into_iter()
+            .map(key_view)
+            .collect())
+    }
+
+    /// Revoke one of the owner's tokens (the one in use included).
+    ///
+    /// # Errors
+    /// [`CoreError::NotFound`] if the owner has no such token.
+    pub async fn revoke_owner_token(&self, owner: &OwnerCaller, token_id: Uuid) -> Result<()> {
+        let mut tx = self.store.begin().await?;
+        identity::revoke_owner_token(&mut tx, owner.owner.id, token_id).await?;
+        owner_audit(
+            &mut tx,
+            owner,
+            events::audit::OWNER_TOKEN_REVOKED,
+            &token_id.to_string(),
+            &json!({}),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The owner's spaces.
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub async fn spaces(&self, owner: &OwnerCaller) -> Result<Vec<SpaceView>> {
+        let mut conn = self.store.acquire().await?;
+        Ok(identity::spaces_of(&mut conn, owner.owner.id)
+            .await?
+            .iter()
+            .map(space_view)
+            .collect())
+    }
+
+    /// Create a space.
+    ///
+    /// # Errors
+    /// [`CoreError::BadRequest`] for a bad name or visibility;
+    /// [`CoreError::Conflict`] if the name is taken.
+    pub async fn create_space(&self, owner: &OwnerCaller, req: CreateSpace) -> Result<SpaceView> {
+        let valid = !req.name.is_empty()
+            && req.name.len() <= 40
+            && req
+                .name
+                .starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && req
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !valid {
+            return Err(CoreError::BadRequest(
+                "a space name is lowercase letters, digits, and dashes (up to 40, starting with a letter or digit)"
+                    .into(),
+            ));
+        }
+        let visibility: Visibility = req
+            .visibility
+            .as_deref()
+            .unwrap_or("private")
+            .parse()
+            .map_err(|_| CoreError::BadRequest("visibility is private, team, or public".into()))?;
+        let mut tx = self.store.begin().await?;
+        let space = identity::create_space(
+            &mut tx,
+            owner.owner.id,
+            &req.name,
+            visibility,
+            &License::cc0(),
+        )
+        .await
+        .map_err(|e| match e {
+            StoreError::Conflict { .. } => {
+                CoreError::Conflict(format!("space {} already exists", req.name))
+            }
+            e => e.into(),
+        })?;
+        owner_audit(
+            &mut tx,
+            owner,
+            events::audit::SPACE_CREATED,
+            &space.id.to_string(),
+            &json!({ "name": space.name, "visibility": space.visibility.as_str() }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(space_view(&space))
+    }
+
+    /// The owner's agents with their keys.
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub async fn agents(&self, owner: &OwnerCaller) -> Result<Vec<AgentView>> {
+        let mut conn = self.store.acquire().await?;
+        let spaces = identity::spaces_of(&mut conn, owner.owner.id).await?;
+        let mut keys = identity::agent_keys_of(&mut conn, owner.owner.id).await?;
+        let agents = identity::agents_of(&mut conn, owner.owner.id).await?;
+        Ok(agents
+            .into_iter()
+            .map(|a| {
+                let (mine, rest): (Vec<KeyInfo>, Vec<KeyInfo>) =
+                    keys.drain(..).partition(|k| k.holder_id == a.id);
+                keys = rest;
+                agent_view(&a, &spaces, mine)
+            })
+            .collect())
+    }
+
+    /// Register an agent install. It gets no key until one is issued.
+    ///
+    /// # Errors
+    /// [`CoreError::BadRequest`] for a bad name; [`CoreError::NotFound`]
+    /// for an unknown space; [`CoreError::Conflict`] if the name is taken.
+    pub async fn create_agent(&self, owner: &OwnerCaller, req: CreateAgent) -> Result<AgentView> {
+        let name = req.name.trim();
+        if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+            return Err(CoreError::BadRequest(
+                "an agent name is 1 to 100 printable characters".into(),
+            ));
+        }
+        let mut tx = self.store.begin().await?;
+        let spaces = identity::spaces_of(&mut tx, owner.owner.id).await?;
+        let space = match req.space.as_deref() {
+            Some(n) => spaces.iter().find(|s| s.name == n),
+            None if spaces.len() == 1 => spaces.first(),
+            None => spaces.iter().find(|s| s.name == "default"),
+        }
+        .ok_or_else(|| {
+            CoreError::NotFound(format!(
+                "space {}",
+                req.space.as_deref().unwrap_or("default")
+            ))
+        })?;
+        let agent = identity::create_agent(&mut tx, owner.owner.id, name, space.id)
+            .await
+            .map_err(|e| match e {
+                StoreError::Conflict { .. } => {
+                    CoreError::Conflict(format!("agent {name} already exists"))
+                }
+                e => e.into(),
+            })?;
+        owner_audit(
+            &mut tx,
+            owner,
+            events::audit::AGENT_CREATED,
+            &agent.id.to_string(),
+            &json!({ "name": agent.name, "space": space.name }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(agent_view(&agent, &spaces, Vec::new()))
+    }
+
+    /// Disable an agent: all its keys stop working.
+    ///
+    /// # Errors
+    /// [`CoreError::NotFound`] if the owner has no such agent.
+    pub async fn disable_agent(&self, owner: &OwnerCaller, agent_id: Uuid) -> Result<()> {
+        let mut tx = self.store.begin().await?;
+        let agent = owned_agent(&mut tx, owner, agent_id).await?;
+        identity::disable_agent(&mut tx, agent.id).await?;
+        owner_audit(
+            &mut tx,
+            owner,
+            events::audit::AGENT_DISABLED,
+            &agent.id.to_string(),
+            &json!({ "name": agent.name }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Issue an API key for one of the owner's agents.
+    ///
+    /// # Errors
+    /// [`CoreError::NotFound`] if the owner has no such agent;
+    /// [`CoreError::Conflict`] if it is disabled.
+    pub async fn issue_agent_key(
+        &self,
+        owner: &OwnerCaller,
+        agent_id: Uuid,
+    ) -> Result<IssuedSecret> {
+        let mut tx = self.store.begin().await?;
+        let agent = owned_agent(&mut tx, owner, agent_id).await?;
+        if agent.disabled_at.is_some() {
+            return Err(CoreError::Conflict(format!(
+                "agent {} is disabled",
+                agent.name
+            )));
+        }
+        let issued = mint(&mut tx, TokenKind::Agent, agent.id, "", None).await?;
+        owner_audit(
+            &mut tx,
+            owner,
+            events::audit::AGENT_KEY_ISSUED,
+            &agent.id.to_string(),
+            &json!({ "key": issued.id, "prefix": issued.prefix }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(issued)
+    }
+
+    /// Revoke one of the owner's agent keys.
+    ///
+    /// # Errors
+    /// [`CoreError::NotFound`] if the owner has no such key.
+    pub async fn revoke_agent_key(&self, owner: &OwnerCaller, key_id: Uuid) -> Result<()> {
+        let mut tx = self.store.begin().await?;
+        if identity::agent_key_owner(&mut tx, key_id).await? != Some(owner.owner.id) {
+            return Err(CoreError::NotFound(format!("agent key {key_id}")));
+        }
+        identity::revoke_agent_key(&mut tx, key_id).await?;
+        owner_audit(
+            &mut tx,
+            owner,
+            events::audit::AGENT_KEY_REVOKED,
+            &key_id.to_string(),
+            &json!({}),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Held revisions in the owner's spaces, oldest first.
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub async fn review_queue(&self, owner: &OwnerCaller, limit: usize) -> Result<Vec<HeldRecord>> {
+        let limit = i64::try_from(limit.clamp(1, 200)).unwrap_or(200);
+        let mut conn = self.store.acquire().await?;
+        let spaces = identity::spaces_of(&mut conn, owner.owner.id).await?;
+        let pending = quarantine::pending(&mut conn, &owner.spaces, limit).await?;
+        let mut out = Vec::with_capacity(pending.len());
+        for p in pending {
+            let rev = records::revision(&mut conn, &p.record_id, p.rev).await?;
+            out.push(HeldRecord {
+                body: rev.envelope.get("body").cloned().unwrap_or(Value::Null),
+                id: p.record_id,
+                rev: p.rev,
+                kind: p.kind,
+                space: spaces
+                    .iter()
+                    .find(|s| s.id == p.space_id)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default(),
+                held_at: rfc3339(p.created_at),
+                findings: p.findings,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// Mint a token for `holder` (an agent or an owner) and store its hash.
+/// Each insert runs in a savepoint, so a display-prefix collision can be
+/// retried without aborting the caller's transaction.
+async fn mint(
+    conn: &mut ax_store::sqlx::PgConnection,
+    kind: TokenKind,
+    holder: Uuid,
+    label: &str,
+    expires_at: Option<OffsetDateTime>,
+) -> Result<IssuedSecret> {
+    use ax_store::sqlx::Connection as _;
+    for _ in 0..MINT_TRIES {
+        let token = Token::generate(kind).map_err(|e| CoreError::Internal(e.to_string()))?;
+        let prefix = token.display_prefix();
+        let hash = token.hash();
+        let mut sp = conn.begin().await?;
+        let stored = match kind {
+            TokenKind::Agent => identity::insert_agent_key(&mut sp, holder, &prefix, &hash).await,
+            TokenKind::Owner => {
+                identity::insert_owner_token(&mut sp, holder, &prefix, &hash, label, expires_at)
+                    .await
+            }
+        };
+        match stored {
+            Ok(id) => {
+                sp.commit().await?;
+                return Ok(IssuedSecret {
+                    id,
+                    prefix,
+                    secret: token.expose().to_owned(),
+                });
+            }
+            Err(StoreError::Conflict { .. }) => sp.rollback().await?,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(CoreError::Internal(
+        "could not mint a unique token prefix".into(),
+    ))
+}
+
+async fn owned_agent(
+    conn: &mut ax_store::sqlx::PgConnection,
+    owner: &OwnerCaller,
+    agent_id: Uuid,
+) -> Result<Agent> {
+    match identity::get_agent(conn, agent_id).await {
+        Ok(a) if a.owner_id == owner.owner.id => Ok(a),
+        Ok(_) | Err(StoreError::NotFound(_)) => {
+            Err(CoreError::NotFound(format!("agent {agent_id}")))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn agent_view(a: &Agent, spaces: &[Space], keys: Vec<KeyInfo>) -> AgentView {
+    AgentView {
+        id: a.id,
+        name: a.name.clone(),
+        agent_ref: a.agent_ref.as_str().to_owned(),
+        default_space: spaces
+            .iter()
+            .find(|s| s.id == a.default_space_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_default(),
+        disabled: a.disabled_at.is_some(),
+        keys: keys.into_iter().map(key_view).collect(),
+    }
+}
+
+async fn owner_audit(
+    conn: &mut ax_store::sqlx::PgConnection,
+    owner: &OwnerCaller,
+    action: &str,
+    target: &str,
+    detail: &Value,
+) -> Result<()> {
+    audit::append(
+        conn,
+        NewEntry {
+            actor_kind: ActorKind::Owner,
+            actor_id: &owner.owner.id.to_string(),
+            action,
+            target: Some(target),
+            detail,
+        },
+    )
+    .await?;
+    Ok(())
+}

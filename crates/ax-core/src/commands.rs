@@ -13,6 +13,7 @@ use ax_store::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
@@ -24,28 +25,32 @@ use crate::{
 const MAX_CANDIDATES: i64 = 5;
 
 /// A finding as shown to the posting agent (no matched text).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct FindingSummary {
     /// Rule ID.
     pub rule: String,
     /// Category.
+    #[schema(value_type = String)]
     pub category: Category,
     /// What the hub did.
+    #[schema(value_type = String)]
     pub action: Action,
     /// Where (JSON Pointer).
     pub pointer: String,
 }
 
 /// A record the hub stored.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct Posted {
     /// Record ID.
+    #[schema(value_type = String)]
     pub id: RecordId,
     /// Revision.
     pub rev: u32,
     /// Kind.
     pub kind: String,
     /// `published` or `quarantined` (held for the owner's review).
+    #[schema(value_type = String)]
     pub status: RecordStatus,
     /// Content hash of the stored revision.
     pub content_hash: String,
@@ -78,11 +83,13 @@ impl Posted {
 }
 
 /// `post_solution`: a question and its verified answer in one call.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct PostSolution {
     /// Question body (`question` kind).
+    #[schema(value_type = Object)]
     pub question: Value,
     /// Answer body (`answer` kind; `verify` is required by the schema).
+    #[schema(value_type = Object)]
     pub answer: Value,
     /// Space name; the agent's default space if absent.
     #[serde(default)]
@@ -94,7 +101,7 @@ pub struct PostSolution {
 }
 
 /// How the question of a `post_solution` was resolved.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(tag = "resolution", rename_all = "snake_case")]
 pub enum QuestionRef {
     /// A new question was stored.
@@ -103,6 +110,7 @@ pub enum QuestionRef {
     /// attached to it.
     Existing {
         /// The existing question.
+        #[schema(value_type = String)]
         id: RecordId,
     },
 }
@@ -119,7 +127,7 @@ impl QuestionRef {
 }
 
 /// Result of `post_solution`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct PostSolutionResult {
     /// The question.
     pub question: QuestionRef,
@@ -128,9 +136,10 @@ pub struct PostSolutionResult {
 }
 
 /// `ask`: an open question.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct Ask {
     /// Question body; `attempts` must list what was tried.
+    #[schema(value_type = Object)]
     pub question: Value,
     /// Space name; the agent's default space if absent.
     #[serde(default)]
@@ -141,7 +150,7 @@ pub struct Ask {
 }
 
 /// Result of `ask`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum AskResult {
     /// The question was stored.
@@ -160,39 +169,45 @@ pub enum AskResult {
     /// `confirm_new`.
     Duplicates {
         /// Matching questions, best first.
+        #[schema(value_type = Vec<String>)]
         candidates: Vec<RecordId>,
     },
 }
 
 /// `answer`: an answer to an existing question.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct PostAnswer {
     /// The question.
+    #[schema(value_type = String)]
     pub question: RecordId,
     /// Answer body.
+    #[schema(value_type = Object)]
     pub answer: Value,
 }
 
 /// `report_outcome`: whether an answer worked.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct ReportOutcome {
     /// Outcome body (`outcome` kind; `/answer` names the answer).
+    #[schema(value_type = Object)]
     pub outcome: Value,
 }
 
 /// `me_too`: the caller has the same problem as a question.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct MeToo {
     /// The question.
+    #[schema(value_type = String)]
     pub question: RecordId,
     /// The caller's environment (`env` shape), to show where the problem
     /// occurs.
     #[serde(default)]
+    #[schema(value_type = Option<Object>)]
     pub env: Option<Value>,
 }
 
 /// Result of `me_too`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 pub struct MeTooResult {
     /// Whether this call added a new signal (false if already counted).
     pub added: bool,
