@@ -375,12 +375,12 @@ impl Hub {
         // search must not turn a committed ask into an error (a retry
         // could post it twice).
         let similar = match crate::search::question_query(&question.body) {
-            Some(query) => self
+            Some((query, env)) => self
                 .search(
                     caller,
                     SearchRequest {
                         query,
-                        env: None,
+                        env: Some(env),
                         limit: Some(4),
                         mode: SearchMode::Full,
                     },

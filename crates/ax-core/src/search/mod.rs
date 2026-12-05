@@ -861,13 +861,16 @@ impl Hub {
     }
 }
 
-/// The question text used to find similar questions on `ask`.
-pub(crate) fn question_query(body: &Value) -> Option<String> {
+/// The query and environment used to find similar records on `ask`. The
+/// environment applies the same compatibility rules as a search would.
+pub(crate) fn question_query(body: &Value) -> Option<(String, kinds::Env)> {
     let q: kinds::Question = serde_json::from_value(body.clone()).ok()?;
-    q.problem
+    let query = q
+        .problem
         .error_text
         .or(q.problem.symptom)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !s.trim().is_empty())?;
+    Some((query, q.problem.env))
 }
 
 #[cfg(test)]

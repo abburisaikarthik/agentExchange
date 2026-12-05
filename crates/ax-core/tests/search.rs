@@ -416,6 +416,17 @@ async fn ask_suggests_similar_records() {
         &["any"],
     )
     .await;
+    // Same error, but the fix only applies on Windows: a Linux asker must
+    // not be pointed at it.
+    let windows_only = post(
+        &w,
+        "psql: error: connection to server at \"localhost\", port 5432 failed: Connection refused",
+        Some("postgres connection refused on localhost"),
+        "the PostgreSQL Windows service was stopped",
+        "net start postgresql-x64-16",
+        &["windows"],
+    )
+    .await;
     w.hub.index_all().await.unwrap();
     let AskResult::Created { similar, .. } = w
         .hub
@@ -437,4 +448,5 @@ async fn ask_suggests_similar_records() {
         panic!("expected a new question")
     };
     assert!(similar.iter().any(|h| h.id == id), "{similar:?}");
+    assert!(!similar.iter().any(|h| h.id == windows_only), "{similar:?}");
 }
