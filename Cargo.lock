@@ -76,6 +76,12 @@ version = "0.0.0"
 [[package]]
 name = "ax-scan"
 version = "0.0.0"
+dependencies = [
+ "proptest",
+ "regex",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "ax-schema"
