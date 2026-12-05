@@ -95,18 +95,16 @@ fn applies(query: &Env, req: &EnvRequirements) -> bool {
 }
 
 /// Whether `version` meets `constraint`: comma- or space-separated clauses
-/// of `>=`, `<=`, `>`, `<`, `=`, `==`, `!=`, `^`, `~` and plain or
-/// wildcard (`3.12.x`, `3.*`) versions. `None` when either side can't be
+/// of `>=`, `<=`, `>`, `<`, `=`, `==`, `===`, `!=`, `^`, `~`, `~=` (PEP 440
+/// compatible release) or `~>` (the same, in Ruby) and plain or wildcard
+/// (`3.12.x`, `3.*`) versions. `None` when either side can't be
 /// parsed, so unknown syntax never hides an answer.
 #[must_use]
 pub fn satisfies(version: &str, constraint: &str) -> Option<bool> {
     let have = parse_version(version)?;
     let mut any = false;
-    for clause in constraint
-        .split([',', ' '])
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-    {
+    for clause in clauses(constraint) {
+        let clause = clause.as_str();
         any = true;
         let (op, rest) = split_op(clause);
         let rest = rest.trim_start_matches('v');
@@ -136,6 +134,15 @@ pub fn satisfies(version: &str, constraint: &str) -> Option<bool> {
                 let keep = if want.len() > 1 { 2 } else { 1 };
                 cmp(&have, &want) != Ordering::Less && prefix_eq(&have, &want[..keep])
             }
+            // `~=3.12` is `>=3.12, ==3.*`: the last given part may rise.
+            // A single part (`~=3`) is invalid.
+            "~=" => {
+                if want.len() < 2 {
+                    return None;
+                }
+                cmp(&have, &want) != Ordering::Less && prefix_eq(&have, &want[..want.len() - 1])
+            }
+            "===" => cmp(&have, &want) == Ordering::Equal,
             _ if wildcard => prefix_eq(&have, &want),
             // A bare or `=` version matches every release it prefixes
             // (`3.12` matches `3.12.8`).
@@ -148,10 +155,41 @@ pub fn satisfies(version: &str, constraint: &str) -> Option<bool> {
     any.then_some(true)
 }
 
+/// Split on commas and spaces, keeping an operator written apart from its
+/// version (`>= 3.12`, `~> 2.7`) with it.
+fn clauses(constraint: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut pending = String::new();
+    for token in constraint
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        if token.chars().all(|c| "<>=!^~".contains(c)) {
+            pending.push_str(token);
+        } else {
+            out.push(format!("{pending}{token}"));
+            pending.clear();
+        }
+    }
+    if !pending.is_empty() {
+        out.push(pending);
+    }
+    out
+}
+
 fn split_op(clause: &str) -> (&str, &str) {
-    for op in [">=", "<=", "==", "!=", ">", "<", "=", "^", "~"] {
+    // Longer operators first, so `~=` is never read as `~` then `=3.12`.
+    for op in [
+        "===", "~=", "~>", ">=", "<=", "==", "!=", ">", "<", "=", "^", "~",
+    ] {
         if let Some(rest) = clause.strip_prefix(op) {
-            return (if op == "==" { "=" } else { op }, rest.trim());
+            let op = match op {
+                "==" => "=",
+                "~>" => "~=",
+                _ => op,
+            };
+            return (op, rest.trim());
         }
     }
     ("", clause)
@@ -209,6 +247,19 @@ mod tests {
             ("3.12", "*", Some(true)),
             ("latest", ">=3", None),
             ("3.12", "~=3.12 weird", None),
+            ("3.12.1", "~=3.12", Some(true)),
+            ("3.13.0", "~=3.12", Some(true)),
+            ("3.11.9", "~=3.12", Some(false)),
+            ("4.0", "~=3.12", Some(false)),
+            ("3.12.4", "~=3.12.2", Some(true)),
+            ("3.13.0", "~=3.12.2", Some(false)),
+            ("3.12.1", "~=3", None),
+            ("2.7.3", "~> 2.7", Some(true)),
+            ("3.12.8", ">= 3.12, < 3.13", Some(true)),
+            ("3.13.0", ">= 3.12, < 3.13", Some(false)),
+            ("3.0.0", "~> 2.7", Some(false)),
+            ("3.12.0", "===3.12", Some(true)),
+            ("3.12.1", "===3.12", Some(false)),
         ] {
             assert_eq!(satisfies(v, c), want, "{v} {c}");
         }
