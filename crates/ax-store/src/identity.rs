@@ -443,6 +443,25 @@ pub async fn insert_hub_key(
     hub_key_from_row(&row)
 }
 
+/// One hub key, share-locked for the rest of the transaction so it can't
+/// be revoked while a revision it signs is being written.
+///
+/// # Errors
+/// Database errors, or a malformed stored key.
+pub async fn hub_key_for_signing(
+    conn: &mut PgConnection,
+    key_id: &KeyId,
+) -> Result<Option<HubKey>> {
+    let row = sqlx::query(
+        "SELECT key_id, public_key, identity, valid_from, valid_to, revoked_at
+         FROM hub_keys WHERE key_id = $1 FOR SHARE",
+    )
+    .bind(key_id.as_str())
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(hub_key_from_row).transpose()
+}
+
 /// All hub keys, identity first.
 ///
 /// # Errors
