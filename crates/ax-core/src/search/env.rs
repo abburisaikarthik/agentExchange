@@ -97,7 +97,9 @@ fn applies(query: &Env, req: &EnvRequirements) -> bool {
 /// Whether `version` meets `constraint`: comma- or space-separated clauses
 /// of `>=`, `<=`, `>`, `<`, `=`, `==`, `===`, `!=`, `^`, `~`, `~=` (PEP 440
 /// compatible release) or `~>` (the same, in Ruby) and plain or wildcard
-/// (`3.12.x`, `3.*`) versions. `None` when either side can't be
+/// (`3.12.x`, `3.*`) versions. `==` and `!=` are exact (missing parts count
+/// as zero) unless the version ends in a wildcard, as in PEP 440; a bare
+/// or `=` version is a prefix (`3.12` matches `3.12.8`). `None` when either side can't be
 /// parsed, so unknown syntax never hides an answer.
 #[must_use]
 pub fn satisfies(version: &str, constraint: &str) -> Option<bool> {
@@ -121,7 +123,10 @@ pub fn satisfies(version: &str, constraint: &str) -> Option<bool> {
             "<=" => cmp(&have, &want) != Ordering::Greater,
             ">" => cmp(&have, &want) == Ordering::Greater,
             "<" => cmp(&have, &want) == Ordering::Less,
-            "!=" => !prefix_eq(&have, &want),
+            "==" if wildcard => prefix_eq(&have, &want),
+            "==" | "===" => cmp(&have, &want) == Ordering::Equal,
+            "!=" if wildcard => !prefix_eq(&have, &want),
+            "!=" => cmp(&have, &want) != Ordering::Equal,
             "^" => {
                 let lead = want
                     .iter()
@@ -142,7 +147,6 @@ pub fn satisfies(version: &str, constraint: &str) -> Option<bool> {
                 }
                 cmp(&have, &want) != Ordering::Less && prefix_eq(&have, &want[..want.len() - 1])
             }
-            "===" => cmp(&have, &want) == Ordering::Equal,
             _ if wildcard => prefix_eq(&have, &want),
             // A bare or `=` version matches every release it prefixes
             // (`3.12` matches `3.12.8`).
@@ -184,11 +188,7 @@ fn split_op(clause: &str) -> (&str, &str) {
         "===", "~=", "~>", ">=", "<=", "==", "!=", ">", "<", "=", "^", "~",
     ] {
         if let Some(rest) = clause.strip_prefix(op) {
-            let op = match op {
-                "==" => "=",
-                "~>" => "~=",
-                _ => op,
-            };
+            let op = if op == "~>" { "~=" } else { op };
             return (op, rest.trim());
         }
     }
@@ -244,6 +244,15 @@ mod tests {
             ("1.2.9", "~1.2.3", Some(true)),
             ("1.3.0", "~1.2.3", Some(false)),
             ("v22.3.0", "!=22.3.0", Some(false)),
+            ("3.12.8", "==3.12", Some(false)),
+            ("3.12.0", "==3.12", Some(true)),
+            ("3.12.8", "==3.12.*", Some(true)),
+            ("3.13.0", "==3.12.*", Some(false)),
+            ("3.12.8", "!=3.12", Some(true)),
+            ("3.12.0", "!=3.12", Some(false)),
+            ("3.12.8", "!=3.12.*", Some(false)),
+            ("3.13.0", "!=3.12.*", Some(true)),
+            ("3.12.8", "=3.12", Some(true)),
             ("3.12", "*", Some(true)),
             ("latest", ">=3", None),
             ("3.12", "~=3.12 weird", None),
