@@ -38,5 +38,9 @@ Options:
 ## Metrics
 - **recall@1, recall@5, MRR@10** over positive queries, overall and per kind.
 - **Separation:** the share of correct top-1 hits whose cosine similarity is above every false hit. A false hit is any result for a negative query, or a wrong top-1 result.
-- **Hook pointer table:** for each similarity threshold, the hook-mode pointer's coverage, precision, and false pointers. The pointer is the top-1 result when it is an exact signature match or its similarity is at or above the threshold. `SearchTuning::hook_similarity` comes from this table.
+- **Hook pointer table:** real `SearchMode::Hook` runs, so each row counts exactly the pointers the hook would emit.
+  - Rows: exact signature matches only, then each `hook_similarity` from 0.50 to 0.95, then the configured tuning.
+  - Each row gives coverage, precision, and false pointers.
+  - Golden records carry only the author's own `worked` report, so the threshold rows set `hook_min_worked` to 0. In production that gate can only remove pointers.
+  - `SearchTuning::hook_similarity` comes from this table.
 - **Latency:** search p50 and p95, measured after query embeddings are cached.

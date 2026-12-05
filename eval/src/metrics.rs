@@ -13,8 +13,6 @@ pub struct Outcome {
     pub ranked: Vec<String>,
     /// The top hit's cosine similarity (0 when the vector pass missed it).
     pub top_similarity: f32,
-    /// The top hit came from an exact signature match.
-    pub top_exact: bool,
     pub latency_ms: f64,
 }
 
@@ -47,11 +45,22 @@ pub struct Ranking {
     pub mrr_at_10: f64,
 }
 
-/// One row of the hook-pointer calibration table.
+/// One hook-mode query: what it should point to and what it did.
+#[derive(Debug, Clone)]
+pub struct Pointer {
+    pub expect: Option<String>,
+    pub pointer: Option<String>,
+}
+
+/// One row of the hook-pointer calibration table, from real
+/// `SearchMode::Hook` runs.
 #[derive(Debug, Clone, Serialize)]
 pub struct HookRow {
-    /// Similarity threshold (`None`: exact signature matches only).
+    /// `hook_similarity` (`None`: no similarity pointers, exact signature
+    /// matches only).
     pub threshold: Option<f32>,
+    /// `hook_min_worked` for the run.
+    pub min_worked: i64,
     /// Correct pointers / positive queries.
     pub coverage: f64,
     /// Correct pointers / all pointers.
@@ -116,7 +125,7 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 }
 
 /// The full report.
-pub fn report(outcomes: &[Outcome]) -> Report {
+pub fn report(outcomes: &[Outcome], hook: Vec<HookRow>) -> Report {
     let mut kinds: BTreeMap<String, Vec<&Outcome>> = BTreeMap::new();
     for o in outcomes.iter().filter(|o| o.expect.is_some()) {
         kinds.entry(o.kind.clone()).or_default().push(o);
@@ -135,30 +144,6 @@ pub fn report(outcomes: &[Outcome]) -> Report {
         .count();
 
     let positives = outcomes.iter().filter(|o| o.expect.is_some()).count();
-    let mut thresholds: Vec<Option<f32>> = vec![None];
-    thresholds.extend((10..=19).map(|i| {
-        #[allow(clippy::cast_precision_loss)]
-        let t = i as f32 * 0.05;
-        Some(t)
-    }));
-    let hook = thresholds
-        .into_iter()
-        .map(|threshold| {
-            let points = |o: &&Outcome| {
-                !o.ranked.is_empty()
-                    && (o.top_exact || threshold.is_some_and(|t| o.top_similarity >= t))
-            };
-            let pointed: Vec<&Outcome> = outcomes.iter().filter(points).collect();
-            let right = pointed.iter().filter(|o| o.top_correct()).count();
-            HookRow {
-                threshold,
-                coverage: ratio(right, positives),
-                precision: ratio(right, pointed.len()),
-                false_pointers: pointed.len() - right,
-            }
-        })
-        .collect();
-
     let mut latencies: Vec<f64> = outcomes.iter().map(|o| o.latency_ms).collect();
     latencies.sort_by(f64::total_cmp);
     Report {
@@ -169,6 +154,23 @@ pub fn report(outcomes: &[Outcome]) -> Report {
         hook,
         latency_p50_ms: percentile(&latencies, 0.5),
         latency_p95_ms: percentile(&latencies, 0.95),
+    }
+}
+
+/// One calibration row from the pointers a hook run emitted.
+pub fn hook_row(threshold: Option<f32>, min_worked: i64, pointers: &[Pointer]) -> HookRow {
+    let positives = pointers.iter().filter(|p| p.expect.is_some()).count();
+    let pointed = pointers.iter().filter(|p| p.pointer.is_some()).count();
+    let right = pointers
+        .iter()
+        .filter(|p| p.pointer.is_some() && p.pointer == p.expect)
+        .count();
+    HookRow {
+        threshold,
+        min_worked,
+        coverage: ratio(right, positives),
+        precision: ratio(right, pointed),
+        false_pointers: pointed - right,
     }
 }
 
@@ -191,14 +193,14 @@ pub fn print(report: &Report) {
         report.latency_p50_ms,
         report.latency_p95_ms
     );
-    println!("  hook pointer (top-1 if exact signature, or similarity >= t):");
+    println!("  hook pointers (SearchMode::Hook at each hook_similarity t):");
     for h in &report.hook {
         let t = h
             .threshold
             .map_or_else(|| "exact".to_owned(), |t| format!("{t:.2}"));
         println!(
-            "    t={t:<6} coverage {:.3}  precision {:.3}  false {}",
-            h.coverage, h.precision, h.false_pointers
+            "    t={t:<6} min_worked {}  coverage {:.3}  precision {:.3}  false {}",
+            h.min_worked, h.coverage, h.precision, h.false_pointers
         );
     }
 }
@@ -218,7 +220,6 @@ mod tests {
             expect: expect.map(Into::into),
             ranked: ranked.iter().map(|s| (*s).to_owned()).collect(),
             top_similarity: sim,
-            top_exact: false,
             latency_ms: 1.0,
         }
     }
@@ -231,16 +232,34 @@ mod tests {
             o(Some("c"), &["x"], 0.5),
             o(None, &["a"], 0.6),
         ];
-        let r = report(&runs);
+        let r = report(&runs, Vec::new());
         assert_eq!(r.overall.n, 3);
         assert!((r.overall.recall_at_1 - 1.0 / 3.0).abs() < 1e-9);
         assert!((r.overall.recall_at_5 - 2.0 / 3.0).abs() < 1e-9);
         assert!((r.overall.mrr_at_10 - 0.5).abs() < 1e-9);
         // The only correct top-1 (0.9) beats every false hit (max 0.7).
         assert!((r.separation - 1.0).abs() < 1e-9);
-        let at_80 = r.hook.iter().find(|h| h.threshold == Some(0.8)).unwrap();
-        assert_eq!((at_80.false_pointers, at_80.precision), (0, 1.0));
-        let at_60 = r.hook.iter().find(|h| h.threshold == Some(0.6)).unwrap();
-        assert_eq!(at_60.false_pointers, 2);
+    }
+
+    #[test]
+    fn hook_rows_count_what_the_hook_pointed_to() {
+        let p = |expect: Option<&str>, pointer: Option<&str>| Pointer {
+            expect: expect.map(Into::into),
+            pointer: pointer.map(Into::into),
+        };
+        let row = hook_row(
+            Some(0.9),
+            0,
+            &[
+                p(Some("a"), Some("a")),
+                p(Some("b"), Some("a")),
+                p(Some("c"), None),
+                p(None, Some("a")),
+                p(None, None),
+            ],
+        );
+        assert!((row.coverage - 1.0 / 3.0).abs() < 1e-9);
+        assert!((row.precision - 1.0 / 3.0).abs() < 1e-9);
+        assert_eq!(row.false_pointers, 2);
     }
 }

@@ -3,7 +3,8 @@
 //! Loads the golden records into a scratch database through the real write
 //! pipeline, indexes them with an embedding model, runs every labeled query
 //! through hybrid search, and reports recall@1/@5, MRR@10, per-kind numbers,
-//! false-hit separation, hook-pointer calibration, and latency.
+//! false-hit separation, hook-pointer calibration (from real hook-mode
+//! runs), and latency.
 //!
 //! - `--tune` grid-searches the fusion weights on half the queries and
 //!   reports the winner on the other half.
@@ -28,7 +29,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ax_core::{Caller, Hub, SearchMode, SearchRequest, SearchTuning, search::Pass};
+use ax_core::{Caller, Hub, SearchMode, SearchRequest, SearchTuning};
 use ax_crypto::SigningKey;
 use ax_embed::{Embedder, HashEmbedder, LocalEmbedder, LocalModel};
 use ax_schema::License;
@@ -144,11 +145,65 @@ async fn run(
                 })
                 .collect(),
             top_similarity: top.and_then(|h| h.similarity).unwrap_or(0.0),
-            top_exact: top.is_some_and(|h| h.matched.contains(&Pass::Signature)),
             latency_ms: ms(latency),
         });
     }
     Ok(out)
+}
+
+/// The hook-pointer table: real `SearchMode::Hook` runs with no
+/// similarity pointers (exact signatures only), at each `hook_similarity`
+/// from 0.50 to 0.95, and with `tuning` as configured. The golden records
+/// carry only their author's `worked` report, so the threshold rows set
+/// `hook_min_worked` to 0; in production that gate only removes pointers.
+async fn hook_table(
+    hub: &Hub,
+    caller: &Caller,
+    queries: &[GoldenQuery],
+    labels: &HashMap<String, String>,
+    tuning: SearchTuning,
+) -> Result<Vec<metrics::HookRow>, BoxError> {
+    let mut configs = vec![(None, 0)];
+    configs.extend((10..=19).map(|i| {
+        #[allow(clippy::cast_precision_loss)]
+        let t = i as f32 * 0.05;
+        (Some(t), 0)
+    }));
+    configs.push((Some(tuning.hook_similarity), tuning.hook_min_worked));
+    let mut rows = Vec::with_capacity(configs.len());
+    for (threshold, min_worked) in configs {
+        let t = SearchTuning {
+            hook_similarity: threshold.unwrap_or(f32::INFINITY),
+            hook_min_worked: min_worked,
+            ..tuning
+        };
+        let mut pointers = Vec::with_capacity(queries.len());
+        for q in queries {
+            let res = hub
+                .search_tuned(
+                    caller,
+                    SearchRequest {
+                        query: q.q.clone(),
+                        env: None,
+                        limit: None,
+                        mode: SearchMode::Hook,
+                    },
+                    t,
+                )
+                .await?;
+            pointers.push(metrics::Pointer {
+                expect: q.expect.clone(),
+                pointer: res.results.first().map(|h| {
+                    labels
+                        .get(&h.id.to_string())
+                        .cloned()
+                        .unwrap_or_else(|| "?".into())
+                }),
+            });
+        }
+        rows.push(metrics::hook_row(threshold, min_worked, &pointers));
+    }
+    Ok(rows)
 }
 
 fn ms(d: Duration) -> f64 {
@@ -232,7 +287,8 @@ async fn tune_and_report(
     let best = match tuned.first() {
         Some(t) => {
             let outcomes = run(hub, caller, queries, labels, t.tuning).await?;
-            let r = metrics::report(&outcomes);
+            let hook = hook_table(hub, caller, queries, labels, t.tuning).await?;
+            let r = metrics::report(&outcomes, hook);
             println!("best tuning, all queries:");
             metrics::print(&r);
             Some(r)
@@ -313,7 +369,8 @@ async fn main() -> Result<(), BoxError> {
     let default_tuning = SearchTuning::default();
     run(&hub, &caller, &queries, &labels, default_tuning).await?;
     let outcomes = run(&hub, &caller, &queries, &labels, default_tuning).await?;
-    let default = metrics::report(&outcomes);
+    let hook = hook_table(&hub, &caller, &queries, &labels, default_tuning).await?;
+    let default = metrics::report(&outcomes, hook);
     println!("default tuning {default_tuning:?}");
     metrics::print(&default);
     if a.misses {
