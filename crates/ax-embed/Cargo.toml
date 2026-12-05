@@ -1,0 +1,22 @@
+[package]
+name = "ax-embed"
+description = "Text embedding providers for agentExchange search: a trait, a local ONNX provider, and a deterministic hashing provider for tests."
+license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["local"]
+# Local ONNX models through fastembed (downloads the model on first use).
+local = ["dep:fastembed", "dep:hf-hub"]
+
+[dependencies]
+fastembed = { workspace = true, optional = true }
+hf-hub = { workspace = true, optional = true }
+sha2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

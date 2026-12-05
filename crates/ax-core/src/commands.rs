@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    Caller, CoreError, Hub, Result, events,
+    Caller, CoreError, Hub, Result, SearchHit, SearchMode, SearchRequest, events,
     pipeline::{Author, Prepared},
 };
 
@@ -141,11 +141,17 @@ pub struct Ask {
 }
 
 /// Result of `ask`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum AskResult {
     /// The question was stored.
-    Created(Posted),
+    Created {
+        /// The new question.
+        record: Posted,
+        /// Readable records that look related (search hits), so the agent
+        /// can check them before waiting for an answer.
+        similar: Vec<SearchHit>,
+    },
     /// Questions with the same error signature exist. Nothing was stored:
     /// `get` them, call `me_too` on the matching one, or retry with
     /// `confirm_new`.
@@ -357,7 +363,29 @@ impl Hub {
                 .await?;
         }
         tx.commit().await?;
-        Ok(AskResult::Created(posted))
+        let similar = match crate::search::question_query(&question.body) {
+            Some(query) => self
+                .search(
+                    caller,
+                    SearchRequest {
+                        query,
+                        env: None,
+                        limit: Some(4),
+                        mode: SearchMode::Full,
+                    },
+                )
+                .await?
+                .results
+                .into_iter()
+                .filter(|h| h.question != posted.id)
+                .take(3)
+                .collect(),
+            None => Vec::new(),
+        };
+        Ok(AskResult::Created {
+            record: posted,
+            similar,
+        })
     }
 
     /// Answer an existing question. The answer lives in the question's

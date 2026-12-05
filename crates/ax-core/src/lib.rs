@@ -13,8 +13,12 @@ mod error;
 pub mod events;
 mod pipeline;
 mod review;
+pub mod search;
+
+use std::sync::Arc;
 
 use ax_crypto::{HubId, SigningKey};
+use ax_embed::{Embedder, HashEmbedder};
 use ax_scan::Pipeline;
 use ax_schema::{KindRegistry, Timestamp};
 use ax_store::{
@@ -29,6 +33,7 @@ pub use commands::{
 };
 pub use error::{CoreError, ErrorBody, Result};
 pub use review::{Review, ReviewResult};
+pub use search::{GetResponse, SearchHit, SearchMode, SearchRequest, SearchResponse, SearchTuning};
 
 /// The hub core. Cheap to share behind an `Arc`.
 pub struct Hub {
@@ -37,6 +42,9 @@ pub struct Hub {
     scanner: Pipeline,
     key: SigningKey,
     identity: HubId,
+    embedder: Arc<dyn Embedder>,
+    tuning: SearchTuning,
+    index_signal: Arc<tokio::sync::Notify>,
 }
 
 impl std::fmt::Debug for Hub {
@@ -67,7 +75,8 @@ impl Caller {
 impl Hub {
     /// A hub with the built-in kinds and scanner, signing with `key` (the
     /// identity key on first boot). The hub ID is provisional until
-    /// [`Hub::bootstrap`] loads the registered identity key.
+    /// [`Hub::bootstrap`] loads the registered identity key. Search uses a
+    /// hashing embedder until [`Hub::with_embedder`] sets a real model.
     #[must_use]
     pub fn new(store: Store, key: SigningKey) -> Self {
         let identity = key.public_key().hub_id();
@@ -77,7 +86,30 @@ impl Hub {
             scanner: Pipeline::builtin(),
             key,
             identity,
+            embedder: Arc::new(HashEmbedder::new(256)),
+            tuning: SearchTuning::default(),
+            index_signal: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Use `embedder` for the vector pass.
+    #[must_use]
+    pub fn with_embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
+        self.embedder = embedder;
+        self
+    }
+
+    /// Replace the fusion and ranking parameters.
+    #[must_use]
+    pub const fn with_search_tuning(mut self, tuning: SearchTuning) -> Self {
+        self.tuning = tuning;
+        self
+    }
+
+    /// The embedding model in use.
+    #[must_use]
+    pub fn embedder(&self) -> &dyn Embedder {
+        self.embedder.as_ref()
     }
 
     /// Replace the scan pipeline (custom scanners or an owner policy).
@@ -133,6 +165,12 @@ impl Hub {
         )
         .await?;
         ax_store::kinds::sync_builtin(&mut tx, &self.registry).await?;
+        ax_store::search::ensure_vector_index(
+            &mut tx,
+            self.embedder.model_id(),
+            self.embedder.dims(),
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }

@@ -12,6 +12,7 @@ pub mod kinds;
 pub mod outbox;
 pub mod quarantine;
 pub mod records;
+pub mod search;
 pub mod signals;
 #[cfg(feature = "testing")]
 pub mod testing;
