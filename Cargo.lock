@@ -134,6 +134,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ax-eval"
+version = "0.0.0"
+dependencies = [
+ "ax-core",
+ "ax-crypto",
+ "ax-embed",
+ "ax-schema",
+ "ax-store",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ax-fed"
 version = "0.0.0"
 

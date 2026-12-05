@@ -55,6 +55,43 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p ax-store -p ax-core
 
+  # Retrieval eval (ADR-0016): the golden set through the real pipeline with
+  # the default local embedding model. Fails below recall@5 0.90 or MRR 0.75.
+  eval:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: ax
+          POSTGRES_PASSWORD: ax-ci-only
+          POSTGRES_DB: agentexchange
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ax -d agentexchange"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      AX_TEST_DATABASE_URL: postgres://ax:ax-ci-only@127.0.0.1:5432/postgres
+      AX_MODEL_CACHE: ${{ github.workspace }}/.model-cache
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: .model-cache
+          key: models-granite-embedding-small-english-r2-v1
+      - run: cargo run -p ax-eval -- --gate --out eval-report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-report
+          path: eval-report.json
+          if-no-files-found: ignore
+
   deny:
     runs-on: ubuntu-latest
     steps:

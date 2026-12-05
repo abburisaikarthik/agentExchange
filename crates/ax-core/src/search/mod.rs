@@ -58,7 +58,7 @@ pub struct SearchTuning {
     /// Candidates re-ranked with outcome and env facts.
     pub rerank_depth: usize,
     /// Minimum cosine similarity for a non-exact hook pointer (calibrated
-    /// per model).
+    /// per model; 0.90 is granite's, from the eval's hook table).
     pub hook_similarity: f32,
     /// Minimum `worked` reports for a non-exact hook pointer.
     pub hook_min_worked: i64,
@@ -73,7 +73,7 @@ impl Default for SearchTuning {
             w_vector: 1.0,
             pass_limit: 50,
             rerank_depth: 40,
-            hook_similarity: 0.8,
+            hook_similarity: 0.9,
             hook_min_worked: 3,
         }
     }
@@ -446,8 +446,22 @@ impl Hub {
     ///
     /// # Errors
     /// [`CoreError::BadRequest`] for an empty query; storage errors.
-    #[allow(clippy::too_many_lines)]
     pub async fn search(&self, caller: &Caller, req: SearchRequest) -> Result<SearchResponse> {
+        self.search_tuned(caller, req, self.tuning).await
+    }
+
+    /// [`Hub::search`] with explicit tuning, so the retrieval eval can try
+    /// weights without rebuilding the hub.
+    ///
+    /// # Errors
+    /// As [`Hub::search`].
+    #[allow(clippy::too_many_lines)]
+    pub async fn search_tuned(
+        &self,
+        caller: &Caller,
+        req: SearchRequest,
+        t: SearchTuning,
+    ) -> Result<SearchResponse> {
         let limit = match req.mode {
             SearchMode::Hook => 1,
             SearchMode::Full => req.limit.unwrap_or(5).clamp(1, 20),
@@ -457,7 +471,6 @@ impl Hub {
         if query.trim().is_empty() {
             return Err(CoreError::BadRequest("empty query".into()));
         }
-        let t = self.tuning;
         let sig = ax_sig::signature(&query);
         let exact: Vec<[u8; 16]> = sig.hashes(Level::Exact).map(|h| *h.as_bytes()).collect();
         let embedding = self.embed_query(&query).await;

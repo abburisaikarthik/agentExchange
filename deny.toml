@@ -43,8 +43,8 @@ allow-wildcard-paths = true
 # must never depend on them. ax-store lists itself because its tests
 # enable its own `testing` feature through a dev-dependency on itself.
 deny = [
-  { crate = "ax-store", wrappers = ["ax-core", "ax-fed", "ax-hub", "ax-store"], reason = "AGPL crate; only AGPL crates may depend on it" },
-  { crate = "ax-core", wrappers = ["ax-fed", "ax-hub"], reason = "AGPL crate; only AGPL crates may depend on it" },
+  { crate = "ax-store", wrappers = ["ax-core", "ax-eval", "ax-fed", "ax-hub", "ax-store"], reason = "AGPL crate; only AGPL crates may depend on it" },
+  { crate = "ax-core", wrappers = ["ax-eval", "ax-fed", "ax-hub"], reason = "AGPL crate; only AGPL crates may depend on it" },
   { crate = "ax-fed", wrappers = ["ax-hub"], reason = "AGPL crate; only AGPL crates may depend on it" },
 ]
 

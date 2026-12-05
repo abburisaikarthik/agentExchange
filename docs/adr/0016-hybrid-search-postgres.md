@@ -1,6 +1,6 @@
 # ADR-0016: Hybrid search inside Postgres
 
-Status: Accepted (2026-12-05)
+Status: Accepted (2026-12-05; measured on the golden set 2026-12-06)
 
 ## Context
 Agents query with raw error text (exact strings, identifiers, versions) and with descriptions ("pytest hangs on Windows"). Results must respect space visibility and environment compatibility, and the hook needs answers within its latency budget.
@@ -28,6 +28,15 @@ See [spikes/search](../../spikes/search/README.md). The setup was 151 records wi
 - **Fusion weights are tuned by the eval harness, not fixed.** Equal-weight RRF scored *below* the best vector model alone.
 - **One exact signature can map to several records with different causes.** Signature hits rank inside env filters and fusion. The hook pointer reports how many records share the signature (ADR-0011).
 - **Gating:** no similarity threshold cleanly separates true hits from false ones (unanswerable queries and misranked near-duplicates). A non-exact hook pointer keeps requiring outcome evidence, and thresholds are calibrated per model.
+
+## Measurement (M2 golden set v0, 2026-12-06)
+See [eval](../../eval/README.md): 151 records, 379 labeled queries (327 positive, 52 negative), through the real write pipeline and hybrid search, on a Windows laptop CPU.
+- **Embedding default: granite.** The user-defined ONNX loader in `fastembed` 7.8 loads `granite-embedding-small-english-r2` (external-data ONNX, CLS pooling), so it replaces `bge-base-en-v1.5` as the default. `bge-base` stays available as `--model bge`.
+- **Quality with the defaults:** recall@1 0.969, recall@5 1.000, MRR@10 0.984. Per kind, MRR is 0.986 for error variants, 0.984 for error tails, and 0.982 for symptoms. The gate (recall@5 0.90, MRR 0.75) has a wide margin. Every miss at rank 1 is a near-duplicate sibling at rank 2 or 3, such as openssl-sys on Linux vs Windows.
+- **Fusion weights:** a 150-point grid over `rrf_k`, the signature weight, and the lexical weight, with the vector weight fixed at 1. The weights were picked on even queries and checked on odd ones. The landscape is flat. The defaults (k 10, signature 0.5, lexical 0.5) tie the best point: held-out MRR 0.988 and r@1 0.975. Vector-only scores 0.984, and the spike's equal-weight k 60 scores 0.983. The defaults stay.
+- **Lexical engine:** dropping the lexical list entirely costs at most 0.004 MRR, which bounds what swapping FTS for BM25 could gain. FTS (`english`) stays, and BM25 is not worth a vendor image.
+- **Hook threshold: 0.90 for granite.** Exact-signature pointers alone cover 38% of positives at 99.2% precision. Adding similarity at 0.80 or below gives 83% precision, at 0.90 it gives 96% precision with 89% coverage, and at 0.95 it gives 99% precision with 46% coverage. Separation is 63%, so similarity alone still can't gate. A non-exact pointer also keeps requiring 3 `worked` reports.
+- **Latency:** search p50 26 ms and p95 35 ms in a debug build with cached query embeddings. That is well inside the hook budget. The 100k-record p95 target is measured with the load tests (M8).
 
 ## Alternatives considered
 - **A dedicated search engine:** a second service to keep in sync.
