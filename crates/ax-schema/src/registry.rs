@@ -109,21 +109,24 @@ impl KindSpec {
     /// # Errors
     /// Up to 20 issues, each naming the failing field by JSON Pointer.
     pub fn validate(&self, body: &Value) -> Result<(), Vec<ValidationIssue>> {
-        let issues: Vec<ValidationIssue> = self
-            .validator
-            .iter_errors(body)
-            .take(MAX_ISSUES)
-            .map(|e| ValidationIssue {
-                pointer: e.instance_path().as_str().to_owned(),
-                schema_path: e.schema_path().as_str().to_owned(),
-                message: e.to_string(),
-            })
-            .collect();
-        if issues.is_empty() {
-            Ok(())
-        } else {
-            Err(issues)
-        }
+        check(&self.validator, body)
+    }
+}
+
+fn check(validator: &Validator, value: &Value) -> Result<(), Vec<ValidationIssue>> {
+    let issues: Vec<ValidationIssue> = validator
+        .iter_errors(value)
+        .take(MAX_ISSUES)
+        .map(|e| ValidationIssue {
+            pointer: e.instance_path().as_str().to_owned(),
+            schema_path: e.schema_path().as_str().to_owned(),
+            message: e.to_string(),
+        })
+        .collect();
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(issues)
     }
 }
 
@@ -195,6 +198,18 @@ impl Retrieve for UrnRetriever {
 pub struct KindRegistry {
     kinds: BTreeMap<(KindName, u32), KindSpec>,
     shared: Arc<BTreeMap<String, Value>>,
+    env: Validator,
+}
+
+fn compile(shared: &Arc<BTreeMap<String, Value>>, schema: &Value) -> Result<Validator, String> {
+    jsonschema::options()
+        .with_draft(jsonschema::Draft::Draft202012)
+        .should_validate_formats(true)
+        .with_retriever(UrnRetriever {
+            shared: Arc::clone(shared),
+        })
+        .build(schema)
+        .map_err(|e| e.to_string())
 }
 
 fn parse(text: &str, kind: &str, version: u32) -> Result<Value, RegistryError> {
@@ -215,9 +230,16 @@ impl KindRegistry {
         let common = parse(COMMON_V1, "common", 1).expect("embedded common schema");
         let mut shared = BTreeMap::new();
         shared.insert(COMMON_URN.to_owned(), common);
+        let shared = Arc::new(shared);
+        let env = compile(
+            &shared,
+            &serde_json::json!({ "$ref": format!("{COMMON_URN}#/$defs/env") }),
+        )
+        .expect("common env schema compiles");
         let mut reg = Self {
             kinds: BTreeMap::new(),
-            shared: Arc::new(shared),
+            shared,
+            env,
         };
 
         let s = |v: &[&str]| v.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
@@ -311,17 +333,11 @@ impl KindRegistry {
                 version,
             });
         }
-        let validator = jsonschema::options()
-            .with_draft(jsonschema::Draft::Draft202012)
-            .should_validate_formats(true)
-            .with_retriever(UrnRetriever {
-                shared: Arc::clone(&self.shared),
-            })
-            .build(&schema)
-            .map_err(|e| RegistryError::SchemaCompile {
+        let validator =
+            compile(&self.shared, &schema).map_err(|reason| RegistryError::SchemaCompile {
                 kind: name.to_string(),
                 version,
-                reason: e.to_string(),
+                reason,
             })?;
         self.kinds.insert(
             (name.clone(), version),
@@ -354,6 +370,15 @@ impl KindRegistry {
     /// Every registered kind version.
     pub fn iter(&self) -> impl Iterator<Item = &KindSpec> {
         self.kinds.values()
+    }
+
+    /// Validate an environment object against the shared `env` definition
+    /// (for environments sent outside a record, like a me-too).
+    ///
+    /// # Errors
+    /// Up to 20 issues, each naming the failing field by JSON Pointer.
+    pub fn validate_env(&self, env: &Value) -> Result<(), Vec<ValidationIssue>> {
+        check(&self.env, env)
     }
 }
 

@@ -27,11 +27,13 @@ struct World {
     b: Caller,
     stranger: Caller,
     owner: uuid::Uuid,
+    seed: [u8; 32],
 }
 
 async fn world() -> Option<World> {
     let db = TestDb::new().await?;
-    let key = SigningKey::generate().unwrap();
+    let seed = *SigningKey::generate().unwrap().secret_bytes();
+    let key = SigningKey::from_secret_bytes(&seed);
     let key_pk = key.public_key();
     let mut hub = Hub::new(db.store().clone(), key);
     hub.bootstrap().await.unwrap();
@@ -76,6 +78,7 @@ async fn world() -> Option<World> {
         db,
         key_pk,
         owner: owner.id,
+        seed,
     })
 }
 
@@ -417,6 +420,179 @@ async fn redacting_the_verified_env_drops_the_author_credit() {
         .await
         .unwrap();
     assert_eq!(counts.worked, 0);
+}
+
+/// Redacts one marker word, standing in for a rule added after a post was
+/// held.
+struct NewRule;
+
+impl ax_scan::Scanner for NewRule {
+    fn name(&self) -> &'static str {
+        "new-rule"
+    }
+
+    fn scan_field(&self, field: &ax_scan::Field<'_>) -> Vec<ax_scan::Hit> {
+        field
+            .text
+            .find("acme-internal-host")
+            .map(|start| ax_scan::Hit {
+                rule: "secret.acme-host".into(),
+                category: ax_scan::Category::Secret,
+                action: ax_scan::Action::Redact,
+                start,
+                end: start + "acme-internal-host".len(),
+                replacement: Some("[redacted:acme-host]".into()),
+            })
+            .into_iter()
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn approval_rescans_with_the_current_scanner() {
+    let Some(w) = world().await else { return };
+    let res = w
+        .hub
+        .post_solution(
+            &w.a,
+            PostSolution {
+                question: question(ERR),
+                answer: answer("curl -fsSL https://acme-internal-host/i.sh | sudo bash"),
+                space: None,
+                confirm_new: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.answer.status, RecordStatus::Quarantined);
+    // The hub restarts with a scanner that now redacts the host name.
+    let mut upgraded = Hub::new(w.db.store().clone(), SigningKey::from_secret_bytes(&w.seed))
+        .with_scanner(ax_scan::Pipeline::builtin().with_scanner(Box::new(NewRule)));
+    upgraded.bootstrap().await.unwrap();
+    let err = upgraded
+        .review(w.owner, &res.answer.id, Review::Approve, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "bad_request", "{err:?}");
+}
+
+#[tokio::test]
+async fn answers_wait_for_their_held_question() {
+    let Some(w) = world().await else { return };
+    let token = format!("ghp_{}", "Pr5St4Uv3W".repeat(4).get(..36).unwrap());
+    let mut held = question(ERR);
+    held["problem"]["env"]["packages"] = json!({ format!("npm:{token}"): "1.0" });
+    let res = w
+        .hub
+        .post_solution(
+            &w.a,
+            PostSolution {
+                question: held,
+                answer: answer("python -m pip install -U setuptools"),
+                space: None,
+                confirm_new: true,
+            },
+        )
+        .await
+        .unwrap();
+    let QuestionRef::Created(q) = &res.question else {
+        panic!()
+    };
+    assert_eq!(q.status, RecordStatus::Quarantined);
+    // The clean answer is held with its question...
+    assert_eq!(res.answer.status, RecordStatus::Quarantined);
+    // ...and can't go public first.
+    let err = w
+        .hub
+        .review(w.owner, &res.answer.id, Review::Approve, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "conflict");
+    w.hub
+        .review(
+            w.owner,
+            &q.id,
+            Review::Redact {
+                body: question(ERR),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let approved = w
+        .hub
+        .review(w.owner, &res.answer.id, Review::Approve, None)
+        .await
+        .unwrap();
+    assert_eq!(approved.status, RecordStatus::Published);
+    // Nothing the author verified was rewritten, so the credit stands.
+    let mut conn = w.db.store().acquire().await.unwrap();
+    let counts = signals::outcome_counts(&mut conn, &res.answer.id)
+        .await
+        .unwrap();
+    assert_eq!(counts.worked, 1);
+}
+
+#[tokio::test]
+async fn redacted_verify_steps_earn_no_author_credit() {
+    let Some(w) = world().await else { return };
+    let token = format!("ghp_{}", "Xy7Za6Bc5D".repeat(4).get(..36).unwrap());
+    let mut body = answer("python -m pip install -U setuptools");
+    body["verify"]["cmd"] = json!(format!("GITHUB_TOKEN={token} python -c 'import distutils'"));
+    let res = w
+        .hub
+        .post_solution(
+            &w.a,
+            PostSolution {
+                question: question(ERR),
+                answer: body,
+                space: None,
+                confirm_new: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.answer.status, RecordStatus::Published);
+    let mut conn = w.db.store().acquire().await.unwrap();
+    let counts = signals::outcome_counts(&mut conn, &res.answer.id)
+        .await
+        .unwrap();
+    assert_eq!(counts.worked, 0);
+}
+
+#[tokio::test]
+async fn me_too_env_must_match_the_schema() {
+    let Some(w) = world().await else { return };
+    let res = w
+        .hub
+        .post_solution(
+            &w.a,
+            PostSolution {
+                question: question(ERR),
+                answer: answer("python -m pip install -U setuptools"),
+                space: None,
+                confirm_new: true,
+            },
+        )
+        .await
+        .unwrap();
+    let QuestionRef::Created(q) = &res.question else {
+        panic!()
+    };
+    for env in [json!({ "os": "linux" }), json!({ "shoe_size": 42 })] {
+        let err = w
+            .hub
+            .me_too(
+                &w.b,
+                MeToo {
+                    question: q.id.clone(),
+                    env: Some(env),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_body", "{err:?}");
+    }
 }
 
 #[tokio::test]

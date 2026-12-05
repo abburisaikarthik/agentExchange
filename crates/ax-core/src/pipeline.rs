@@ -1,7 +1,7 @@
 //! The shared write pipeline: prepare (validate, scan, signature) and commit
 //! (seal, store, index, hold, audit), plus the effects of publishing.
 
-use ax_scan::{Finding, Verdict};
+use ax_scan::{Action, Finding, Verdict};
 use ax_schema::{
     AgentRef, KindName, ParentRule, RecordId, Source, Timestamp, UnsignedEnvelope, kinds,
     select_strings,
@@ -55,6 +55,30 @@ impl Prepared {
             .find(|k| k.level == SigLevel::Exact && k.ord == 0)
             .map(|k| k.hash)
     }
+}
+
+/// Answer fields the author's own verify run vouches for.
+const VERIFIED_FIELDS: [&str; 3] = ["/fix", "/verify", "/verified_env"];
+
+fn in_verified_fields(pointer: &str) -> bool {
+    VERIFIED_FIELDS.iter().any(|f| {
+        pointer
+            .strip_prefix(f)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '#']))
+    })
+}
+
+/// Whether the scanner rewrote anything the author's verify run covered;
+/// then that run no longer vouches for the stored text.
+pub(crate) fn rewrote_verified(findings: &[Finding]) -> bool {
+    findings
+        .iter()
+        .any(|f| f.action == Action::Redact && in_verified_fields(&f.pointer))
+}
+
+/// Whether two answer bodies agree on everything the verify run covered.
+pub(crate) fn same_verified(a: &Value, b: &Value) -> bool {
+    VERIFIED_FIELDS.iter().all(|f| a.pointer(f) == b.pointer(f))
 }
 
 /// Who a write is attributed to.
@@ -153,7 +177,12 @@ impl Hub {
         prepared: &Prepared,
         parent: Option<&RecordId>,
     ) -> Result<(RecordRow, Posted)> {
-        self.check_parent(conn, prepared, parent).await?;
+        // A child of a held record is held too, so it can never be public
+        // without its parent (or orphaned if the parent is rejected).
+        let status = match self.check_parent(conn, prepared, parent).await? {
+            Some(RecordStatus::Quarantined) => RecordStatus::Quarantined,
+            _ => prepared.status,
+        };
         let envelope = UnsignedEnvelope {
             id: RecordId::generate(&self.identity),
             rev: 1,
@@ -179,7 +208,7 @@ impl Hub {
                 raw: &envelope.to_json(),
                 space_id: space.id,
                 author_agent_id: author.agent_id,
-                status: prepared.status,
+                status,
                 risk_flags: &prepared.risk_flags,
                 findings: &findings,
             },
@@ -245,12 +274,14 @@ impl Hub {
         Ok(())
     }
 
+    /// Check the parent against the kind's rule. Returns the parent's
+    /// status, or `None` for kinds without a parent.
     pub(crate) async fn check_parent(
         &self,
         conn: &mut PgConnection,
         prepared: &Prepared,
         parent: Option<&RecordId>,
-    ) -> Result<()> {
+    ) -> Result<Option<RecordStatus>> {
         let required = match &prepared.parent_rule {
             ParentRule::None => {
                 return if parent.is_some() {
@@ -259,7 +290,7 @@ impl Hub {
                         prepared.kind
                     )))
                 } else {
-                    Ok(())
+                    Ok(None)
                 };
             }
             ParentRule::Envelope { kind } => kind,
@@ -282,7 +313,12 @@ impl Hub {
                 row.kind
             )));
         }
-        Ok(())
+        if row.status == RecordStatus::Rejected {
+            return Err(CoreError::BadRequest(format!(
+                "parent {parent} was rejected"
+            )));
+        }
+        Ok(Some(row.status))
     }
 
     /// Effects of a record becoming visible: events, question state, and

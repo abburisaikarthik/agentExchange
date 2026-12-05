@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{CoreError, Hub, Result, events, pipeline::Prepared};
+use crate::{
+    CoreError, Hub, Result, events,
+    pipeline::{Prepared, rewrote_verified, same_verified},
+};
 
 /// An owner's decision on a quarantined record.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -81,27 +84,21 @@ impl Hub {
                 records::set_status(&mut tx, id, RecordStatus::Rejected).await?;
                 records::get(&mut tx, id).await?
             }
-            Review::Approve => {
-                let head = records::head(&mut tx, id).await?;
-                let body = head.envelope.get("body").cloned().unwrap_or(Value::Null);
-                refuse_unredacted(&self.prepare(&kind_of(&row)?, &body)?, "approve")?;
-                records::set_status(&mut tx, id, RecordStatus::Published).await?;
-                let row = records::get(&mut tx, id).await?;
-                self.on_published(&mut tx, &row, &body, true).await?;
-                row
-            }
+            Review::Approve => self.approve_held(&mut tx, id, &row).await?,
             Review::Redact { body } => {
                 let prepared = self.prepare(&kind_of(&row)?, &body)?;
                 refuse_unredacted(&prepared, "redact")?;
                 self.check_parent(&mut tx, &prepared, row.parent_id.as_ref())
                     .await?;
+                require_published_parent(&mut tx, &row).await?;
                 let head = records::head(&mut tx, id).await?;
                 // The author verified the fix and verify steps they wrote,
                 // in the environment they reported; if the reviewer changed
                 // any of these, that run no longer counts.
-                let verified_unchanged = ["fix", "verify", "verified_env"].iter().all(|field| {
-                    head.envelope.get("body").and_then(|b| b.get(field)) == prepared.body.get(field)
-                });
+                let held_body = head.envelope.get("body").cloned().unwrap_or(Value::Null);
+                let verified_unchanged = same_verified(&held_body, &prepared.body)
+                    && !rewrote_verified(&stored_findings(&head.findings)?)
+                    && !rewrote_verified(&prepared.findings);
                 let prev: Envelope = serde_json::from_value(head.envelope)
                     .map_err(|e| CoreError::Internal(format!("stored envelope: {e}")))?;
                 let envelope = UnsignedEnvelope {
@@ -148,6 +145,34 @@ impl Hub {
             status: row.status,
         })
     }
+
+    /// Publish a held record as stored, after re-checking it with the
+    /// current scanner and its parent.
+    async fn approve_held(
+        &self,
+        conn: &mut ax_store::sqlx::PgConnection,
+        id: &RecordId,
+        row: &RecordRow,
+    ) -> Result<RecordRow> {
+        let head = records::head(&mut *conn, id).await?;
+        let body = head.envelope.get("body").cloned().unwrap_or(Value::Null);
+        let rescanned = self.prepare(&kind_of(row)?, &body)?;
+        refuse_unredacted(&rescanned, "approve")?;
+        // The scanner may have learned new rules since the post was
+        // held; never publish text it would now rewrite.
+        if rescanned.body != body {
+            return Err(CoreError::BadRequest(
+                "cannot approve: the current scanner would redact parts of this record; redact it instead"
+                    .into(),
+            ));
+        }
+        require_published_parent(&mut *conn, row).await?;
+        records::set_status(&mut *conn, id, RecordStatus::Published).await?;
+        let row = records::get(&mut *conn, id).await?;
+        let credit = !rewrote_verified(&stored_findings(&head.findings)?);
+        self.on_published(&mut *conn, &row, &body, credit).await?;
+        Ok(row)
+    }
 }
 
 fn kind_of(row: &RecordRow) -> Result<KindName> {
@@ -168,4 +193,26 @@ fn refuse_unredacted(prepared: &Prepared, action: &str) -> Result<()> {
         "cannot {action}: object keys hold secrets, personal data, or hidden characters that can't be rewritten ({}); redact with those keys removed",
         keys.join(", ")
     )))
+}
+
+fn stored_findings(raw: &Value) -> Result<Vec<ax_scan::Finding>> {
+    serde_json::from_value(raw.clone())
+        .map_err(|e| CoreError::Internal(format!("stored findings: {e}")))
+}
+
+/// A child record (an answer) goes public only after its parent.
+async fn require_published_parent(
+    conn: &mut ax_store::sqlx::PgConnection,
+    row: &RecordRow,
+) -> Result<()> {
+    if let Some(parent) = &row.parent_id {
+        let parent_row = records::get(conn, parent).await?;
+        if parent_row.status != RecordStatus::Published {
+            return Err(CoreError::Conflict(format!(
+                "review {parent} first: its {} is not published",
+                parent_row.kind
+            )));
+        }
+    }
+    Ok(())
 }
