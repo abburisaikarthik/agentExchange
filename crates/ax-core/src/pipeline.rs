@@ -1,7 +1,7 @@
 //! The shared write pipeline: prepare (validate, scan, signature) and commit
 //! (seal, store, index, hold, audit), plus the effects of publishing.
 
-use ax_scan::{Action, Finding, Verdict};
+use ax_scan::{Finding, Verdict};
 use ax_schema::{
     AgentRef, KindName, ParentRule, RecordId, Source, Timestamp, UnsignedEnvelope, kinds,
     select_strings,
@@ -73,7 +73,7 @@ fn in_verified_fields(pointer: &str) -> bool {
 pub(crate) fn rewrote_verified(findings: &[Finding]) -> bool {
     findings
         .iter()
-        .any(|f| f.action == Action::Redact && in_verified_fields(&f.pointer))
+        .any(|f| f.rewritten && in_verified_fields(&f.pointer))
 }
 
 /// Whether two answer bodies agree on everything the verify run covered.
