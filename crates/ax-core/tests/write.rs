@@ -117,7 +117,7 @@ const ERR: &str = "ModuleNotFoundError: No module named 'distutils'";
 
 async fn event_types(w: &World) -> Vec<String> {
     let mut conn = w.db.store().acquire().await.unwrap();
-    outbox::claim_undispatched(&mut conn, 0, 100)
+    outbox::claim_undispatched(&mut conn, 100)
         .await
         .unwrap()
         .into_iter()

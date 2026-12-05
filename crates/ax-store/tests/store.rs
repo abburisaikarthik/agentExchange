@@ -609,14 +609,14 @@ async fn quarantine_outcomes_me_too_outbox() {
     )
     .await
     .unwrap();
-    let claimed = outbox::claim_undispatched(&mut conn, 0, 10).await.unwrap();
+    let claimed = outbox::claim_undispatched(&mut conn, 10).await.unwrap();
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].event_id, e1);
     outbox::mark_dispatched(&mut conn, &[claimed[0].id])
         .await
         .unwrap();
     assert_eq!(
-        outbox::claim_undispatched(&mut conn, 0, 10).await.unwrap(),
+        outbox::claim_undispatched(&mut conn, 10).await.unwrap(),
         Vec::new()
     );
     assert!(
@@ -631,6 +631,52 @@ async fn quarantine_outcomes_me_too_outbox() {
         )
         .await
         .is_err()
+    );
+}
+
+#[tokio::test]
+async fn outbox_claims_never_strand_rolled_back_events() {
+    let Some(f) = fixture().await else { return };
+    let mut conn = f.db.store().acquire().await.unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        ids.push(
+            outbox::enqueue(
+                &mut conn,
+                outbox::NewEvent {
+                    event_type: "question.created",
+                    owner_id: f.owner,
+                    record_id: None,
+                    payload: &json!({}),
+                },
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    drop(conn);
+    // Dispatcher A holds the oldest event...
+    let mut a = f.db.store().begin().await.unwrap();
+    let held = outbox::claim_undispatched(&mut a, 1).await.unwrap();
+    assert_eq!(held[0].event_id, ids[0]);
+    // ...so B skips it and delivers the next one.
+    let mut b = f.db.store().begin().await.unwrap();
+    let next = outbox::claim_undispatched(&mut b, 10).await.unwrap();
+    assert_eq!(
+        next.iter().map(|e| e.event_id).collect::<Vec<_>>(),
+        vec![ids[1]]
+    );
+    outbox::mark_dispatched(&mut b, &[next[0].id])
+        .await
+        .unwrap();
+    b.commit().await.unwrap();
+    // A fails; its event is claimable again although a later one went out.
+    a.rollback().await.unwrap();
+    let mut c = f.db.store().begin().await.unwrap();
+    let again = outbox::claim_undispatched(&mut c, 10).await.unwrap();
+    assert_eq!(
+        again.iter().map(|e| e.event_id).collect::<Vec<_>>(),
+        vec![ids[0]]
     );
 }
 

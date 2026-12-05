@@ -60,25 +60,26 @@ pub async fn enqueue(conn: &mut PgConnection, e: NewEvent<'_>) -> Result<Uuid> {
     Ok(event_id)
 }
 
-/// Undispatched events after `after_id`, oldest first. Rows are locked with
-/// `SKIP LOCKED`, so concurrent dispatchers inside transactions never take
-/// the same event.
+/// The oldest undispatched events. Call inside a transaction and mark them
+/// dispatched in the same one: rows are locked with `SKIP LOCKED`, so
+/// concurrent dispatchers never take the same event.
+///
+/// There is deliberately no cursor. A claim can skip rows another
+/// dispatcher holds, and IDs can commit out of order, so a high-water mark
+/// would strand events whose claim rolls back or whose insert commits late.
+/// Every claim starts from the lowest undispatched ID instead (the partial
+/// index keeps that cheap).
 ///
 /// # Errors
 /// Database errors.
-pub async fn claim_undispatched(
-    conn: &mut PgConnection,
-    after_id: i64,
-    limit: i64,
-) -> Result<Vec<Event>> {
+pub async fn claim_undispatched(conn: &mut PgConnection, limit: i64) -> Result<Vec<Event>> {
     let rows = sqlx::query(
         "SELECT id, event_id, type, owner_id, record_id, payload, created_at
          FROM events_outbox
-         WHERE dispatched_at IS NULL AND id > $1
-         ORDER BY id LIMIT $2
+         WHERE dispatched_at IS NULL
+         ORDER BY id LIMIT $1
          FOR UPDATE SKIP LOCKED",
     )
-    .bind(after_id)
     .bind(limit)
     .fetch_all(conn)
     .await?;
