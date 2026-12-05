@@ -118,6 +118,11 @@ pub struct Finding {
     /// finding must not be published until the key is removed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unrewritable: bool,
+    /// The scanner replaced this text in the stored body. Set whatever the
+    /// final action is: a policy can quarantine a redacted secret, and the
+    /// text is still rewritten.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewritten: bool,
 }
 
 /// Per-rule action overrides, loaded from the hub's `scanner_rules` table.
@@ -407,6 +412,7 @@ impl Pipeline {
             start,
             end,
             unrewritable: false,
+            rewritten: false,
         }
     }
 
@@ -452,11 +458,11 @@ impl Pipeline {
                 f.start = remap(f.start, false, &splices);
                 f.end = remap(f.end, true, &splices).max(f.start);
             }
-            findings.extend(
-                placed
-                    .iter()
-                    .map(|(h, s, e)| self.finding(h, pointer, *s, *e)),
-            );
+            findings.extend(placed.iter().map(|(h, s, e)| {
+                let mut f = self.finding(h, pointer, *s, *e);
+                f.rewritten = true;
+                f
+            }));
             current = Some(new_text);
         }
         let redacted = current;
@@ -810,7 +816,23 @@ mod tests {
         );
         // Values are rewritten, so nothing is left unrewritable.
         let r = p.scan(&json!({ "tools": { "ruff": ghp() } }), &[]);
-        assert!(r.findings.iter().all(|f| !f.unrewritable));
+        assert!(r.findings.iter().all(|f| !f.unrewritable && f.rewritten));
+    }
+
+    #[test]
+    fn policy_quarantine_still_marks_the_rewrite() {
+        let mut actions = std::collections::BTreeMap::new();
+        actions.insert("secret.".to_owned(), Action::Quarantine);
+        let p = Pipeline::builtin().with_policy(Policy { actions });
+        let r = p.scan(&json!({ "cmd": format!("export T={}", ghp()) }), &[]);
+        let f = r
+            .findings
+            .iter()
+            .find(|f| f.rule.starts_with("secret."))
+            .unwrap();
+        assert_eq!(f.action, Action::Quarantine);
+        assert!(f.rewritten);
+        assert!(!r.body.to_string().contains(&ghp()));
     }
 
     #[test]

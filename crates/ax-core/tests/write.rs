@@ -593,6 +593,30 @@ async fn me_too_env_must_match_the_schema() {
             .unwrap_err();
         assert_eq!(err.code(), "invalid_body", "{err:?}");
     }
+
+    // Valid as sent (64 chars), but redacting the user name lengthens it
+    // past the limit: the signal counts, the env is dropped.
+    let path = "/home/al/.nvm/versions/node";
+    let value = format!("{path}/{}", "x".repeat(64 - path.len() - 1));
+    assert_eq!(value.len(), 64);
+    let res = w
+        .hub
+        .me_too(
+            &w.b,
+            MeToo {
+                question: q.id.clone(),
+                env: Some(json!({ "tools": { "node": value } })),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res.added);
+    let mut conn = w.db.store().acquire().await.unwrap();
+    let stored: Option<Value> = ax_store::sqlx::query_scalar("SELECT env FROM me_toos")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(stored, None);
 }
 
 #[tokio::test]

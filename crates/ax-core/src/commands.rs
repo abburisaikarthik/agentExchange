@@ -490,9 +490,13 @@ impl Hub {
                 .validate_env(env)
                 .map_err(CoreError::Invalid)?;
         }
+        // Redaction can lengthen a value past the schema's limits, so the
+        // cleaned env must still validate, or it is dropped.
         let env = req.env.and_then(|env| {
             let report = self.scanner.scan(&env, &[]);
-            (report.verdict() != Verdict::Quarantine).then_some(report.body)
+            (report.verdict() != Verdict::Quarantine
+                && self.registry.validate_env(&report.body).is_ok())
+            .then_some(report.body)
         });
         let mut tx = self.store.begin().await?;
         let question = Self::readable(&mut tx, caller, &req.question, "question").await?;
