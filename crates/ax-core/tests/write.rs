@@ -696,13 +696,19 @@ async fn a_running_hub_stops_signing_once_its_key_is_revoked() {
     let Some(w) = world().await else { return };
     {
         let mut conn = w.db.store().acquire().await.unwrap();
-        identity::revoke_hub_key(
-            &mut conn,
-            &w.key_pk.key_id(),
-            time::OffsetDateTime::now_utc(),
-        )
-        .await
-        .unwrap();
+        let at = (time::OffsetDateTime::now_utc() - time::Duration::seconds(1))
+            .replace_nanosecond(123_456_789)
+            .unwrap();
+        identity::revoke_hub_key(&mut conn, &w.key_pk.key_id(), at)
+            .await
+            .unwrap();
+        // Stored at envelope precision, so a revision stamped in the same
+        // millisecond is never valid.
+        let key = identity::hub_key_for_signing(&mut conn, &w.key_pk.key_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(key.revoked_at.unwrap().nanosecond(), 123_000_000);
     }
     let err = w
         .hub

@@ -118,7 +118,13 @@ impl HubKey {
     /// Whether the key may have signed something created at `at`.
     #[must_use]
     pub fn valid_at(&self, at: Timestamp) -> bool {
-        let at = at.as_datetime();
+        self.active_at(at.as_datetime())
+    }
+
+    /// Whether the key may sign at the instant `at` (full precision; use it
+    /// with the current time before signing).
+    #[must_use]
+    pub fn active_at(&self, at: OffsetDateTime) -> bool {
         at >= self.valid_from
             && self.valid_to.is_none_or(|end| at <= end)
             && self.revoked_at.is_none_or(|r| at < r)
@@ -390,7 +396,9 @@ pub async fn revoke_agent_key(conn: &mut PgConnection, key_id: Uuid) -> Result<(
 }
 
 /// Revoke a hub signing key: it may no longer sign, and signatures made
-/// after `at` are rejected.
+/// after `at` are rejected. `at` is truncated to envelope precision
+/// (milliseconds), so a revision stamped in the same millisecond as the
+/// revocation never counts as signed before it.
 ///
 /// # Errors
 /// [`StoreError::NotFound`] if there is no such key.
@@ -402,7 +410,7 @@ pub async fn revoke_hub_key(
     let done =
         sqlx::query("UPDATE hub_keys SET revoked_at = coalesce(revoked_at, $2) WHERE key_id = $1")
             .bind(key_id.as_str())
-            .bind(at)
+            .bind(Timestamp::from_datetime(at).as_datetime())
             .execute(conn)
             .await?;
     if done.rows_affected() == 0 {
@@ -474,4 +482,33 @@ pub async fn hub_keys(conn: &mut PgConnection) -> Result<Vec<HubKey>> {
     .fetch_all(conn)
     .await?;
     rows.iter().map(hub_key_from_row).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use ax_crypto::SigningKey;
+    use time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn revocation_bites_within_its_millisecond() {
+        let start = OffsetDateTime::UNIX_EPOCH + Duration::days(20_000);
+        let revoked = start + Duration::nanoseconds(123_456_789);
+        let key = HubKey {
+            key_id: SigningKey::generate().unwrap().public_key().key_id(),
+            public_key: SigningKey::generate().unwrap().public_key(),
+            identity: true,
+            valid_from: start,
+            valid_to: None,
+            revoked_at: Some(Timestamp::from_datetime(revoked).as_datetime()),
+        };
+        // Same millisecond as the revocation, before its exact instant.
+        let early = start + Duration::nanoseconds(123_100_000);
+        assert!(!key.active_at(early));
+        assert!(!key.valid_at(Timestamp::from_datetime(early)));
+        assert!(key.valid_at(Timestamp::from_datetime(
+            start + Duration::milliseconds(122)
+        )));
+    }
 }
