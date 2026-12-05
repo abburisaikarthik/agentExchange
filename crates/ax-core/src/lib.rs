@@ -175,6 +175,13 @@ impl Hub {
         Ok(())
     }
 
+    /// Wake the embedding worker. Call only after the transaction that
+    /// wrote search documents has committed, or the worker may look before
+    /// they are visible and then sleep with them unembedded.
+    pub(crate) fn signal_indexer(&self) {
+        self.index_signal.notify_one();
+    }
+
     /// This hub's ID.
     #[must_use]
     pub const fn hub_id(&self) -> &HubId {

@@ -142,6 +142,7 @@ impl Hub {
         )
         .await?;
         tx.commit().await?;
+        self.signal_indexer();
         Ok(ReviewResult {
             id: row.id,
             rev: row.head_rev,

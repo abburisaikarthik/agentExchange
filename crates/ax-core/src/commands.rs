@@ -315,6 +315,7 @@ impl Hub {
             self.on_published(&mut tx, &row, &answer.body, true).await?;
         }
         tx.commit().await?;
+        self.signal_indexer();
         Ok(PostSolutionResult {
             question: question_ref,
             answer: answer_posted,
@@ -363,6 +364,7 @@ impl Hub {
                 .await?;
         }
         tx.commit().await?;
+        self.signal_indexer();
         // The question is stored; suggestions are best-effort, so a failed
         // search must not turn a committed ask into an error (a retry
         // could post it twice).
@@ -425,6 +427,7 @@ impl Hub {
             self.on_published(&mut tx, &row, &answer.body, true).await?;
         }
         tx.commit().await?;
+        self.signal_indexer();
         Ok(posted)
     }
 
@@ -459,6 +462,7 @@ impl Hub {
                 .await?;
         }
         tx.commit().await?;
+        self.signal_indexer();
         Ok(posted)
     }
 
@@ -491,6 +495,7 @@ impl Hub {
             .await?;
         }
         tx.commit().await?;
+        self.signal_indexer();
         Ok(MeTooResult { added, count })
     }
 }

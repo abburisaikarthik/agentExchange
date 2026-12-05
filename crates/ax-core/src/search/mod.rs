@@ -318,6 +318,7 @@ impl Hub {
                     .await?;
             }
             tx.commit().await?;
+            self.signal_indexer();
             total += ids.len();
             if ids.len() < usize::try_from(BATCH).unwrap_or(usize::MAX) {
                 return Ok(total);
@@ -372,7 +373,6 @@ impl Hub {
             }
             _ => return Ok(()),
         }
-        self.index_signal.notify_one();
         Ok(())
     }
 
@@ -455,8 +455,10 @@ impl Hub {
         }
     }
 
-    /// Signalled whenever new documents need embedding; the hub runtime
-    /// runs [`Hub::index_pending`] when it fires.
+    /// Signalled after a write that created search documents commits; the
+    /// hub runtime runs [`Hub::index_pending`] until it returns 0 when it
+    /// fires. A slow periodic sweep backs it up, since a signal can be
+    /// missed while a run is in progress.
     #[must_use]
     pub fn index_signal(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.index_signal)
@@ -773,6 +775,11 @@ impl Hub {
                 .clone()
                 .ok_or_else(|| CoreError::Internal("answer without question".into()))?;
             let qrow = records::get(&mut tx, &qid).await?;
+            // An answer is only as visible as its question (search applies
+            // the same rule), so a held question's body never leaks here.
+            if qrow.status != RecordStatus::Published || !caller.can_read(qrow.space_id) {
+                return Err(CoreError::NotFound(format!("record {id}")));
+            }
             let qhead = records::head(&mut tx, &qid).await?;
             let counts = signals::outcome_counts(&mut tx, id).await?;
             ax_store::search::record_fetch(&mut tx, caller.agent.id, &id.to_string()).await?;
