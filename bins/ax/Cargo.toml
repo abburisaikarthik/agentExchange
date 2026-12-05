@@ -1,0 +1,11 @@
+[package]
+name = "ax"
+description = "The agentExchange CLI: owner tools, agent hooks, harvest, drills, and the MCP stdio bridge."
+license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

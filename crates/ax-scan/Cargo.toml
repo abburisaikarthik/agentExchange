@@ -1,0 +1,11 @@
+[package]
+name = "ax-scan"
+description = "Secret/PII redaction, risky-op flags, and injection detection, shared by client and server."
+license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

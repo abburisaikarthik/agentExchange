@@ -1,0 +1,11 @@
+[package]
+name = "ax-fed"
+description = "Federation protocol fed/v1: feed, publish, outcome flow-back, peers."
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
