@@ -305,19 +305,35 @@ def run_model(name: str, cache_dir: str, corpus: list[dict], queries: list[dict]
 
 
 def separation(queries: list[dict], ranked: list[list[str]], scores: list[list[float]]) -> dict:
-    """How well top-1 score separates correct positives from negatives (hook gating)."""
-    pos = [s[0] for q, r, s in zip(queries, ranked, scores) if q["expect"] and r and r[0] == q["expect"]]
-    neg = [s[0] if s else 0.0 for q, s in zip(queries, scores) if q["expect"] is None]
-    if not pos or not neg:
+    """How well the top-1 score separates correct hits from false hits (hook gating).
+
+    A false hit is any top-1 result the hook would surface wrongly: the top result for a
+    negative query (nothing in the corpus answers it) or a wrong top result for a positive
+    query (misranked). Both would put a bad pointer in front of the agent.
+    """
+    pos, neg, misranked = [], [], []
+    for q, r, s in zip(queries, ranked, scores):
+        if not r:
+            continue
+        if q["expect"] is None:
+            neg.append(s[0])
+        elif r[0] == q["expect"]:
+            pos.append(s[0])
+        else:
+            misranked.append(s[0])
+    false_hits = neg + misranked
+    if not pos or not false_hits:
         return {}
-    max_neg = max(neg)
+    max_false = max(false_hits)
     return {
         "pos_top1_p10": float(np.percentile(pos, 10)),
         "pos_top1_median": float(np.median(pos)),
-        "neg_top1_max": max_neg,
-        "neg_top1_median": float(np.median(neg)),
-        # share of correct top-1 positives that score above every negative
-        "pos_above_all_neg": sum(1 for p in pos if p > max_neg) / len(pos),
+        "neg_top1_max": max(neg) if neg else None,
+        "misranked_n": len(misranked),
+        "misranked_top1_max": max(misranked) if misranked else None,
+        "false_top1_max": max_false,
+        # share of correct top-1 hits that score above every false hit
+        "pos_above_all_false": sum(1 for p in pos if p > max_false) / len(pos),
     }
 
 
@@ -452,7 +468,10 @@ def main() -> int:
             extra.append(f"dim {res['dim']}, embed p50 {res['query_ms_p50']:.0f} ms")
         sep = res.get("separation")
         if sep:
-            extra.append(f"top1 pos p10 {sep['pos_top1_p10']:.3f} vs neg max {sep['neg_top1_max']:.3f} ({sep['pos_above_all_neg']:.0%} above)")
+            extra.append(
+                f"top1 pos p10 {sep['pos_top1_p10']:.3f} vs false-hit max {sep['false_top1_max']:.3f}"
+                f" ({sep['misranked_n']} misranked; {sep['pos_above_all_false']:.0%} above)"
+            )
         if name.startswith("signature"):
             extra.append(f"neg hits {res['neg_hits']}, wrong hits {res['wrong_hits']}, hit precision {res['hit_precision']:.2f}")
         print(f"| {name} | {fmt(res['metrics'], kinds)} | {'; '.join(extra)} |")

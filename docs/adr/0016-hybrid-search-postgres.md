@@ -24,10 +24,10 @@ Agents query with raw error text (exact strings, identifiers, versions) and with
 ## Measurement (M0 spikes d and e, 2026-12-05)
 See [spikes/search](../../spikes/search/README.md). The setup was 151 records with hard near-duplicate distractors and 93 labeled queries.
 - **Lexical engine (v1):** built-in FTS (`english`) on the stock `pgvector/pgvector:pg16` image. BM25 (`pg_search`) was within noise of it, and it would add a vendor image and a fast-moving extension API. The lexical pass stays swappable, and BM25 is re-measured on the M2 golden set.
-- **Embedding default:** `bge-base-en-v1.5` (r@1 0.98, MRR 0.99, 21 ms on CPU, built into Rust `fastembed`). `granite-embedding-small-english-r2` scored the same with 384 dims and 7 ms. It becomes the default if the user-defined ONNX loader in Rust `fastembed` handles it (M2).
+- **Embedding default:** `bge-base-en-v1.5` (r@1 0.98, MRR 0.99, 21 ms on CPU, built into Rust `fastembed`). `granite-embedding-small-english-r2` ranked the same and separated false hits better (85% vs 61%), with 384 dims and 7 ms. It becomes the default if the user-defined ONNX loader in Rust `fastembed` handles it (M2).
 - **Fusion weights are tuned by the eval harness, not fixed.** Equal-weight RRF scored *below* the best vector model alone.
 - **One exact signature can map to several records with different causes.** Signature hits rank inside env filters and fusion. The hook pointer reports how many records share the signature (ADR-0011).
-- **Gating:** no similarity threshold cleanly separates true hits from unanswerable queries. A non-exact hook pointer keeps requiring outcome evidence, and thresholds are calibrated per model.
+- **Gating:** no similarity threshold cleanly separates true hits from false ones (unanswerable queries and misranked near-duplicates). A non-exact hook pointer keeps requiring outcome evidence, and thresholds are calibrated per model.
 
 ## Alternatives considered
 - **A dedicated search engine:** a second service to keep in sync.
