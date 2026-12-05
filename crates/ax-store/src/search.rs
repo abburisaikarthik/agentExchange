@@ -271,7 +271,9 @@ pub async fn lexical(
 /// Vector pass: nearest documents to `embedding` under `model_id`.
 ///
 /// Uses the model's HNSW index with iterative scans, so filtering by space
-/// still returns `limit` rows when enough exist.
+/// still returns `limit` rows when enough exist. Relaxed-order scans can
+/// return rows slightly out of distance order, and callers rank by
+/// position, so the selected rows are sorted again by similarity.
 ///
 /// # Errors
 /// Database errors.
@@ -285,7 +287,8 @@ pub async fn vector(
     check_model_id(model_id)?;
     let dims = embedding.len();
     let sql = format!(
-        "SELECT d.record_id, d.question_id,
+        "WITH nearest AS MATERIALIZED (
+         SELECT d.record_id, d.question_id,
                 (1 - (e.embedding::vector({dims}) <=> $2::vector({dims})))::real AS score
          FROM embeddings e
          JOIN search_docs d ON d.record_id = e.record_id
@@ -296,7 +299,8 @@ pub async fn vector(
                SELECT 1 FROM records a
                WHERE a.parent_id = d.question_id AND a.kind = 'answer' AND a.status = 'published'))
          ORDER BY e.embedding::vector({dims}) <=> $2::vector({dims}), d.record_id
-         LIMIT $4"
+         LIMIT $4)
+         SELECT record_id, question_id, score FROM nearest ORDER BY score DESC, record_id"
     );
     sqlx::query("SET LOCAL hnsw.iterative_scan = 'relaxed_order'")
         .execute(&mut *conn)
