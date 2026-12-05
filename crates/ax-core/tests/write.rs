@@ -620,6 +620,35 @@ async fn me_too_env_must_match_the_schema() {
 }
 
 #[tokio::test]
+async fn a_running_hub_stops_signing_once_its_key_is_revoked() {
+    let Some(w) = world().await else { return };
+    {
+        let mut conn = w.db.store().acquire().await.unwrap();
+        identity::revoke_hub_key(
+            &mut conn,
+            &w.key_pk.key_id(),
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+    }
+    let err = w
+        .hub
+        .post_solution(
+            &w.a,
+            PostSolution {
+                question: question(ERR),
+                answer: answer("python -m pip install -U setuptools"),
+                space: None,
+                confirm_new: true,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "forbidden", "{err:?}");
+}
+
+#[tokio::test]
 async fn rotated_signing_key_keeps_the_hub_id() {
     let Some(w) = world().await else { return };
     let hub_id = w.hub.hub_id().clone();

@@ -3,14 +3,14 @@
 
 use ax_scan::{Finding, Verdict};
 use ax_schema::{
-    AgentRef, KindName, ParentRule, RecordId, Source, Timestamp, UnsignedEnvelope, kinds,
+    AgentRef, Envelope, KindName, ParentRule, RecordId, Source, Timestamp, UnsignedEnvelope, kinds,
     select_strings,
 };
 use ax_sig::Level;
 use ax_store::sqlx::PgConnection;
 use ax_store::{
     audit::{self, ActorKind, NewEntry},
-    identity::Space,
+    identity::{self, Space},
     outbox::{self, NewEvent},
     quarantine,
     records::{self, NewRecord, QuestionState, RecordRow, RecordStatus, SigKeyRow, SigLevel},
@@ -167,6 +167,26 @@ impl Hub {
         })
     }
 
+    /// Seal with the hub key, refusing if that key has been revoked or
+    /// retired since startup. The key row stays share-locked until the
+    /// write commits, so a revocation can't land in between.
+    pub(crate) async fn seal_checked(
+        &self,
+        conn: &mut PgConnection,
+        unsigned: UnsignedEnvelope,
+    ) -> Result<Envelope> {
+        let key_id = self.key.key_id();
+        let valid = identity::hub_key_for_signing(conn, &key_id)
+            .await?
+            .is_some_and(|k| k.valid_at(unsigned.created_at));
+        if !valid {
+            return Err(CoreError::Forbidden(format!(
+                "signing key {key_id} is no longer valid; restart the hub with a current key"
+            )));
+        }
+        Ok(unsigned.seal(&self.key)?)
+    }
+
     /// Seal and store a new record. Holds it for review if quarantined;
     /// the caller runs [`Hub::on_published`] if it was published.
     pub(crate) async fn commit_new(
@@ -197,8 +217,8 @@ impl Hub {
             parent: parent.cloned(),
             prev_hash: None,
             body: prepared.body.clone(),
-        }
-        .seal(&self.key)?;
+        };
+        let envelope = self.seal_checked(conn, envelope).await?;
         let findings = serde_json::to_value(&prepared.findings)
             .map_err(|e| CoreError::Internal(e.to_string()))?;
         let row = records::insert(

@@ -108,8 +108,8 @@ impl Hub {
                     prev_hash: Some(prev.content_hash),
                     body: prepared.body.clone(),
                     ..prev.unsigned
-                }
-                .seal(&self.key)?;
+                };
+                let envelope = self.seal_checked(&mut tx, envelope).await?;
                 let findings = serde_json::to_value(&prepared.findings)
                     .map_err(|e| CoreError::Internal(e.to_string()))?;
                 let row = records::append(
