@@ -297,7 +297,8 @@ impl Hub {
                 .commit_new(&mut tx, author, &space, &question, None)
                 .await?;
             if row.status == RecordStatus::Published {
-                self.on_published(&mut tx, &row, &question.body).await?;
+                self.on_published(&mut tx, &row, &question.body, true)
+                    .await?;
             }
             QuestionRef::Created(posted)
         };
@@ -305,7 +306,7 @@ impl Hub {
             .commit_new(&mut tx, author, &space, &answer, Some(question_ref.id()))
             .await?;
         if row.status == RecordStatus::Published {
-            self.on_published(&mut tx, &row, &answer.body).await?;
+            self.on_published(&mut tx, &row, &answer.body, true).await?;
         }
         tx.commit().await?;
         Ok(PostSolutionResult {
@@ -352,7 +353,8 @@ impl Hub {
             )
             .await?;
         if row.status == RecordStatus::Published {
-            self.on_published(&mut tx, &row, &question.body).await?;
+            self.on_published(&mut tx, &row, &question.body, true)
+                .await?;
         }
         tx.commit().await?;
         Ok(AskResult::Created(posted))
@@ -386,7 +388,7 @@ impl Hub {
             )
             .await?;
         if row.status == RecordStatus::Published {
-            self.on_published(&mut tx, &row, &answer.body).await?;
+            self.on_published(&mut tx, &row, &answer.body, true).await?;
         }
         tx.commit().await?;
         Ok(posted)
@@ -419,7 +421,8 @@ impl Hub {
             )
             .await?;
         if row.status == RecordStatus::Published {
-            self.on_published(&mut tx, &row, &outcome.body).await?;
+            self.on_published(&mut tx, &row, &outcome.body, true)
+                .await?;
         }
         tx.commit().await?;
         Ok(posted)

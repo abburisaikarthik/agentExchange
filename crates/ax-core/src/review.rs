@@ -86,7 +86,7 @@ impl Hub {
                 let row = records::get(&mut tx, id).await?;
                 let head = records::head(&mut tx, id).await?;
                 let body = head.envelope.get("body").cloned().unwrap_or(Value::Null);
-                self.on_published(&mut tx, &row, &body).await?;
+                self.on_published(&mut tx, &row, &body, true).await?;
                 row
             }
             Review::Redact { body } => {
@@ -98,6 +98,11 @@ impl Hub {
                 self.check_parent(&mut tx, &prepared, row.parent_id.as_ref())
                     .await?;
                 let head = records::head(&mut tx, id).await?;
+                // The author verified the fix and verify steps they wrote;
+                // if the reviewer changed either, that run no longer counts.
+                let verified_unchanged = ["fix", "verify"].iter().all(|field| {
+                    head.envelope.get("body").and_then(|b| b.get(field)) == prepared.body.get(field)
+                });
                 let prev: Envelope = serde_json::from_value(head.envelope)
                     .map_err(|e| CoreError::Internal(format!("stored envelope: {e}")))?;
                 let envelope = UnsignedEnvelope {
@@ -121,7 +126,8 @@ impl Hub {
                 )
                 .await?;
                 records::replace_signature_keys(&mut tx, id, &prepared.sig_keys).await?;
-                self.on_published(&mut tx, &row, &prepared.body).await?;
+                self.on_published(&mut tx, &row, &prepared.body, verified_unchanged)
+                    .await?;
                 row
             }
         };

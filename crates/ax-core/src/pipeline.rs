@@ -275,11 +275,14 @@ impl Hub {
 
     /// Effects of a record becoming visible: events, question state, and
     /// outcome counting. `body` is the published (redacted) body.
+    /// `author_verified` says whether the author's own verify run covers
+    /// this body; for answers it is then counted as the first `worked`.
     pub(crate) async fn on_published(
         &self,
         conn: &mut PgConnection,
         row: &RecordRow,
         body: &Value,
+        author_verified: bool,
     ) -> Result<()> {
         let id = row.id.to_string();
         match row.kind.as_str() {
@@ -323,8 +326,9 @@ impl Hub {
                     },
                 )
                 .await?;
-                // The poster's own verify run is the first `worked`.
-                if let Some(agent_id) = row.author_agent_id {
+                // The poster's own verify run is the first `worked`, unless
+                // a reviewer changed what was verified.
+                if let Some(agent_id) = row.author_agent_id.filter(|_| author_verified) {
                     let answer: kinds::Answer = serde_json::from_value(body.clone())
                         .map_err(|e| CoreError::Internal(format!("stored answer: {e}")))?;
                     let env = serde_json::to_value(&answer.verified_env)

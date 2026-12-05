@@ -34,6 +34,9 @@ ignore = true
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Workspace crates are path dependencies of each other and never published
+# (publish = false), so their missing version requirement is fine.
+allow-wildcard-paths = true
 # The license split: AGPL crates may only be used by other AGPL crates.
 # Permissive crates (ax, ax-client, ax-schema, ax-sig, ax-scan, ax-crypto)
 # must never depend on them.

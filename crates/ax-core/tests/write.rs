@@ -469,6 +469,14 @@ async fn risky_fix_is_quarantined_then_reviewed() {
     let v2 = Envelope::verify_json(&history[1].envelope, |_, _| Some(w.key_pk)).unwrap();
     assert_eq!(v2.unsigned.prev_hash, Some(v1.content_hash));
     assert_eq!(v2.unsigned.parent, Some(q.id.clone()));
+    // The reviewer changed the fix, so the author's verify run doesn't count.
+    assert_eq!(
+        signals::outcome_counts(&mut conn, &res.answer.id)
+            .await
+            .unwrap()
+            .worked,
+        0
+    );
     let qrow = records::get(&mut conn, &q.id).await.unwrap();
     assert_eq!(qrow.question_state, Some(QuestionState::Answered));
     assert_eq!(
