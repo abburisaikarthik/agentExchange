@@ -5,8 +5,8 @@ members = ["crates/*", "bins/*"]
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
-# rmcp 3.x (the MCP adapter in ax-hub) requires 1.88; see spikes/mcp-rmcp.
-rust-version = "1.88"
+# sqlx 0.9 (ax-store) requires 1.94; rmcp 3.x (ax-hub) needs 1.88.
+rust-version = "1.94"
 publish = false
 
 [workspace.dependencies]
@@ -34,6 +34,7 @@ thiserror = "2.0"
 time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "sync", "time"] }
 ulid = { version = "3.0", features = ["serde"] }
+uuid = { version = "1.29", features = ["v7", "serde"] }
 zeroize = "1.9"
 
 [workspace.lints.rust]

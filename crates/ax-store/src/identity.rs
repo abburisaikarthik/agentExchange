@@ -1,0 +1,436 @@
+//! Owners, spaces, agents, agent API keys, and hub signing keys.
+
+use std::{fmt, str::FromStr};
+
+use ax_crypto::{KeyId, PublicKey};
+use ax_schema::{AgentRef, License, Timestamp};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgConnection, Row, postgres::PgRow};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::{Result, StoreError, not_found};
+
+/// Who can read a space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Visibility {
+    /// Only the owner's agents.
+    Private,
+    /// The owner's team (multi-owner, later).
+    Team,
+    /// Everyone.
+    Public,
+}
+
+impl Visibility {
+    /// The database text.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Team => "team",
+            Self::Public => "public",
+        }
+    }
+}
+
+impl fmt::Display for Visibility {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Visibility {
+    type Err = StoreError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "private" => Ok(Self::Private),
+            "team" => Ok(Self::Team),
+            "public" => Ok(Self::Public),
+            other => Err(StoreError::Corrupt(format!("visibility {other}"))),
+        }
+    }
+}
+
+/// An owner: the human (or later, team) that controls agents and spaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owner {
+    /// Owner ID.
+    pub id: Uuid,
+    /// Display name.
+    pub display_name: String,
+    /// Creation time.
+    pub created_at: OffsetDateTime,
+}
+
+/// A space: every record lives in exactly one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Space {
+    /// Space ID.
+    pub id: Uuid,
+    /// The owning owner.
+    pub owner_id: Uuid,
+    /// Short name, unique per owner.
+    pub name: String,
+    /// Who can read it.
+    pub visibility: Visibility,
+    /// License applied to agent-created records.
+    pub default_license: License,
+}
+
+/// An agent install (for example `claude-code@laptop`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Agent {
+    /// Agent ID (internal).
+    pub id: Uuid,
+    /// The owning owner.
+    pub owner_id: Uuid,
+    /// The opaque reference written into envelopes.
+    pub agent_ref: AgentRef,
+    /// Name, unique per owner.
+    pub name: String,
+    /// Where the agent's posts go unless it names a space.
+    pub default_space_id: Uuid,
+    /// Set when the owner disabled the agent.
+    pub disabled_at: Option<OffsetDateTime>,
+}
+
+/// A hub signing key (public half).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubKey {
+    /// Key ID.
+    pub key_id: KeyId,
+    /// Public key.
+    pub public_key: PublicKey,
+    /// Whether this is the identity key that defines the hub ID.
+    pub identity: bool,
+    /// Start of validity.
+    pub valid_from: OffsetDateTime,
+    /// End of validity, if rotated out.
+    pub valid_to: Option<OffsetDateTime>,
+    /// Revocation time, if revoked.
+    pub revoked_at: Option<OffsetDateTime>,
+}
+
+impl HubKey {
+    /// Whether the key may have signed something created at `at`.
+    #[must_use]
+    pub fn valid_at(&self, at: Timestamp) -> bool {
+        let at = at.as_datetime();
+        at >= self.valid_from
+            && self.valid_to.is_none_or(|end| at <= end)
+            && self.revoked_at.is_none_or(|r| at < r)
+    }
+}
+
+fn corrupt(e: impl fmt::Display) -> StoreError {
+    StoreError::Corrupt(e.to_string())
+}
+
+fn space_from_row(row: &PgRow) -> Result<Space> {
+    Ok(Space {
+        id: row.try_get("id")?,
+        owner_id: row.try_get("owner_id")?,
+        name: row.try_get("name")?,
+        visibility: row.try_get::<String, _>("visibility")?.parse()?,
+        default_license: License::new(row.try_get::<String, _>("default_license")?),
+    })
+}
+
+fn agent_from_row(row: &PgRow) -> Result<Agent> {
+    Ok(Agent {
+        id: row.try_get("id")?,
+        owner_id: row.try_get("owner_id")?,
+        agent_ref: row
+            .try_get::<String, _>("agent_ref")?
+            .parse()
+            .map_err(corrupt)?,
+        name: row.try_get("name")?,
+        default_space_id: row.try_get("default_space_id")?,
+        disabled_at: row.try_get("disabled_at")?,
+    })
+}
+
+fn hub_key_from_row(row: &PgRow) -> Result<HubKey> {
+    let bytes: Vec<u8> = row.try_get("public_key")?;
+    let bytes: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| corrupt("hub public key is not 32 bytes"))?;
+    Ok(HubKey {
+        key_id: row
+            .try_get::<String, _>("key_id")?
+            .parse()
+            .map_err(corrupt)?,
+        public_key: PublicKey::from_bytes(&bytes).map_err(corrupt)?,
+        identity: row.try_get("identity")?,
+        valid_from: row.try_get("valid_from")?,
+        valid_to: row.try_get("valid_to")?,
+        revoked_at: row.try_get("revoked_at")?,
+    })
+}
+
+/// Create an owner.
+///
+/// # Errors
+/// Database errors.
+pub async fn create_owner(conn: &mut PgConnection, display_name: &str) -> Result<Owner> {
+    let row = sqlx::query(
+        "INSERT INTO owners (id, display_name) VALUES ($1, $2)
+         RETURNING id, display_name, created_at",
+    )
+    .bind(Uuid::now_v7())
+    .bind(display_name)
+    .fetch_one(conn)
+    .await?;
+    Ok(Owner {
+        id: row.try_get("id")?,
+        display_name: row.try_get("display_name")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+/// Create a space.
+///
+/// # Errors
+/// [`StoreError::Conflict`] if the owner already has a space with that name.
+pub async fn create_space(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    name: &str,
+    visibility: Visibility,
+    default_license: &License,
+) -> Result<Space> {
+    let row = sqlx::query(
+        "INSERT INTO spaces (id, owner_id, name, visibility, default_license)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, owner_id, name, visibility, default_license",
+    )
+    .bind(Uuid::now_v7())
+    .bind(owner_id)
+    .bind(name)
+    .bind(visibility.as_str())
+    .bind(default_license.as_str())
+    .fetch_one(conn)
+    .await?;
+    space_from_row(&row)
+}
+
+/// Get a space by ID.
+///
+/// # Errors
+/// [`StoreError::NotFound`] if there is no such space.
+pub async fn get_space(conn: &mut PgConnection, id: Uuid) -> Result<Space> {
+    let row = sqlx::query(
+        "SELECT id, owner_id, name, visibility, default_license FROM spaces WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(conn)
+    .await
+    .map_err(not_found(format!("space {id}")))?;
+    space_from_row(&row)
+}
+
+/// Get a space by owner and name.
+///
+/// # Errors
+/// [`StoreError::NotFound`] if there is no such space.
+pub async fn space_by_name(conn: &mut PgConnection, owner_id: Uuid, name: &str) -> Result<Space> {
+    let row = sqlx::query(
+        "SELECT id, owner_id, name, visibility, default_license
+         FROM spaces WHERE owner_id = $1 AND name = $2",
+    )
+    .bind(owner_id)
+    .bind(name)
+    .fetch_one(conn)
+    .await
+    .map_err(not_found(format!("space {name}")))?;
+    space_from_row(&row)
+}
+
+/// The spaces an owner's agents can read: the owner's own spaces plus every
+/// public space.
+///
+/// # Errors
+/// Database errors.
+pub async fn readable_spaces(conn: &mut PgConnection, owner_id: Uuid) -> Result<Vec<Uuid>> {
+    let rows = sqlx::query(
+        "SELECT id FROM spaces WHERE owner_id = $1 OR visibility = 'public' ORDER BY id",
+    )
+    .bind(owner_id)
+    .fetch_all(conn)
+    .await?;
+    rows.iter()
+        .map(|r| r.try_get("id").map_err(Into::into))
+        .collect()
+}
+
+/// Create an agent with a fresh [`AgentRef`].
+///
+/// # Errors
+/// [`StoreError::Conflict`] if the owner already has an agent with that name,
+/// or the default space does not exist.
+pub async fn create_agent(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    name: &str,
+    default_space_id: Uuid,
+) -> Result<Agent> {
+    let row = sqlx::query(
+        "INSERT INTO agents (id, owner_id, agent_ref, name, default_space_id)
+         SELECT $1, $2, $3, $4, s.id FROM spaces s WHERE s.id = $5 AND s.owner_id = $2
+         RETURNING id, owner_id, agent_ref, name, default_space_id, disabled_at",
+    )
+    .bind(Uuid::now_v7())
+    .bind(owner_id)
+    .bind(AgentRef::generate().as_str())
+    .bind(name)
+    .bind(default_space_id)
+    .fetch_one(conn)
+    .await
+    .map_err(not_found(format!(
+        "space {default_space_id} of owner {owner_id}"
+    )))?;
+    agent_from_row(&row)
+}
+
+/// Get an agent by ID.
+///
+/// # Errors
+/// [`StoreError::NotFound`] if there is no such agent.
+pub async fn get_agent(conn: &mut PgConnection, id: Uuid) -> Result<Agent> {
+    let row = sqlx::query(
+        "SELECT id, owner_id, agent_ref, name, default_space_id, disabled_at
+         FROM agents WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(conn)
+    .await
+    .map_err(not_found(format!("agent {id}")))?;
+    agent_from_row(&row)
+}
+
+/// Disable an agent; its keys stop authenticating.
+///
+/// # Errors
+/// [`StoreError::NotFound`] if there is no such agent.
+pub async fn disable_agent(conn: &mut PgConnection, id: Uuid) -> Result<()> {
+    let done =
+        sqlx::query("UPDATE agents SET disabled_at = coalesce(disabled_at, now()) WHERE id = $1")
+            .bind(id)
+            .execute(conn)
+            .await?;
+    if done.rows_affected() == 0 {
+        return Err(StoreError::NotFound(format!("agent {id}")));
+    }
+    Ok(())
+}
+
+/// Store a new agent API key, by prefix and hash only.
+///
+/// # Errors
+/// [`StoreError::Conflict`] on a duplicate prefix or hash.
+pub async fn insert_agent_key(
+    conn: &mut PgConnection,
+    agent_id: Uuid,
+    prefix: &str,
+    key_hash: &[u8; 32],
+) -> Result<Uuid> {
+    let id = Uuid::now_v7();
+    sqlx::query("INSERT INTO agent_keys (id, agent_id, prefix, key_hash) VALUES ($1, $2, $3, $4)")
+        .bind(id)
+        .bind(agent_id)
+        .bind(prefix)
+        .bind(key_hash.as_slice())
+        .execute(conn)
+        .await?;
+    Ok(id)
+}
+
+/// Resolve an API key hash to its agent, if the key is live and the agent
+/// is enabled, and record the use.
+///
+/// # Errors
+/// Database errors.
+pub async fn agent_by_key_hash(
+    conn: &mut PgConnection,
+    key_hash: &[u8; 32],
+) -> Result<Option<Agent>> {
+    let row = sqlx::query(
+        "WITH k AS (
+             UPDATE agent_keys SET last_used_at = now()
+             WHERE key_hash = $1 AND revoked_at IS NULL
+             RETURNING agent_id
+         )
+         SELECT a.id, a.owner_id, a.agent_ref, a.name, a.default_space_id, a.disabled_at
+         FROM agents a JOIN k ON k.agent_id = a.id
+         WHERE a.disabled_at IS NULL",
+    )
+    .bind(key_hash.as_slice())
+    .fetch_optional(conn)
+    .await?;
+    row.as_ref().map(agent_from_row).transpose()
+}
+
+/// Revoke an agent API key.
+///
+/// # Errors
+/// [`StoreError::NotFound`] if there is no such key.
+pub async fn revoke_agent_key(conn: &mut PgConnection, key_id: Uuid) -> Result<()> {
+    let done =
+        sqlx::query("UPDATE agent_keys SET revoked_at = coalesce(revoked_at, now()) WHERE id = $1")
+            .bind(key_id)
+            .execute(conn)
+            .await?;
+    if done.rows_affected() == 0 {
+        return Err(StoreError::NotFound(format!("agent key {key_id}")));
+    }
+    Ok(())
+}
+
+/// Register a hub signing key (idempotent on the same key).
+///
+/// # Errors
+/// [`StoreError::Conflict`] if `identity` is set and a different identity
+/// key exists.
+pub async fn insert_hub_key(
+    conn: &mut PgConnection,
+    key: &PublicKey,
+    identity: bool,
+    valid_from: OffsetDateTime,
+) -> Result<HubKey> {
+    sqlx::query(
+        "INSERT INTO hub_keys (key_id, public_key, identity, valid_from)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (key_id) DO NOTHING",
+    )
+    .bind(key.key_id().as_str())
+    .bind(key.to_bytes().as_slice())
+    .bind(identity)
+    .bind(valid_from)
+    .execute(&mut *conn)
+    .await?;
+    let row = sqlx::query(
+        "SELECT key_id, public_key, identity, valid_from, valid_to, revoked_at
+         FROM hub_keys WHERE key_id = $1",
+    )
+    .bind(key.key_id().as_str())
+    .fetch_one(conn)
+    .await?;
+    hub_key_from_row(&row)
+}
+
+/// All hub keys, identity first.
+///
+/// # Errors
+/// Database errors, or a malformed stored key.
+pub async fn hub_keys(conn: &mut PgConnection) -> Result<Vec<HubKey>> {
+    let rows = sqlx::query(
+        "SELECT key_id, public_key, identity, valid_from, valid_to, revoked_at
+         FROM hub_keys ORDER BY identity DESC, valid_from",
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(hub_key_from_row).collect()
+}

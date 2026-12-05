@@ -23,6 +23,7 @@ The hub, the MCP layer, and the `ax` CLI/hook are written in Rust, in one Cargo 
 - **Shared code:** the scanner and normalizer are the same crates on client and server, and the SDKs bind them (wasm-bindgen, PyO3).
 - **Risk:** rmcp trails the TypeScript reference SDK on new MCP features. *Mitigation:* keep the adapter thin and run conformance tests with MCP Inspector.
 - **Cost:** longer compile times than TypeScript or Go, which is accepted.
+- **MSRV** (amended during M1): the workspace `rust-version` tracks the newest floor among its key libraries rather than pinning old releases. It is 1.94, set by sqlx 0.9 (rmcp 3.x needs 1.88).
 
 ## Alternatives considered
 - **TypeScript everywhere:** JS regex can stall on crafted input, the npm supply-chain surface is larger, and distribution needs Node or bundled binaries.

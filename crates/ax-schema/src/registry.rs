@@ -7,7 +7,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use jsonschema::{Retrieve, Uri, Validator};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::KindName;
@@ -23,12 +23,16 @@ const TOMBSTONE_V1: &str = include_str!("../../../schemas/kinds/tombstone.v1.jso
 const MAX_ISSUES: usize = 20;
 
 /// How a record of this kind links to another record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "rule", rename_all = "snake_case")]
 pub enum ParentRule {
     /// No parent (questions).
     None,
     /// The envelope's `parent` must be a record of this kind (answers -> question).
-    Envelope(KindName),
+    Envelope {
+        /// Required kind of the parent.
+        kind: KindName,
+    },
     /// A body field holds the parent ID, and it must be a record of this kind
     /// (outcomes -> answer via `/answer`). The envelope's `parent` must equal it.
     BodyField {
@@ -41,7 +45,7 @@ pub enum ParentRule {
 
 /// Per-kind processing config. Field lists are patterns for
 /// [`crate::select_strings`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KindConfig {
     /// Linking rule.
     pub parent: ParentRule,
@@ -238,7 +242,9 @@ impl KindRegistry {
                 ANSWER_V1,
                 KindName::answer(),
                 KindConfig {
-                    parent: ParentRule::Envelope(KindName::question()),
+                    parent: ParentRule::Envelope {
+                        kind: KindName::question(),
+                    },
                     signature_fields: Vec::new(),
                     search_fields: s(&["/cause", "/fix/*/why", "/fix/*/text", "/notes", "/tags/*"]),
                     command_fields: s(&[
