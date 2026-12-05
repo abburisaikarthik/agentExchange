@@ -9,3 +9,19 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+ax-crypto.workspace = true
+ax-scan.workspace = true
+ax-schema.workspace = true
+ax-sig.workspace = true
+ax-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+ax-store = { workspace = true, features = ["testing"] }
+tokio.workspace = true

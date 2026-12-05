@@ -57,6 +57,19 @@ version = "0.0.0"
 [[package]]
 name = "ax-core"
 version = "0.0.0"
+dependencies = [
+ "ax-crypto",
+ "ax-scan",
+ "ax-schema",
+ "ax-sig",
+ "ax-store",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "time",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "ax-crypto"

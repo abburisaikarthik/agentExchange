@@ -1,0 +1,450 @@
+//! The shared write pipeline: prepare (validate, scan, signature) and commit
+//! (seal, store, index, hold, audit), plus the effects of publishing.
+
+use ax_scan::{Finding, Verdict};
+use ax_schema::{
+    AgentRef, KindName, ParentRule, RecordId, Source, Timestamp, UnsignedEnvelope, kinds,
+    select_strings,
+};
+use ax_sig::Level;
+use ax_store::sqlx::PgConnection;
+use ax_store::{
+    audit::{self, ActorKind, NewEntry},
+    identity::Space,
+    outbox::{self, NewEvent},
+    quarantine,
+    records::{self, NewRecord, QuestionState, RecordRow, RecordStatus, SigKeyRow, SigLevel},
+    signals::{self, OutcomeReport, OutcomeResult},
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{CoreError, Hub, Posted, Result, events};
+
+/// A body that passed validation and scanning, ready to seal.
+#[derive(Debug, Clone)]
+pub(crate) struct Prepared {
+    pub kind: KindName,
+    pub kind_version: u32,
+    /// The body after redaction.
+    pub body: Value,
+    pub findings: Vec<Finding>,
+    pub status: RecordStatus,
+    pub risk_flags: Vec<String>,
+    pub sig_keys: Vec<SigKeyRow>,
+    pub parent_rule: ParentRule,
+}
+
+impl Prepared {
+    /// The primary exact signature hash, if the body has error text.
+    pub fn primary_hash(&self) -> Option<[u8; 16]> {
+        self.sig_keys
+            .iter()
+            .find(|k| k.level == SigLevel::Exact && k.ord == 0)
+            .map(|k| k.hash)
+    }
+}
+
+/// Who a write is attributed to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Author<'a> {
+    pub agent_id: Option<Uuid>,
+    pub agent_ref: &'a AgentRef,
+    pub actor_kind: ActorKind,
+    pub actor_id: &'a str,
+}
+
+fn sig_rows(body: &Value, fields: &[String]) -> Vec<SigKeyRow> {
+    let text: Vec<&str> = fields
+        .iter()
+        .flat_map(|f| select_strings(body, f))
+        .map(|(_, s)| s)
+        .collect();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let sig = ax_sig::signature(&text.join("\n"));
+    let mut exact = 0u16;
+    let mut shape = 0u16;
+    sig.keys
+        .into_iter()
+        .map(|k| {
+            let (level, ord) = match k.level {
+                Level::Exact => (SigLevel::Exact, &mut exact),
+                Level::Shape => (SigLevel::Shape, &mut shape),
+            };
+            let row = SigKeyRow {
+                level,
+                sig_version: sig.version,
+                hash: *k.hash.as_bytes(),
+                ord: *ord,
+                text: k.text,
+            };
+            *ord += 1;
+            row
+        })
+        .collect()
+}
+
+impl Hub {
+    /// Validate and scan a body of the latest version of `kind`.
+    pub(crate) fn prepare(&self, kind: &KindName, body: &Value) -> Result<Prepared> {
+        let spec = self
+            .registry
+            .latest(kind)
+            .ok_or_else(|| CoreError::BadRequest(format!("unknown kind {kind}")))?;
+        spec.validate(body).map_err(CoreError::Invalid)?;
+        let config = spec.config();
+        let report = self.scanner.scan(body, &config.command_fields);
+        // Redaction swaps text for placeholders; the result must still be a
+        // valid body, or it can't be stored.
+        if let Err(issues) = spec.validate(&report.body) {
+            return Err(CoreError::BadRequest(format!(
+                "the body is invalid after redacting secrets ({}); remove them and retry",
+                issues
+                    .iter()
+                    .map(|i| i.pointer.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        let status = if report.verdict() == Verdict::Quarantine {
+            RecordStatus::Quarantined
+        } else {
+            RecordStatus::Published
+        };
+        let risk_flags = report.risk_flags().into_iter().map(str::to_owned).collect();
+        let sig_keys = if config.searchable {
+            sig_rows(&report.body, &config.signature_fields)
+        } else {
+            Vec::new()
+        };
+        Ok(Prepared {
+            kind: kind.clone(),
+            kind_version: spec.version(),
+            body: report.body,
+            findings: report.findings,
+            status,
+            risk_flags,
+            sig_keys,
+            parent_rule: config.parent.clone(),
+        })
+    }
+
+    /// Seal and store a new record. Holds it for review if quarantined;
+    /// the caller runs [`Hub::on_published`] if it was published.
+    pub(crate) async fn commit_new(
+        &self,
+        conn: &mut PgConnection,
+        author: Author<'_>,
+        space: &Space,
+        prepared: &Prepared,
+        parent: Option<&RecordId>,
+    ) -> Result<(RecordRow, Posted)> {
+        self.check_parent(conn, prepared, parent).await?;
+        let envelope = UnsignedEnvelope {
+            id: RecordId::generate(&self.identity),
+            rev: 1,
+            kind: prepared.kind.clone(),
+            kind_version: prepared.kind_version,
+            origin: self.identity.clone(),
+            author: author.agent_ref.clone(),
+            created_at: Timestamp::now(),
+            license: space.default_license.clone(),
+            source: Source::Live,
+            source_url: None,
+            parent: parent.cloned(),
+            prev_hash: None,
+            body: prepared.body.clone(),
+        }
+        .seal(&self.key)?;
+        let findings = serde_json::to_value(&prepared.findings)
+            .map_err(|e| CoreError::Internal(e.to_string()))?;
+        let row = records::insert(
+            conn,
+            NewRecord {
+                envelope: &envelope,
+                raw: &envelope.to_json(),
+                space_id: space.id,
+                author_agent_id: author.agent_id,
+                status: prepared.status,
+                risk_flags: &prepared.risk_flags,
+                findings: &findings,
+            },
+        )
+        .await?;
+        records::replace_signature_keys(conn, &row.id, &prepared.sig_keys).await?;
+        self.after_write(conn, author, space, &row, &prepared.findings)
+            .await?;
+        let posted = Posted::new(&row, &envelope.content_hash, &prepared.findings);
+        Ok((row, posted))
+    }
+
+    /// Audit a new revision, and hold it for review if quarantined.
+    pub(crate) async fn after_write(
+        &self,
+        conn: &mut PgConnection,
+        author: Author<'_>,
+        space: &Space,
+        row: &RecordRow,
+        findings: &[Finding],
+    ) -> Result<()> {
+        let id = row.id.to_string();
+        let rules: Vec<&str> = findings.iter().map(|f| f.rule.as_str()).collect();
+        let detail = json!({
+            "kind": row.kind,
+            "rev": row.head_rev,
+            "space": space.id,
+            "rules": rules,
+        });
+        let action = if row.status == RecordStatus::Quarantined {
+            quarantine::hold(conn, &row.id, row.head_rev).await?;
+            outbox::enqueue(
+                conn,
+                NewEvent {
+                    event_type: events::POST_QUARANTINED,
+                    owner_id: space.owner_id,
+                    record_id: Some(&id),
+                    payload: &json!({
+                        "id": id,
+                        "rev": row.head_rev,
+                        "kind": row.kind,
+                        "space": space.id,
+                        "rules": rules,
+                    }),
+                },
+            )
+            .await?;
+            events::audit::RECORD_QUARANTINED
+        } else {
+            events::audit::RECORD_PUBLISHED
+        };
+        audit::append(
+            conn,
+            NewEntry {
+                actor_kind: author.actor_kind,
+                actor_id: author.actor_id,
+                action,
+                target: Some(&id),
+                detail: &detail,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn check_parent(
+        &self,
+        conn: &mut PgConnection,
+        prepared: &Prepared,
+        parent: Option<&RecordId>,
+    ) -> Result<()> {
+        let required = match &prepared.parent_rule {
+            ParentRule::None => {
+                return if parent.is_some() {
+                    Err(CoreError::BadRequest(format!(
+                        "{} records have no parent",
+                        prepared.kind
+                    )))
+                } else {
+                    Ok(())
+                };
+            }
+            ParentRule::Envelope { kind } => kind,
+            ParentRule::BodyField { pointer, kind } => {
+                let in_body = prepared.body.pointer(pointer).and_then(Value::as_str);
+                if in_body != parent.map(ToString::to_string).as_deref() {
+                    return Err(CoreError::BadRequest(format!(
+                        "{pointer} must name the parent record"
+                    )));
+                }
+                kind
+            }
+        };
+        let parent = parent
+            .ok_or_else(|| CoreError::BadRequest(format!("a {required} parent is required")))?;
+        let row = records::get(conn, parent).await?;
+        if row.kind != required.as_str() {
+            return Err(CoreError::BadRequest(format!(
+                "parent {parent} is a {}, not a {required}",
+                row.kind
+            )));
+        }
+        Ok(())
+    }
+
+    /// Effects of a record becoming visible: events, question state, and
+    /// outcome counting. `body` is the published (redacted) body.
+    pub(crate) async fn on_published(
+        &self,
+        conn: &mut PgConnection,
+        row: &RecordRow,
+        body: &Value,
+    ) -> Result<()> {
+        let id = row.id.to_string();
+        match row.kind.as_str() {
+            "question" => {
+                let owner = space_owner(conn, row.space_id).await?;
+                outbox::enqueue(
+                    conn,
+                    NewEvent {
+                        event_type: events::QUESTION_CREATED,
+                        owner_id: owner,
+                        record_id: Some(&id),
+                        payload: &json!({ "id": id, "space": row.space_id, "risk_flags": row.risk_flags }),
+                    },
+                )
+                .await?;
+                let answers =
+                    records::children(conn, &row.id, "answer", RecordStatus::Published).await?;
+                if let Some(first) = answers.first() {
+                    self.mark_answered(conn, row, &first.id).await?;
+                }
+            }
+            "answer" => {
+                let question_id = row
+                    .parent_id
+                    .as_ref()
+                    .ok_or_else(|| CoreError::Internal(format!("answer {id} has no parent")))?;
+                let question = records::get_for_update(conn, question_id).await?;
+                let owner = space_owner(conn, question.space_id).await?;
+                outbox::enqueue(
+                    conn,
+                    NewEvent {
+                        event_type: events::ANSWER_CREATED,
+                        owner_id: owner,
+                        record_id: Some(&id),
+                        payload: &json!({
+                            "id": id,
+                            "question": question_id.to_string(),
+                            "space": row.space_id,
+                            "risk_flags": row.risk_flags,
+                        }),
+                    },
+                )
+                .await?;
+                // The poster's own verify run is the first `worked`.
+                if let Some(agent_id) = row.author_agent_id {
+                    let answer: kinds::Answer = serde_json::from_value(body.clone())
+                        .map_err(|e| CoreError::Internal(format!("stored answer: {e}")))?;
+                    let env = serde_json::to_value(&answer.verified_env)
+                        .map_err(|e| CoreError::Internal(e.to_string()))?;
+                    signals::upsert_outcome(
+                        conn,
+                        OutcomeReport {
+                            answer_id: &row.id,
+                            agent_id,
+                            outcome_record_id: None,
+                            is_author: true,
+                            result: OutcomeResult::Worked,
+                            verify_passed: Some(true),
+                            env: &env,
+                            at: row.created_at,
+                        },
+                    )
+                    .await?;
+                }
+                if question.status == RecordStatus::Published {
+                    self.mark_answered(conn, &question, &row.id).await?;
+                }
+            }
+            "outcome" => self.count_outcome(conn, row, body).await?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn mark_answered(
+        &self,
+        conn: &mut PgConnection,
+        question: &RecordRow,
+        answer: &RecordId,
+    ) -> Result<()> {
+        if records::set_question_state(conn, &question.id, QuestionState::Answered).await? {
+            let owner = space_owner(conn, question.space_id).await?;
+            let qid = question.id.to_string();
+            outbox::enqueue(
+                conn,
+                NewEvent {
+                    event_type: events::QUESTION_ANSWERED,
+                    owner_id: owner,
+                    record_id: Some(&qid),
+                    payload: &json!({ "id": qid, "answer": answer.to_string() }),
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn count_outcome(
+        &self,
+        conn: &mut PgConnection,
+        row: &RecordRow,
+        body: &Value,
+    ) -> Result<()> {
+        let outcome: kinds::Outcome = serde_json::from_value(body.clone())
+            .map_err(|e| CoreError::Internal(format!("stored outcome: {e}")))?;
+        let Some(agent_id) = row.author_agent_id else {
+            // Imported outcomes are counted by federation (M6).
+            return Ok(());
+        };
+        let answer = records::get(conn, &outcome.answer).await?;
+        let env =
+            serde_json::to_value(&outcome.env).map_err(|e| CoreError::Internal(e.to_string()))?;
+        let result = match outcome.result {
+            kinds::OutcomeResult::Worked => OutcomeResult::Worked,
+            kinds::OutcomeResult::Failed => OutcomeResult::Failed,
+            kinds::OutcomeResult::Partial => OutcomeResult::Partial,
+        };
+        let previous = signals::upsert_outcome(
+            conn,
+            OutcomeReport {
+                answer_id: &answer.id,
+                agent_id,
+                outcome_record_id: Some(&row.id),
+                is_author: answer.author_agent_id == Some(agent_id),
+                result,
+                verify_passed: outcome.verify_passed,
+                env: &env,
+                at: row.created_at,
+            },
+        )
+        .await?;
+        let counts = signals::outcome_counts(conn, &answer.id).await?;
+        let owner = space_owner(conn, answer.space_id).await?;
+        let answer_id = answer.id.to_string();
+        outbox::enqueue(
+            conn,
+            NewEvent {
+                event_type: events::OUTCOME_REPORTED,
+                owner_id: owner,
+                record_id: Some(&answer_id),
+                payload: &json!({
+                    "answer": answer_id,
+                    "outcome": row.id.to_string(),
+                    "result": result,
+                    "previous": previous,
+                    "counts": counts,
+                }),
+            },
+        )
+        .await?;
+        audit::append(
+            conn,
+            NewEntry {
+                actor_kind: ActorKind::Agent,
+                actor_id: &agent_id.to_string(),
+                action: events::audit::OUTCOME_COUNTED,
+                target: Some(&answer_id),
+                detail: &json!({ "outcome": row.id.to_string(), "result": result, "previous": previous }),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+pub(crate) async fn space_owner(conn: &mut PgConnection, space: Uuid) -> Result<Uuid> {
+    Ok(ax_store::identity::get_space(conn, space).await?.owner_id)
+}
