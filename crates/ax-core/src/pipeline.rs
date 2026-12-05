@@ -168,7 +168,9 @@ impl Hub {
     }
 
     /// Seal with the hub key, refusing if that key has been revoked or
-    /// retired since startup. The key row stays share-locked until the
+    /// retired since startup. The key must cover both the revision's
+    /// timestamp and the current instant at full precision (`created_at` is
+    /// truncated to milliseconds). The key row stays share-locked until the
     /// write commits, so a revocation can't land in between.
     pub(crate) async fn seal_checked(
         &self,
@@ -178,7 +180,9 @@ impl Hub {
         let key_id = self.key.key_id();
         let valid = identity::hub_key_for_signing(conn, &key_id)
             .await?
-            .is_some_and(|k| k.valid_at(unsigned.created_at));
+            .is_some_and(|k| {
+                k.valid_at(unsigned.created_at) && k.active_at(time::OffsetDateTime::now_utc())
+            });
         if !valid {
             return Err(CoreError::Forbidden(format!(
                 "signing key {key_id} is no longer valid; restart the hub with a current key"
