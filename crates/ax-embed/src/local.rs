@@ -6,9 +6,10 @@ use std::{
 };
 
 use fastembed::{
-    EmbeddingModel, ExternalInitializerFile, InitOptionsUserDefined, Pooling, TextEmbedding,
-    TextInitOptions, TokenizerFiles, UserDefinedEmbeddingModel,
+    ExternalInitializerFile, InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles,
+    UserDefinedEmbeddingModel,
 };
+use hf_hub::{Repo, RepoType};
 
 use crate::{EmbedError, Embedder, Role, normalize};
 
@@ -25,15 +26,42 @@ pub enum LocalModel {
 }
 
 const BGE_QUERY: &str = "Represent this sentence for searching relevant passages: ";
-const GRANITE_REPO: &str = "onnx-community/granite-embedding-small-english-r2-ONNX";
+
+/// Where a model's files come from. The revision is pinned: weights that
+/// change under the same model ID would silently mix two vector spaces.
+struct Source {
+    repo: &'static str,
+    revision: &'static str,
+    onnx: &'static str,
+    /// An external-data initializer file next to the ONNX graph.
+    onnx_data: Option<&'static str>,
+}
 
 impl LocalModel {
-    /// Stable model ID stored with vectors.
+    /// Stable model ID stored with vectors. It names the pinned revision,
+    /// so a model upgrade gets a new ID and everything is re-embedded.
     #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
-            Self::GraniteSmallEnglishR2 => "local:granite-embedding-small-english-r2",
-            Self::BgeBaseEnV15 => "local:bge-base-en-v1.5-q",
+            Self::GraniteSmallEnglishR2 => "local:granite-embedding-small-english-r2:1dc7835ba0cb",
+            Self::BgeBaseEnV15 => "local:bge-base-en-v1.5-q:199291fdd1aa",
+        }
+    }
+
+    const fn source(self) -> Source {
+        match self {
+            Self::GraniteSmallEnglishR2 => Source {
+                repo: "onnx-community/granite-embedding-small-english-r2-ONNX",
+                revision: "1dc7835ba0cb9c76a3618d0bf0c427c97671b3c8",
+                onnx: "onnx/model.onnx",
+                onnx_data: Some("onnx/model.onnx_data"),
+            },
+            Self::BgeBaseEnV15 => Source {
+                repo: "Qdrant/bge-base-en-v1.5-onnx-Q",
+                revision: "199291fdd1aa89faf9c20b722dc72ad5e17aa0d0",
+                onnx: "model_optimized.onnx",
+                onnx_data: None,
+            },
         }
     }
 
@@ -56,11 +84,19 @@ impl LocalModel {
     /// Parse a model name (`granite-small-r2`, `bge-base`, or an ID).
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
+        if let Some(m) = [Self::GraniteSmallEnglishR2, Self::BgeBaseEnV15]
+            .into_iter()
+            .find(|m| m.id() == name)
+        {
+            return Some(m);
+        }
         match name.trim_start_matches("local:") {
             "granite" | "granite-small-r2" | "granite-embedding-small-english-r2" => {
                 Some(Self::GraniteSmallEnglishR2)
             }
-            "bge-base" | "bge-base-en-v1.5" | "bge-base-en-v1.5-q" => Some(Self::BgeBaseEnV15),
+            "bge" | "bge-base" | "bge-base-en-v1.5" | "bge-base-en-v1.5-q" => {
+                Some(Self::BgeBaseEnV15)
+            }
             _ => None,
         }
     }
@@ -107,46 +143,43 @@ impl LocalEmbedder {
     /// # Errors
     /// The download or model load failed.
     pub fn load(model: LocalModel, cache_dir: &Path) -> Result<Self, EmbedError> {
-        let inner = match model {
-            LocalModel::BgeBaseEnV15 => TextEmbedding::try_new(
-                TextInitOptions::new(EmbeddingModel::BGEBaseENV15Q)
-                    .with_cache_dir(cache_dir.to_path_buf())
-                    .with_show_download_progress(false),
-            )
-            .map_err(model_err)?,
-            LocalModel::GraniteSmallEnglishR2 => {
-                let api = hf_hub::api::sync::ApiBuilder::from_cache(hf_hub::Cache::new(
-                    cache_dir.to_path_buf(),
-                ))
+        let source = model.source();
+        let api =
+            hf_hub::api::sync::ApiBuilder::from_cache(hf_hub::Cache::new(cache_dir.to_path_buf()))
                 .with_progress(false)
                 .build()
                 .map_err(model_err)?;
-                let repo = api.model(GRANITE_REPO.to_owned());
-                let read = |name: &str| -> Result<Vec<u8>, EmbedError> {
-                    let path = repo.get(name).map_err(model_err)?;
-                    std::fs::read(path).map_err(model_err)
-                };
-                let mut user = UserDefinedEmbeddingModel::new(
-                    read("onnx/model.onnx")?,
-                    TokenizerFiles {
-                        tokenizer_file: read("tokenizer.json")?,
-                        config_file: read("config.json")?,
-                        special_tokens_map_file: read("special_tokens_map.json")?,
-                        tokenizer_config_file: read("tokenizer_config.json")?,
-                    },
-                )
-                .with_pooling(Pooling::Cls);
-                user.external_initializers.push(ExternalInitializerFile {
-                    file_name: "model.onnx_data".to_owned(),
-                    buffer: read("onnx/model.onnx_data")?,
-                });
-                TextEmbedding::try_new_from_user_defined(
-                    user,
-                    InitOptionsUserDefined::new().with_max_length(512),
-                )
-                .map_err(model_err)?
-            }
+        let repo = api.repo(Repo::with_revision(
+            source.repo.to_owned(),
+            RepoType::Model,
+            source.revision.to_owned(),
+        ));
+        let read = |name: &str| -> Result<Vec<u8>, EmbedError> {
+            let path = repo.get(name).map_err(model_err)?;
+            std::fs::read(path).map_err(model_err)
         };
+        let mut user = UserDefinedEmbeddingModel::new(
+            read(source.onnx)?,
+            TokenizerFiles {
+                tokenizer_file: read("tokenizer.json")?,
+                config_file: read("config.json")?,
+                special_tokens_map_file: read("special_tokens_map.json")?,
+                tokenizer_config_file: read("tokenizer_config.json")?,
+            },
+        )
+        .with_pooling(Pooling::Cls);
+        if let Some(data) = source.onnx_data {
+            let file_name = data.rsplit('/').next().unwrap_or(data).to_owned();
+            user.external_initializers.push(ExternalInitializerFile {
+                file_name,
+                buffer: read(data)?,
+            });
+        }
+        let inner = TextEmbedding::try_new_from_user_defined(
+            user,
+            InitOptionsUserDefined::new().with_max_length(512),
+        )
+        .map_err(model_err)?;
         Ok(Self {
             model,
             inner: Mutex::new(inner),

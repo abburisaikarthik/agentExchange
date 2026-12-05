@@ -45,7 +45,7 @@ pub enum EmbedError {
 /// A text embedding model.
 pub trait Embedder: Send + Sync + fmt::Debug {
     /// Stable identifier, stored next to every vector (for example
-    /// `local:granite-embedding-small-english-r2`).
+    /// `local:granite-embedding-small-english-r2:1dc7835ba0cb`).
     fn model_id(&self) -> &str;
 
     /// Vector dimensions.

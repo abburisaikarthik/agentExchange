@@ -83,7 +83,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: .model-cache
-          key: models-granite-embedding-small-english-r2-v1
+          key: models-granite-embedding-small-english-r2-1dc7835ba0cb
       - run: cargo run -p ax-eval -- --gate --out eval-report.json
       - uses: actions/upload-artifact@v4
         if: always()
