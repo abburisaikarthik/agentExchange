@@ -96,9 +96,10 @@ impl Hub {
                 self.check_parent(&mut tx, &prepared, row.parent_id.as_ref())
                     .await?;
                 let head = records::head(&mut tx, id).await?;
-                // The author verified the fix and verify steps they wrote;
-                // if the reviewer changed either, that run no longer counts.
-                let verified_unchanged = ["fix", "verify"].iter().all(|field| {
+                // The author verified the fix and verify steps they wrote,
+                // in the environment they reported; if the reviewer changed
+                // any of these, that run no longer counts.
+                let verified_unchanged = ["fix", "verify", "verified_env"].iter().all(|field| {
                     head.envelope.get("body").and_then(|b| b.get(field)) == prepared.body.get(field)
                 });
                 let prev: Envelope = serde_json::from_value(head.envelope)
@@ -155,15 +156,16 @@ fn kind_of(row: &RecordRow) -> Result<KindName> {
         .map_err(|e: ax_schema::IdError| CoreError::Internal(e.to_string()))
 }
 
-/// Secrets in object keys can't be redacted in place, so publishing would
-/// leak them; the owner must remove those keys with a redaction.
+/// Object keys can't be rewritten in place, so publishing a key the scanner
+/// would redact or clean leaks it; the owner must remove those keys with a
+/// redaction.
 fn refuse_unredacted(prepared: &Prepared, action: &str) -> Result<()> {
-    let keys = prepared.unredacted_secrets();
+    let keys = prepared.unrewritable();
     if keys.is_empty() {
         return Ok(());
     }
     Err(CoreError::BadRequest(format!(
-        "cannot {action}: object keys hold secrets or personal data that can't be redacted ({}); redact with those keys removed",
+        "cannot {action}: object keys hold secrets, personal data, or hidden characters that can't be rewritten ({}); redact with those keys removed",
         keys.join(", ")
     )))
 }

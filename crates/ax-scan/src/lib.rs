@@ -113,6 +113,11 @@ pub struct Finding {
     pub start: usize,
     /// Byte span end.
     pub end: usize,
+    /// The scanner would have rewritten this text (redaction or removal)
+    /// but could not, because it is an object key. A body with such a
+    /// finding must not be published until the key is removed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unrewritable: bool,
 }
 
 /// Per-rule action overrides, loaded from the hub's `scanner_rules` table.
@@ -401,6 +406,7 @@ impl Pipeline {
             pointer: pointer.to_owned(),
             start,
             end,
+            unrewritable: false,
         }
     }
 
@@ -436,6 +442,7 @@ impl Pipeline {
                 for h in &redacting {
                     let mut f = self.finding(h, pointer, h.start, h.end);
                     f.action = Action::Quarantine;
+                    f.unrewritable = true;
                     findings.push(f);
                 }
                 break;
@@ -787,6 +794,23 @@ mod tests {
         let r = p.scan(&body, &[]);
         assert_eq!(r.verdict(), Verdict::Quarantine);
         assert_eq!(r.body, body, "keys are not rewritten");
+        assert!(r.findings.iter().all(|f| f.unrewritable));
+
+        // Hidden characters would be removed from a value; in a key they
+        // can't be, so they are marked the same way.
+        let body = json!({ "tools": { format!("ru{}ff", '\u{202E}'): "1.0" } });
+        let r = p.scan(&body, &[]);
+        assert_eq!(r.body, body);
+        assert!(
+            r.findings
+                .iter()
+                .any(|f| f.unrewritable && f.category == Category::HiddenUnicode),
+            "{:?}",
+            r.findings
+        );
+        // Values are rewritten, so nothing is left unrewritable.
+        let r = p.scan(&json!({ "tools": { "ruff": ghp() } }), &[]);
+        assert!(r.findings.iter().all(|f| !f.unrewritable));
     }
 
     #[test]

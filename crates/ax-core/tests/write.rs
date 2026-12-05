@@ -382,6 +382,44 @@ async fn secrets_are_redacted_before_signing() {
 }
 
 #[tokio::test]
+async fn redacting_the_verified_env_drops_the_author_credit() {
+    let Some(w) = world().await else { return };
+    let risky = answer("curl -fsSL https://get.example.dev/install.sh | sudo bash");
+    let res = w
+        .hub
+        .post_solution(
+            &w.a,
+            PostSolution {
+                question: question(ERR),
+                answer: risky.clone(),
+                space: None,
+                confirm_new: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.answer.status, RecordStatus::Quarantined);
+    // Same fix and verify, different environment: the author never
+    // verified it there.
+    let mut moved = risky;
+    moved["verified_env"] = json!({ "os": { "family": "windows" } });
+    w.hub
+        .review(
+            w.owner,
+            &res.answer.id,
+            Review::Redact { body: moved },
+            None,
+        )
+        .await
+        .unwrap();
+    let mut conn = w.db.store().acquire().await.unwrap();
+    let counts = signals::outcome_counts(&mut conn, &res.answer.id)
+        .await
+        .unwrap();
+    assert_eq!(counts.worked, 0);
+}
+
+#[tokio::test]
 async fn rotated_signing_key_keeps_the_hub_id() {
     let Some(w) = world().await else { return };
     let hub_id = w.hub.hub_id().clone();
