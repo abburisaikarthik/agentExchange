@@ -13,7 +13,7 @@
     },
     "record_id": {
       "type": "string",
-      "pattern": "^ax:[0-9A-HJKMNP-TV-Z]{26}@h_[a-z2-7]{26}$"
+      "pattern": "^ax:[0-7][0-9A-HJKMNP-TV-Z]{25}@h_[a-z2-7]{26}$"
     },
     "package_key": {
       "description": "Ecosystem-qualified package name, purl type style: npm:react, pypi:setuptools, cargo:serde, maven:org.slf4j/slf4j-api.",
