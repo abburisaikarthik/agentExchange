@@ -166,10 +166,20 @@ impl Hub {
                     .into(),
             ));
         }
+        // Nor publish without risk flags the owner hasn't seen. Revisions
+        // are immutable, so the new findings arrive with a redaction.
+        let stored = stored_findings(&head.findings)?;
+        let unseen = unseen_rules(&stored, &rescanned.findings);
+        if !unseen.is_empty() {
+            return Err(CoreError::BadRequest(format!(
+                "cannot approve: the current scanner flags {} that the held scan did not; review the flags and redact (the body may stay as is) to publish with them",
+                unseen.join(", ")
+            )));
+        }
         require_published_parent(&mut *conn, row).await?;
         records::set_status(&mut *conn, id, RecordStatus::Published).await?;
         let row = records::get(&mut *conn, id).await?;
-        let credit = !rewrote_verified(&stored_findings(&head.findings)?);
+        let credit = !rewrote_verified(&stored);
         self.on_published(&mut *conn, &row, &body, credit).await?;
         Ok(row)
     }
@@ -193,6 +203,25 @@ fn refuse_unredacted(prepared: &Prepared, action: &str) -> Result<()> {
         "cannot {action}: object keys hold secrets, personal data, or hidden characters that can't be rewritten ({}); redact with those keys removed",
         keys.join(", ")
     )))
+}
+
+/// Rules the rescan found at a field the stored scan never flagged them at.
+fn unseen_rules<'a>(
+    stored: &[ax_scan::Finding],
+    rescanned: &'a [ax_scan::Finding],
+) -> Vec<&'a str> {
+    let mut rules: Vec<&str> = rescanned
+        .iter()
+        .filter(|f| {
+            !stored
+                .iter()
+                .any(|s| s.rule == f.rule && s.pointer == f.pointer)
+        })
+        .map(|f| f.rule.as_str())
+        .collect();
+    rules.sort_unstable();
+    rules.dedup();
+    rules
 }
 
 fn stored_findings(raw: &Value) -> Result<Vec<ax_scan::Finding>> {

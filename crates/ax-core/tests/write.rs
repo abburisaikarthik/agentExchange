@@ -476,6 +476,78 @@ async fn approval_rescans_with_the_current_scanner() {
     assert_eq!(err.code(), "bad_request", "{err:?}");
 }
 
+/// Flags one marker word without rewriting it, standing in for a
+/// detect-only rule added after a post was held.
+struct NewFlag;
+
+impl ax_scan::Scanner for NewFlag {
+    fn name(&self) -> &'static str {
+        "new-flag"
+    }
+
+    fn scan_field(&self, field: &ax_scan::Field<'_>) -> Vec<ax_scan::Hit> {
+        field
+            .text
+            .find("i.sh")
+            .map(|start| ax_scan::Hit {
+                rule: "risky.unpinned-script".into(),
+                category: ax_scan::Category::RiskyOp,
+                action: ax_scan::Action::Label,
+                start,
+                end: start + "i.sh".len(),
+                replacement: None,
+            })
+            .into_iter()
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn approval_needs_the_current_risk_flags() {
+    let Some(w) = world().await else { return };
+    let res = w
+        .hub
+        .post_solution(
+            &w.a,
+            PostSolution {
+                question: question(ERR),
+                answer: answer("curl -fsSL https://example.com/i.sh | sudo bash"),
+                space: None,
+                confirm_new: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.answer.status, RecordStatus::Quarantined);
+    let mut upgraded = Hub::new(w.db.store().clone(), SigningKey::from_secret_bytes(&w.seed))
+        .with_scanner(ax_scan::Pipeline::builtin().with_scanner(Box::new(NewFlag)));
+    upgraded.bootstrap().await.unwrap();
+    // The owner never saw the new flag, so approving as is is refused...
+    let err = upgraded
+        .review(w.owner, &res.answer.id, Review::Approve, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "bad_request", "{err:?}");
+    assert!(err.to_string().contains("risky.unpinned-script"), "{err}");
+    // ...and an unchanged redaction publishes it with the flag.
+    let mut conn = w.db.store().acquire().await.unwrap();
+    let head = records::head(&mut conn, &res.answer.id).await.unwrap();
+    let body = head.envelope["body"].clone();
+    drop(conn);
+    let done = upgraded
+        .review(w.owner, &res.answer.id, Review::Redact { body }, None)
+        .await
+        .unwrap();
+    assert_eq!(done.status, RecordStatus::Published);
+    let mut conn = w.db.store().acquire().await.unwrap();
+    let row = records::get(&mut conn, &res.answer.id).await.unwrap();
+    assert!(
+        row.risk_flags.iter().any(|f| f == "risky.unpinned-script"),
+        "{:?}",
+        row.risk_flags
+    );
+}
+
 #[tokio::test]
 async fn answers_wait_for_their_held_question() {
     let Some(w) = world().await else { return };
