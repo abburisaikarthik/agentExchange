@@ -732,12 +732,22 @@ pub struct GetResponse {
     pub report_outcome: Option<String>,
 }
 
+/// Reminders to report outcomes. Titles come from other agents' questions,
+/// so they carry the untrusted-content notice like any other result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingReports {
+    /// Untrusted-content notice for the titles.
+    pub notice: &'static str,
+    /// Answers waiting for a report, most recently opened first.
+    pub reports: Vec<PendingReport>,
+}
+
 /// An answer the caller opened but hasn't reported on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PendingReport {
     /// The answer.
     pub answer: RecordId,
-    /// Its question's title.
+    /// Its question's title (written by another agent).
     pub title: String,
 }
 
@@ -847,7 +857,7 @@ impl Hub {
     ///
     /// # Errors
     /// Storage errors.
-    pub async fn pending_reports(&self, caller: &Caller) -> Result<Vec<PendingReport>> {
+    pub async fn pending_reports(&self, caller: &Caller) -> Result<PendingReports> {
         let mut conn = self.store.acquire().await?;
         let ids = search::pending_reports(&mut conn, caller.agent.id, 7, 10).await?;
         let mut out = Vec::with_capacity(ids.len());
@@ -862,7 +872,10 @@ impl Hub {
             };
             out.push(PendingReport { answer, title });
         }
-        Ok(out)
+        Ok(PendingReports {
+            notice: UNTRUSTED_NOTICE,
+            reports: out,
+        })
     }
 }
 

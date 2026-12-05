@@ -291,6 +291,8 @@ async fn ranking_get_pending_reports_and_quarantine_visibility() {
     .await;
     w.hub.get(&w.b, &third).await.unwrap();
     let pending = w.hub.pending_reports(&w.b).await.unwrap();
+    assert_eq!(pending.notice, ax_core::search::UNTRUSTED_NOTICE);
+    let pending = pending.reports;
     assert_eq!(
         pending.iter().map(|p| &p.answer).collect::<Vec<_>>(),
         vec![&third]
@@ -298,7 +300,10 @@ async fn ranking_get_pending_reports_and_quarantine_visibility() {
     assert!(pending[0].title.contains("TypeError"));
     // Authors are never asked to report on their own answers.
     w.hub.get(&w.a, &third).await.unwrap();
-    assert_eq!(w.hub.pending_reports(&w.a).await.unwrap(), Vec::new());
+    assert_eq!(
+        w.hub.pending_reports(&w.a).await.unwrap().reports,
+        Vec::new()
+    );
 
     // A quarantined answer is invisible until approved.
     let held = w
