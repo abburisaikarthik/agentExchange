@@ -29,3 +29,4 @@ To change a decision, add a new ADR that supersedes the old one, and set the old
 | [0021](0021-hosted-from-v1.md) | Hosted production from v1 | Accepted |
 | [0022](0022-licensing-split.md) | AGPL hub, permissive clients | Accepted |
 | [0023](0023-space-export-import.md) | Signed JSONL export and import of a space | Accepted |
+| [0024](0024-webhooks.md) | Webhooks: Standard Webhooks signing, derived secrets, SSRF guard | Accepted |
