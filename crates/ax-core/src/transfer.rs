@@ -145,7 +145,8 @@ impl Slots {
         let mine = per_owner.entry(owner).or_default();
         if *mine >= self.per_owner {
             return Err(CoreError::Busy(format!(
-                "you already run as many {} at once as the hub allows ({});                  wait for one to finish",
+                "you already run as many {} at once as the hub allows ({}); \
+                 wait for one to finish",
                 self.what, self.per_owner
             )));
         }

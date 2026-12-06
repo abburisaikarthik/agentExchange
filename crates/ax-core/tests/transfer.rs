@@ -946,6 +946,7 @@ async fn exports_are_bounded_and_a_stalled_reader_lets_go() {
     let busy = |r: Result<ax_core::Export, CoreError>| {
         let err = r.unwrap_err();
         assert_eq!(err.code(), "busy", "{err}");
+        assert!(!err.to_string().contains("  "), "{err}");
     };
 
     // Two exports at once per owner.
@@ -995,6 +996,7 @@ async fn imports_run_one_per_owner_and_two_per_hub() {
     let busy = |r: Result<ImportSummary, CoreError>| {
         let err = r.unwrap_err();
         assert_eq!(err.code(), "busy", "{err}");
+        assert!(!err.to_string().contains("  "), "{err}");
     };
 
     // One import at a time per owner.

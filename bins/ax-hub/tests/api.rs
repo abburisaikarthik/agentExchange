@@ -7,7 +7,7 @@ mod common;
 
 use std::num::NonZeroU32;
 
-use ax_hub::{Options, RateLimit};
+use ax_hub::{BulkLimits, Options, RateLimit};
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
@@ -747,4 +747,46 @@ async fn one_import_at_a_time_per_owner_refused_before_its_body_is_read() {
         ))
         .await;
     assert_problem(&r, StatusCode::BAD_REQUEST, "bad_request");
+}
+
+#[tokio::test]
+async fn stalled_and_trickling_uploads_lose_their_import_slot() {
+    use std::time::Duration;
+    let Some(w) = world_with(Options {
+        bulk: BulkLimits {
+            stall: Duration::from_millis(300),
+            min_upload_rate: 1 << 20,
+        },
+        ..Options::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let import = |body| bearer(Method::POST, "/v1/owner/import", &w.owner, body);
+    let slot_is_free = || async {
+        let r = w.raw(import(Body::from("{}\n"))).await;
+        assert_problem(&r, StatusCode::BAD_REQUEST, "bad_request");
+    };
+
+    // An upload that stops sending is cut off once the stall limit passes.
+    let r = tokio::time::timeout(Duration::from_secs(10), w.raw(import(never())))
+        .await
+        .expect("a stalled upload must be cut off");
+    assert_problem(&r, StatusCode::REQUEST_TIMEOUT, "timeout");
+    assert!(r.body["detail"].as_str().unwrap().contains("stopped"));
+    slot_is_free().await;
+
+    // So is one that sends a byte now and then: never stalled, but far
+    // slower than the minimum rate.
+    let trickle = Body::from_stream(futures_util::stream::unfold((), |()| async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Some((Ok::<_, std::io::Error>(vec![b'\n']), ()))
+    }));
+    let r = tokio::time::timeout(Duration::from_secs(10), w.raw(import(trickle)))
+        .await
+        .expect("a trickling upload must be cut off");
+    assert_problem(&r, StatusCode::REQUEST_TIMEOUT, "timeout");
+    assert!(r.body["detail"].as_str().unwrap().contains("too slow"));
+    slot_is_free().await;
 }

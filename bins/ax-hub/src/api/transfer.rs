@@ -7,36 +7,98 @@ use std::sync::Arc;
 use ax_api::{EXPORT_MEDIA_TYPE, ImportSummary, ImportTarget};
 use ax_core::{ExportCursor, ExportLimits, Hub};
 use axum::{
-    Json,
+    Extension, Json,
     body::{Body as HttpBody, Bytes},
-    extract::{FromRequest, Request, State, rejection::BytesRejection},
+    extract::State,
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use futures_util::stream;
+use futures_util::{StreamExt as _, stream};
+use tokio::time::Instant;
 
 use super::{Id, Params};
 use crate::{
-    BULK_TIMEOUT, EXPORT_STALL,
+    BULK_TIMEOUT, BulkLimits, MAX_BULK_BODY,
     auth::OwnerAuth,
-    problem::{ApiResult, Problem, code_for},
+    problem::{ApiResult, Problem},
 };
 
-/// A raw request body whose rejections are problem documents.
-#[derive(Debug)]
-pub struct RawBody(pub Bytes);
-
-impl<S: Send + Sync> FromRequest<S> for RawBody {
-    type Rejection = Problem;
-
-    async fn from_request(req: Request, state: &S) -> Result<Self, Problem> {
-        Bytes::from_request(req, state)
+/// Read an upload of at most [`MAX_BULK_BODY`] bytes, giving up on a
+/// client that sends nothing for `limits.stall`, or that sends slower than
+/// `limits.min_upload_rate` once the first `stall` has passed. The caller
+/// holds an import slot meanwhile, so a stalled or trickling upload must
+/// not keep it.
+async fn read_upload(body: HttpBody, limits: BulkLimits) -> Result<Vec<u8>, Problem> {
+    let start = Instant::now();
+    let mut data = body.into_data_stream();
+    let mut file = Vec::new();
+    loop {
+        let next = tokio::time::timeout(limits.stall, data.next())
             .await
-            .map(Self)
-            .map_err(|r: BytesRejection| {
-                Problem::new(r.status(), code_for(r.status()), r.body_text())
-            })
+            .map_err(|_| {
+                Problem::new(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "timeout",
+                    format!(
+                        "the upload stopped: nothing arrived for {} s",
+                        limits.stall.as_secs()
+                    ),
+                )
+            })?;
+        let Some(chunk) = next else {
+            return Ok(file);
+        };
+        let chunk = chunk.map_err(|e| {
+            if is_length_limit(&e) {
+                too_large()
+            } else {
+                Problem::new(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    format!("the upload failed: {e}"),
+                )
+            }
+        })?;
+        if file.len() + chunk.len() > MAX_BULK_BODY {
+            return Err(too_large());
+        }
+        file.extend_from_slice(&chunk);
+        let late = start.elapsed().saturating_sub(limits.stall);
+        let due = late
+            .as_millis()
+            .saturating_mul(u128::from(limits.min_upload_rate))
+            / 1000;
+        if u128::try_from(file.len()).unwrap_or(u128::MAX) < due {
+            return Err(Problem::new(
+                StatusCode::REQUEST_TIMEOUT,
+                "timeout",
+                format!(
+                    "the upload is too slow: under {} KiB/s",
+                    limits.min_upload_rate / 1024
+                ),
+            ));
+        }
     }
+}
+
+fn too_large() -> Problem {
+    Problem::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "too_large",
+        format!("the file is larger than {} MiB", MAX_BULK_BODY >> 20),
+    )
+}
+
+/// Whether a body error is the router's body limit.
+fn is_length_limit(e: &axum::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(s) = source {
+        if s.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        source = s.source();
+    }
+    false
 }
 
 /// One line of JSON.
@@ -53,10 +115,11 @@ fn line(value: &impl serde::Serialize) -> Result<Bytes, serde_json::Error> {
 /// the rest of the file.
 fn lines(
     cursor: ExportCursor,
+    limits: BulkLimits,
 ) -> impl futures_util::Stream<Item = Result<Bytes, ax_core::CoreError>> + Send + 'static {
     let pages = cursor.pages(ExportLimits {
         total: BULK_TIMEOUT,
-        stall: EXPORT_STALL,
+        stall: limits.stall,
     });
     stream::try_unfold(pages, |mut pages| async move {
         let Some(page) = pages.next().await.transpose()? else {
@@ -93,6 +156,7 @@ fn lines(
 pub async fn export_space(
     State(hub): State<Arc<Hub>>,
     OwnerAuth(owner): OwnerAuth,
+    Extension(limits): Extension<BulkLimits>,
     Id(name): Id<String>,
 ) -> ApiResult<Response> {
     let export = hub.export_space(&owner, &name).await?;
@@ -100,7 +164,7 @@ pub async fn export_space(
     let first = stream::once(async move { Ok::<_, ax_core::CoreError>(header) });
     let body = HttpBody::from_stream(futures_util::StreamExt::chain(
         first,
-        lines(export.revisions),
+        lines(export.revisions, limits),
     ));
     let mut res = (StatusCode::OK, body).into_response();
     let headers = res.headers_mut();
@@ -126,7 +190,9 @@ pub async fn export_space(
 /// Revisions refused one by one are listed in the summary; a file past the
 /// size limits, or without a trustworthy header, is refused whole. One
 /// import at a time per owner, two per hub: the slot is taken before the
-/// file is read, so files can't pile up in memory.
+/// file is read, so files can't pile up in memory, and an upload that
+/// stops for a minute, or arrives slower than 128 KiB/s, is cut off
+/// (`408 timeout`) so it can't keep the slot.
 #[utoipa::path(
     post, path = "/v1/owner/import", tag = "owner",
     params(ImportTarget),
@@ -134,6 +200,8 @@ pub async fn export_space(
                  description = "An export file (at most 64 MiB, lines of at most 1 MiB, 50 000 revisions)."),
     responses(
         (status = 200, body = ImportSummary),
+        (status = 408, description = "`timeout`: the upload stopped, or arrived too slowly.",
+         body = ax_api::Problem, content_type = "application/problem+json"),
         (status = 413, body = ax_api::Problem, content_type = "application/problem+json"),
         (status = 503, description = "`busy`: the owner (1) or the hub (2) already runs as many imports as allowed.",
          body = ax_api::Problem, content_type = "application/problem+json"),
@@ -144,12 +212,13 @@ pub async fn export_space(
 pub async fn import(
     State(hub): State<Arc<Hub>>,
     OwnerAuth(owner): OwnerAuth,
+    Extension(limits): Extension<BulkLimits>,
     Params(target): Params<ImportTarget>,
-    req: Request,
+    body: HttpBody,
 ) -> ApiResult<Json<ImportSummary>> {
     // The slot first, the body after: a refused import reads nothing.
     let slot = hub.import_slot(&owner)?;
-    let RawBody(file) = RawBody::from_request(req, &()).await?;
+    let file = read_upload(body, limits).await?;
     Ok(Json(
         hub.import_file_in(&slot, &owner, target.space.as_deref(), &file)
             .await?,
