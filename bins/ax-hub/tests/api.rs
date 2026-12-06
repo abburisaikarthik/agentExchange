@@ -393,6 +393,15 @@ async fn the_search_first_loop_over_rest() {
     let r = w
         .call(
             Method::POST,
+            "/v1/me-too",
+            Some(&reader),
+            Some(json!({ "question": open_id })),
+        )
+        .await;
+    assert_problem(&r, StatusCode::CONFLICT, "conflict");
+    let r = w
+        .call(
+            Method::POST,
             "/v1/answers",
             Some(&poster),
             Some(json!({ "question": open_id, "answer": answer() })),

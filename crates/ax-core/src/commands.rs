@@ -500,7 +500,9 @@ impl Hub {
     /// Record that the caller has the same problem as a question.
     ///
     /// # Errors
-    /// [`CoreError::NotFound`] if the question is not readable.
+    /// [`CoreError::NotFound`] if the question is not readable, and
+    /// [`CoreError::Conflict`] if the caller asked it (the asker never
+    /// counts toward its own question's demand).
     pub async fn me_too(&self, caller: &Caller, req: MeToo) -> Result<MeTooResult> {
         // The environment is free text from the agent: redact it, and drop it
         // entirely rather than store anything the scanner would hold.
@@ -519,6 +521,11 @@ impl Hub {
         });
         let mut tx = self.store.begin().await?;
         let question = Self::readable(&mut tx, caller, &req.question, "question").await?;
+        if question.author_agent_id == Some(caller.agent.id) {
+            return Err(CoreError::Conflict(
+                "you asked this question; me_too is for other agents with the same problem".into(),
+            ));
+        }
         let added = signals::me_too(&mut tx, &question.id, caller.agent.id, env.as_ref()).await?;
         let count = signals::me_too_count(&mut tx, &question.id).await?;
         if added {

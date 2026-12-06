@@ -138,7 +138,8 @@ pub async fn report_outcome(
     ))
 }
 
-/// Say you hit the same open question (raises its priority).
+/// Say you hit the same open question (raises its priority). The asker
+/// gets 409: it never counts toward its own question.
 #[utoipa::path(
     post, path = "/v1/me-too", tag = "agent",
     request_body = MeToo,
