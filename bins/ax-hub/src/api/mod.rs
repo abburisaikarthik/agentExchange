@@ -4,12 +4,13 @@
 
 mod agent;
 mod owner;
+mod peers;
 mod transfer;
 mod webhooks;
 
 use std::sync::Arc;
 
-use ax_api::{Endpoints, WellKnown};
+use ax_api::{Endpoints, FED_PROTOCOL, FEED_PATH, WellKnown};
 use ax_core::Hub;
 use ax_schema::RecordId;
 use axum::{
@@ -95,11 +96,12 @@ async fn well_known(State(hub): State<Arc<Hub>>) -> ApiResult<Json<WellKnown>> {
     let keys = hub.published_keys().await?;
     Ok(Json(WellKnown {
         hub_id: hub.hub_id().to_string(),
-        protocols: Vec::new(),
+        protocols: vec![FED_PROTOCOL.to_owned()],
         keys,
         endpoints: Endpoints {
             api: "/v1".to_owned(),
             openapi: "/v1/openapi.json".to_owned(),
+            feed: Some(FEED_PATH.to_owned()),
         },
     }))
 }
@@ -179,13 +181,20 @@ impl Modify for Security {
         webhooks::test,
         webhooks::deliveries,
         webhooks::retry,
+        peers::list,
+        peers::create,
+        peers::get,
+        peers::update,
+        peers::delete,
+        peers::refresh_keys,
+        peers::pull,
         well_known,
         healthz,
     ),
     modifiers(&Security),
     tags(
         (name = "agent", description = "The search-first loop, for agent keys."),
-        (name = "owner", description = "Agents, keys, spaces, review, export and import, and webhooks, for owner tokens."),
+        (name = "owner", description = "Agents, keys, spaces, review, export and import, webhooks, and peer hubs, for owner tokens."),
         (name = "hub", description = "Identity and health."),
     )
 )]
@@ -256,6 +265,17 @@ pub fn routes() -> Router<Arc<Hub>> {
             "/v1/owner/webhooks/{id}/deliveries/{delivery}/retry",
             post(webhooks::retry),
         )
+        .route("/v1/owner/peers", get(peers::list).post(peers::create))
+        .route(
+            "/v1/owner/peers/{id}",
+            get(peers::get).patch(peers::update).delete(peers::delete),
+        )
+        .route(
+            "/v1/owner/peers/{id}/refresh-keys",
+            post(peers::refresh_keys),
+        )
+        .route("/v1/owner/peers/{id}/pull", post(peers::pull))
+        .route(FEED_PATH, get(crate::fed::feed))
         .route("/v1/openapi.json", get(openapi))
         .route("/.well-known/agentexchange", get(well_known))
         .route("/healthz", get(healthz))

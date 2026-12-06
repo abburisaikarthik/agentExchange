@@ -1,7 +1,7 @@
 //! The agentExchange hub server.
 //!
-//! - `ax-hub serve`: run the hub (migrations, bootstrap, the embedding
-//!   and webhook workers, and `/v1`).
+//! - `ax-hub serve`: run the hub (migrations, bootstrap, the embedding,
+//!   webhook, and federation workers, `/v1`, and `/fed/v1`).
 //! - `ax-hub owner token`: mint an owner token on the hub host, for the
 //!   CLI or for recovery.
 
@@ -14,11 +14,12 @@ use std::{
     time::Duration,
 };
 
-use ax_core::{Hub, WebhookTargets};
+use ax_core::{Hub, OutboundTargets, WebhookTargets};
 use ax_crypto::SigningKey;
 use ax_embed::{Embedder, HashEmbedder, LocalEmbedder, LocalModel};
+use ax_fed::{Federation, PullTiming, Url};
 use ax_store::Store;
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgAction, Args, Parser, Subcommand, builder::BoolishValueParser};
 use data_encoding::HEXLOWER;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -36,7 +37,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Run the hub.
-    Serve(Serve),
+    Serve(Box<Serve>),
     /// Owner administration on the hub host.
     Owner {
         #[command(subcommand)]
@@ -113,8 +114,26 @@ struct Serve {
     webhook_key_file: PathBuf,
     /// Let webhooks use plain http:// and loopback addresses, for
     /// development and tests only. Other private addresses stay refused.
-    #[arg(long, env = "AX_WEBHOOK_ALLOW_LOOPBACK")]
+    #[arg(long, env = "AX_WEBHOOK_ALLOW_LOOPBACK", action = ArgAction::SetTrue, value_parser = BoolishValueParser::new())]
     webhook_allow_loopback: bool,
+    /// The hub's public base URL (like `https://hub.example`), which peer
+    /// hubs sign their requests to. Set it when the hub is behind TLS or a
+    /// proxy; without it, peers must reach the hub at `http://<Host>`.
+    #[arg(long, env = "AX_PUBLIC_URL")]
+    public_url: Option<Url>,
+    /// Let peer URLs use plain http:// and loopback addresses, for
+    /// development and tests only. Other private addresses stay refused.
+    #[arg(long, env = "AX_PEER_ALLOW_LOOPBACK", action = ArgAction::SetTrue, value_parser = BoolishValueParser::new())]
+    peer_allow_loopback: bool,
+    /// Sustained /fed/v1 requests per minute per peer hub.
+    #[arg(long, env = "AX_PEER_RATE_PER_MINUTE", default_value = "120")]
+    peer_rate_per_minute: NonZeroU32,
+    /// Burst size per peer hub.
+    #[arg(long, env = "AX_PEER_RATE_BURST", default_value = "30")]
+    peer_rate_burst: NonZeroU32,
+    /// Seconds between pulls of a peer whose feed was read to the end.
+    #[arg(long, env = "AX_PULL_INTERVAL", default_value = "300")]
+    pull_interval: u64,
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -131,7 +150,7 @@ async fn main() -> Result<(), BoxError> {
         .with_ansi(std::io::stderr().is_terminal())
         .init();
     match Cli::parse().command {
-        Command::Serve(args) => serve(args).await,
+        Command::Serve(args) => serve(*args).await,
         Command::Owner {
             command:
                 OwnerCommand::Token {
@@ -220,6 +239,21 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
     } else {
         WebhookTargets::Public
     };
+    if let Some(u) = &args.public_url
+        && (!matches!(u.scheme(), "http" | "https") || u.host().is_none())
+    {
+        return Err(format!("--public-url {u}: give an http(s) base URL").into());
+    }
+    let peer_targets = if args.peer_allow_loopback {
+        tracing::warn!("peers may use http:// and loopback addresses: for development only");
+        OutboundTargets::AllowLoopback
+    } else {
+        OutboundTargets::Public
+    };
+    let timing = PullTiming {
+        interval: Duration::from_secs(args.pull_interval.max(1)),
+        ..PullTiming::default()
+    };
     let mut hub = Hub::new(store, key)
         .with_embedder(embedder)
         .with_webhook_key(*webhook_key)
@@ -249,6 +283,12 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
         let stop = shutdown.clone();
         tokio::spawn(async move { hub.run_webhooks(stop.cancelled()).await })
     };
+    let fed = Arc::new(Federation::new(Arc::clone(&hub), peer_targets, timing)?);
+    let puller = {
+        let fed = Arc::clone(&fed);
+        let stop = shutdown.clone();
+        tokio::spawn(async move { fed.run(stop.cancelled()).await })
+    };
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     tracing::info!(addr = %listener.local_addr()?, "listening");
     let stop = shutdown.clone();
@@ -259,8 +299,17 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
         },
         allowed_hosts: args.allowed_hosts,
         bulk: ax_hub::BulkLimits::default(),
+        federation: ax_hub::FedOptions {
+            public_url: args.public_url,
+            rate: ax_hub::RateLimit {
+                per_minute: args.peer_rate_per_minute,
+                burst: args.peer_rate_burst,
+            },
+            targets: peer_targets,
+            timing,
+        },
     };
-    axum::serve(listener, ax_hub::app_with(hub, options))
+    axum::serve(listener, ax_hub::app_with_federation(hub, fed, options))
         .with_graceful_shutdown(async move {
             wait_for_signal().await;
             stop.cancel();
@@ -269,6 +318,7 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
     shutdown.cancel();
     indexer.await?;
     webhooks.await?;
+    puller.await?;
     Ok(())
 }
 
@@ -301,4 +351,27 @@ async fn owner_token(common: Common, label: &str, hours: Option<u32>) -> Result<
     // The token alone on stdout, so it can be piped into a secret store.
     println!("{}", token.secret);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_flags_take_the_usual_spellings() {
+        let serve = |args: &[&str]| match Cli::try_parse_from(
+            ["ax-hub", "serve", "--database-url", "postgres://x"]
+                .iter()
+                .chain(args),
+        )
+        .unwrap()
+        .command
+        {
+            Command::Serve(s) => s,
+            Command::Owner { .. } => unreachable!(),
+        };
+        assert!(!serve(&[]).peer_allow_loopback);
+        let s = serve(&["--peer-allow-loopback", "--webhook-allow-loopback"]);
+        assert!(s.peer_allow_loopback && s.webhook_allow_loopback);
+    }
 }
