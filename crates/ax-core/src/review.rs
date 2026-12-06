@@ -69,7 +69,7 @@ impl Hub {
                 }
                 let prepared = self.prepare(&kind_of(&row)?, &body)?;
                 refuse_unredacted(&prepared, "redact")?;
-                self.check_parent(&mut tx, &prepared, row.parent_id.as_ref())
+                self.check_parent(&mut tx, &prepared, row.parent_id.as_ref(), false)
                     .await?;
                 require_published_parent(&mut tx, &row).await?;
                 let head = records::head(&mut tx, id).await?;

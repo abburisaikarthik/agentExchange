@@ -606,6 +606,45 @@ async fn bodies_the_importer_flags_are_held_whatever_the_exporter_thought() {
     let mut conn = b.hub.store().acquire().await.unwrap();
     let stored = records::head(&mut conn, &leak).await.unwrap();
     assert!(stored.envelope.to_string().contains(&secret));
+    drop(conn);
+
+    // The owner rejects the held question; an answer to it written on its
+    // origin arrives later. It is held for review, not refused, and can't
+    // be published while its question stays rejected.
+    b.hub
+        .review(b.owner.owner.id, &q2, Review::Reject, None)
+        .await
+        .unwrap();
+    let a3 = RecordId::generate(&origin.hub);
+    let late = origin
+        .seal(origin.unsigned(
+            &a3,
+            1,
+            KindName::answer(),
+            Some(&q2),
+            None,
+            answer("python -m pip install -U setuptools"),
+        ))
+        .to_json();
+    let s = b
+        .hub
+        .import_file(&b.owner, None, &file_of(&origin.header(&[]), &[late]))
+        .await
+        .unwrap();
+    assert_eq!((s.imported, s.held, s.rejected), (0, 1, 0), "{s:?}");
+    assert_eq!(s.held_records, vec![a3.clone()]);
+    let err = b
+        .hub
+        .review(b.owner.owner.id, &a3, Review::Approve, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "conflict", "{err}");
+    assert!(err.to_string().contains("not published"), "{err}");
+    b.hub
+        .review(b.owner.owner.id, &a3, Review::Reject, None)
+        .await
+        .unwrap();
+    assert_eq!(status_of(&b.hub, &a3).await, RecordStatus::Rejected);
 }
 
 #[tokio::test]

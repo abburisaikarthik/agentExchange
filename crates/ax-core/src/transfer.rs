@@ -1371,7 +1371,7 @@ impl Hub {
                     Err(e) => return Err(e.into()),
                 }
             }
-            match self.check_parent(&mut *conn, prepared, parent).await {
+            match self.check_parent(&mut *conn, prepared, parent, true).await {
                 Ok(s) => s,
                 Err(CoreError::NotFound(_)) => return Ok(Err(parent_missing(parent))),
                 Err(CoreError::BadRequest(m)) => return Ok(Err(Refusal::new("invalid_body", m))),
