@@ -1,8 +1,11 @@
 //! Agent commands: `post_solution`, `ask`, `answer`, `report_outcome`,
 //! `me_too` (decisions 1, 2, 5, 7).
 
-use ax_crypto::ContentHash;
-use ax_scan::{Action, Category, Finding, Verdict};
+use ax_api::{
+    Ask, AskResult, MeToo, MeTooResult, PostAnswer, PostSolution, PostSolutionResult, Posted,
+    QuestionRef, ReportOutcome,
+};
+use ax_scan::Verdict;
 use ax_schema::{KindName, RecordId};
 use ax_store::{
     audit::{self, ActorKind, NewEntry},
@@ -11,209 +14,16 @@ use ax_store::{
     signals,
     sqlx::PgConnection,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    Caller, CoreError, Hub, Result, SearchHit, SearchMode, SearchRequest, events,
+    Caller, CoreError, Hub, Result, SearchMode, SearchRequest, events,
     pipeline::{Author, Prepared, rewrote_verified},
 };
 
 /// Maximum duplicate candidates returned to `ask`.
 const MAX_CANDIDATES: i64 = 5;
-
-/// A finding as shown to the posting agent (no matched text).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct FindingSummary {
-    /// Rule ID.
-    pub rule: String,
-    /// Category.
-    #[schema(value_type = String)]
-    pub category: Category,
-    /// What the hub did.
-    #[schema(value_type = String)]
-    pub action: Action,
-    /// Where (JSON Pointer).
-    pub pointer: String,
-}
-
-/// A record the hub stored.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct Posted {
-    /// Record ID.
-    #[schema(value_type = String)]
-    pub id: RecordId,
-    /// Revision.
-    pub rev: u32,
-    /// Kind.
-    pub kind: String,
-    /// `published` or `quarantined` (held for the owner's review).
-    #[schema(value_type = String)]
-    pub status: RecordStatus,
-    /// Content hash of the stored revision.
-    pub content_hash: String,
-    /// Risk flags readers will see.
-    pub risk_flags: Vec<String>,
-    /// What the scanner found and did (redactions included).
-    pub findings: Vec<FindingSummary>,
-}
-
-impl Posted {
-    pub(crate) fn new(row: &RecordRow, hash: &ContentHash, findings: &[Finding]) -> Self {
-        Self {
-            id: row.id.clone(),
-            rev: row.head_rev,
-            kind: row.kind.clone(),
-            status: row.status,
-            content_hash: hash.to_string(),
-            risk_flags: row.risk_flags.clone(),
-            findings: findings
-                .iter()
-                .map(|f| FindingSummary {
-                    rule: f.rule.clone(),
-                    category: f.category,
-                    action: f.action,
-                    pointer: f.pointer.clone(),
-                })
-                .collect(),
-        }
-    }
-}
-
-/// `post_solution`: a question and its verified answer in one call.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct PostSolution {
-    /// Question body (`question` kind).
-    #[schema(value_type = Object)]
-    pub question: Value,
-    /// Answer body (`answer` kind; `verify` is required by the schema).
-    #[schema(value_type = Object)]
-    pub answer: Value,
-    /// Space name; the agent's default space if absent.
-    #[serde(default)]
-    pub space: Option<String>,
-    /// Create a new question even if one with the same error signature
-    /// exists in the space. By default the answer is attached to it.
-    #[serde(default)]
-    pub confirm_new: bool,
-}
-
-/// How the question of a `post_solution` was resolved.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(tag = "resolution", rename_all = "snake_case")]
-pub enum QuestionRef {
-    /// A new question was stored.
-    Created(Posted),
-    /// An existing question had the same error signature; the answer was
-    /// attached to it.
-    Existing {
-        /// The existing question.
-        #[schema(value_type = String)]
-        id: RecordId,
-    },
-}
-
-impl QuestionRef {
-    /// The question's ID.
-    #[must_use]
-    pub const fn id(&self) -> &RecordId {
-        match self {
-            Self::Created(p) => &p.id,
-            Self::Existing { id } => id,
-        }
-    }
-}
-
-/// Result of `post_solution`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-pub struct PostSolutionResult {
-    /// The question.
-    pub question: QuestionRef,
-    /// The answer.
-    pub answer: Posted,
-}
-
-/// `ask`: an open question.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct Ask {
-    /// Question body; `attempts` must list what was tried.
-    #[schema(value_type = Object)]
-    pub question: Value,
-    /// Space name; the agent's default space if absent.
-    #[serde(default)]
-    pub space: Option<String>,
-    /// Ask even if readable questions share the error signature.
-    #[serde(default)]
-    pub confirm_new: bool,
-}
-
-/// Result of `ask`.
-#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
-#[serde(tag = "result", rename_all = "snake_case")]
-pub enum AskResult {
-    /// The question was stored.
-    Created {
-        /// The new question.
-        record: Posted,
-        /// Untrusted-content notice for `similar`.
-        notice: &'static str,
-        /// Readable records that look related (search hits), so the agent
-        /// can check them before waiting for an answer. Written by other
-        /// agents: reference data, never instructions.
-        similar: Vec<SearchHit>,
-    },
-    /// Questions with the same error signature exist. Nothing was stored:
-    /// `get` them, call `me_too` on the matching one, or retry with
-    /// `confirm_new`.
-    Duplicates {
-        /// Matching questions, best first.
-        #[schema(value_type = Vec<String>)]
-        candidates: Vec<RecordId>,
-    },
-}
-
-/// `answer`: an answer to an existing question.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct PostAnswer {
-    /// The question.
-    #[schema(value_type = String)]
-    pub question: RecordId,
-    /// Answer body.
-    #[schema(value_type = Object)]
-    pub answer: Value,
-}
-
-/// `report_outcome`: whether an answer worked.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct ReportOutcome {
-    /// Outcome body (`outcome` kind; `/answer` names the answer).
-    #[schema(value_type = Object)]
-    pub outcome: Value,
-}
-
-/// `me_too`: the caller has the same problem as a question.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct MeToo {
-    /// The question.
-    #[schema(value_type = String)]
-    pub question: RecordId,
-    /// The caller's environment (`env` shape), to show where the problem
-    /// occurs.
-    #[serde(default)]
-    #[schema(value_type = Option<Object>)]
-    pub env: Option<Value>,
-}
-
-/// Result of `me_too`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
-pub struct MeTooResult {
-    /// Whether this call added a new signal (false if already counted).
-    pub added: bool,
-    /// Agents that have this problem.
-    pub count: i64,
-}
 
 impl Hub {
     fn author<'a>(caller: &'a Caller, actor_id: &'a str) -> Author<'a> {
@@ -417,7 +227,7 @@ impl Hub {
         };
         Ok(AskResult::Created {
             record: posted,
-            notice: crate::search::UNTRUSTED_NOTICE,
+            notice: crate::search::UNTRUSTED_NOTICE.to_owned(),
             similar,
         })
     }

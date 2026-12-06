@@ -7,43 +7,39 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
-use utoipa::ToSchema;
 
-/// Content type of problem documents.
-pub const PROBLEM_JSON: &str = "application/problem+json";
+pub use ax_api::PROBLEM_JSON;
 
-/// An RFC 9457 problem document, extended with a stable `code`.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct Problem {
-    /// A URI naming the problem type.
-    #[serde(rename = "type")]
-    pub kind: String,
-    /// Short summary of the problem type.
-    pub title: &'static str,
-    /// HTTP status.
-    pub status: u16,
-    /// What went wrong in this case.
-    pub detail: String,
-    /// Stable machine-readable code (`invalid_body`, `not_found`, ...).
-    pub code: &'static str,
-    /// Schema violations, for `invalid_body`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    #[schema(value_type = Vec<Object>)]
-    pub issues: Vec<serde_json::Value>,
+/// An RFC 9457 problem document (the shared [`ax_api::Problem`]) as an
+/// axum response. Boxed, so handler results stay small.
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
+pub struct Problem(pub Box<ax_api::Problem>);
+
+impl std::ops::Deref for Problem {
+    type Target = ax_api::Problem;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Problem {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl Problem {
     /// A problem with `status`, `code`, and `detail`.
     #[must_use]
-    pub fn new(status: StatusCode, code: &'static str, detail: impl Into<String>) -> Self {
-        Self {
-            kind: format!("https://agentexchange.dev/problems/{code}"),
-            title: status.canonical_reason().unwrap_or("Error"),
-            status: status.as_u16(),
-            detail: detail.into(),
+    pub fn new(status: StatusCode, code: &str, detail: impl Into<String>) -> Self {
+        Self(Box::new(ax_api::Problem::new(
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("Error"),
             code,
-            issues: Vec::new(),
-        }
+            detail,
+        )))
     }
 
     /// No or an unknown bearer token.

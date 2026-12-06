@@ -1,18 +1,17 @@
 //! Owner operations (ADR-0013, ADR-0014): agents and their keys, spaces,
 //! owner tokens, and the review queue. Agent keys can never reach these.
 
+use ax_api::{AgentView, CreateAgent, CreateSpace, HeldRecord, IssuedSecret, KeyView, SpaceView};
 use ax_crypto::{Token, TokenKind};
-use ax_schema::{License, RecordId};
+use ax_schema::License;
 use ax_store::{
     StoreError,
     audit::{self, ActorKind, NewEntry},
     identity::{self, Agent, KeyInfo, Owner, Space, Visibility},
     quarantine, records,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{CoreError, Hub, Result, events};
@@ -28,114 +27,6 @@ pub struct OwnerCaller {
     pub owner: Owner,
     /// The owner's own spaces (review and settings reach only these).
     pub spaces: Vec<Uuid>,
-}
-
-/// A freshly minted secret: shown once, never stored.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct IssuedSecret {
-    /// Key ID, for revocation.
-    pub id: Uuid,
-    /// Display prefix, as listings show it.
-    pub prefix: String,
-    /// The full secret. Store it now; the hub keeps only a hash.
-    pub secret: String,
-}
-
-/// A stored key or token (never the secret).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-pub struct KeyView {
-    /// Key ID.
-    pub id: Uuid,
-    /// Display prefix.
-    pub prefix: String,
-    /// Label (owner tokens).
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub label: String,
-    /// Creation time (RFC 3339).
-    pub created_at: String,
-    /// Expiry (owner tokens).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<String>,
-    /// Last use.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_used_at: Option<String>,
-    /// Revocation time.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<String>,
-}
-
-/// An agent install with its keys.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-pub struct AgentView {
-    /// Agent ID.
-    pub id: Uuid,
-    /// Name (`claude-code@laptop`).
-    pub name: String,
-    /// The opaque reference written into envelopes.
-    pub agent_ref: String,
-    /// Default space name.
-    pub default_space: String,
-    /// Disabled agents can't authenticate.
-    pub disabled: bool,
-    /// Its keys, newest first.
-    pub keys: Vec<KeyView>,
-}
-
-/// A space.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-pub struct SpaceView {
-    /// Space ID.
-    pub id: Uuid,
-    /// Name, unique per owner.
-    pub name: String,
-    /// `private`, `team`, or `public`.
-    pub visibility: String,
-    /// License for agent-created records (SPDX).
-    pub default_license: String,
-}
-
-/// Create an agent install.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct CreateAgent {
-    /// Name, unique per owner (`claude-code@laptop`).
-    pub name: String,
-    /// Default space name; the owner's only or `default` space if absent.
-    #[serde(default)]
-    pub space: Option<String>,
-}
-
-/// Create a space.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct CreateSpace {
-    /// Name: lowercase letters, digits, and dashes, up to 40 characters.
-    pub name: String,
-    /// `private` (default), `team`, or `public`.
-    #[serde(default)]
-    pub visibility: Option<String>,
-}
-
-/// A held revision waiting for the owner.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct HeldRecord {
-    /// The record.
-    #[schema(value_type = String)]
-    pub id: RecordId,
-    /// The held revision.
-    pub rev: u32,
-    /// Kind.
-    pub kind: String,
-    /// Space name.
-    pub space: String,
-    /// When it was held (RFC 3339).
-    pub held_at: String,
-    /// Scanner findings on the held revision.
-    #[schema(value_type = Vec<Object>)]
-    pub findings: Value,
-    /// The held body, as the scanner left it.
-    #[schema(value_type = Object)]
-    pub body: Value,
 }
 
 fn rfc3339(t: OffsetDateTime) -> String {

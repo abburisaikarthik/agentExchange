@@ -151,8 +151,8 @@ async fn post_solution_publishes_links_and_counts() {
     let QuestionRef::Created(q) = &res.question else {
         panic!("expected a new question")
     };
-    assert_eq!(q.status, RecordStatus::Published);
-    assert_eq!(res.answer.status, RecordStatus::Published);
+    assert_eq!(q.status, ax_api::RecordStatus::Published);
+    assert_eq!(res.answer.status, ax_api::RecordStatus::Published);
     assert_eq!(
         event_types(&w).await,
         [
@@ -354,7 +354,7 @@ async fn ask_dedups_answer_and_me_too() {
         )
         .await
         .unwrap();
-    assert_eq!(a.status, RecordStatus::Published);
+    assert_eq!(a.status, ax_api::RecordStatus::Published);
     let mut conn = w.db.store().acquire().await.unwrap();
     let qrow = records::get(&mut conn, &q.id).await.unwrap();
     assert_eq!(qrow.question_state, Some(QuestionState::Answered));
@@ -394,7 +394,7 @@ async fn secrets_are_redacted_before_signing() {
     let QuestionRef::Created(q) = &res.question else {
         panic!()
     };
-    assert_eq!(q.status, RecordStatus::Published);
+    assert_eq!(q.status, ax_api::RecordStatus::Published);
     assert!(
         q.findings.iter().any(|f| f.rule.starts_with("secret.")),
         "{:?}",
@@ -422,7 +422,7 @@ async fn redacting_the_verified_env_drops_the_author_credit() {
         )
         .await
         .unwrap();
-    assert_eq!(res.answer.status, RecordStatus::Quarantined);
+    assert_eq!(res.answer.status, ax_api::RecordStatus::Quarantined);
     // Same fix and verify, different environment: the author never
     // verified it there.
     let mut moved = risky;
@@ -485,7 +485,7 @@ async fn approval_rescans_with_the_current_scanner() {
         )
         .await
         .unwrap();
-    assert_eq!(res.answer.status, RecordStatus::Quarantined);
+    assert_eq!(res.answer.status, ax_api::RecordStatus::Quarantined);
     // The hub restarts with a scanner that now redacts the host name.
     let mut upgraded = Hub::new(w.db.store().clone(), SigningKey::from_secret_bytes(&w.seed))
         .with_scanner(ax_scan::Pipeline::builtin().with_scanner(Box::new(NewRule)));
@@ -539,7 +539,7 @@ async fn approval_needs_the_current_risk_flags() {
         )
         .await
         .unwrap();
-    assert_eq!(res.answer.status, RecordStatus::Quarantined);
+    assert_eq!(res.answer.status, ax_api::RecordStatus::Quarantined);
     let mut upgraded = Hub::new(w.db.store().clone(), SigningKey::from_secret_bytes(&w.seed))
         .with_scanner(ax_scan::Pipeline::builtin().with_scanner(Box::new(NewFlag)));
     upgraded.bootstrap().await.unwrap();
@@ -559,7 +559,7 @@ async fn approval_needs_the_current_risk_flags() {
         .review(w.owner, &res.answer.id, Review::Redact { body }, None)
         .await
         .unwrap();
-    assert_eq!(done.status, RecordStatus::Published);
+    assert_eq!(done.status, ax_api::RecordStatus::Published);
     let mut conn = w.db.store().acquire().await.unwrap();
     let row = records::get(&mut conn, &res.answer.id).await.unwrap();
     assert!(
@@ -591,9 +591,9 @@ async fn answers_wait_for_their_held_question() {
     let QuestionRef::Created(q) = &res.question else {
         panic!()
     };
-    assert_eq!(q.status, RecordStatus::Quarantined);
+    assert_eq!(q.status, ax_api::RecordStatus::Quarantined);
     // The clean answer is held with its question...
-    assert_eq!(res.answer.status, RecordStatus::Quarantined);
+    assert_eq!(res.answer.status, ax_api::RecordStatus::Quarantined);
     // ...and can't go public first.
     let err = w
         .hub
@@ -617,7 +617,7 @@ async fn answers_wait_for_their_held_question() {
         .review(w.owner, &res.answer.id, Review::Approve, None)
         .await
         .unwrap();
-    assert_eq!(approved.status, RecordStatus::Published);
+    assert_eq!(approved.status, ax_api::RecordStatus::Published);
     // Nothing the author verified was rewritten, so the credit stands.
     let mut conn = w.db.store().acquire().await.unwrap();
     let counts = signals::outcome_counts(&mut conn, &res.answer.id)
@@ -645,7 +645,7 @@ async fn redacted_verify_steps_earn_no_author_credit() {
         )
         .await
         .unwrap();
-    assert_eq!(res.answer.status, RecordStatus::Published);
+    assert_eq!(res.answer.status, ax_api::RecordStatus::Published);
     let mut conn = w.db.store().acquire().await.unwrap();
     let counts = signals::outcome_counts(&mut conn, &res.answer.id)
         .await
@@ -827,7 +827,7 @@ async fn secrets_in_object_keys_are_never_published() {
         panic!()
     };
     // A key can't be rewritten, so the scanner holds the record.
-    assert_eq!(q.status, RecordStatus::Quarantined);
+    assert_eq!(q.status, ax_api::RecordStatus::Quarantined);
 
     // Neither approving nor a redaction that keeps the key publishes it.
     for review in [
@@ -855,7 +855,7 @@ async fn secrets_in_object_keys_are_never_published() {
         )
         .await
         .unwrap();
-    assert_eq!(reviewed.status, RecordStatus::Published);
+    assert_eq!(reviewed.status, ax_api::RecordStatus::Published);
     assert!(!stored_body(&w, &q.id).await.to_string().contains(&token));
 }
 
@@ -878,8 +878,8 @@ async fn risky_fix_is_quarantined_then_reviewed() {
     let QuestionRef::Created(q) = &res.question else {
         panic!()
     };
-    assert_eq!(q.status, RecordStatus::Published);
-    assert_eq!(res.answer.status, RecordStatus::Quarantined);
+    assert_eq!(q.status, ax_api::RecordStatus::Published);
+    assert_eq!(res.answer.status, ax_api::RecordStatus::Quarantined);
     assert!(
         res.answer
             .risk_flags
@@ -940,7 +940,7 @@ async fn risky_fix_is_quarantined_then_reviewed() {
         .unwrap();
     assert_eq!(
         (reviewed.rev, reviewed.status),
-        (2, RecordStatus::Published)
+        (2, ax_api::RecordStatus::Published)
     );
     let history = records::history(&mut conn, &res.answer.id).await.unwrap();
     let v1: Envelope = serde_json::from_value(history[0].envelope.clone()).unwrap();
@@ -984,13 +984,13 @@ async fn risky_fix_is_quarantined_then_reviewed() {
         )
         .await
         .unwrap();
-    assert_eq!(bad.status, RecordStatus::Quarantined);
+    assert_eq!(bad.status, ax_api::RecordStatus::Quarantined);
     let r = w
         .hub
         .review(w.owner, &bad.id, Review::Reject, None)
         .await
         .unwrap();
-    assert_eq!(r.status, RecordStatus::Rejected);
+    assert_eq!(r.status, ax_api::RecordStatus::Rejected);
     let (n, _) = audit::verify(&mut conn).await.unwrap();
     assert_eq!(n, 5);
 }
@@ -1023,7 +1023,7 @@ async fn outcomes_latest_report_wins() {
             )
             .await
             .unwrap();
-        assert_eq!(p.status, RecordStatus::Published);
+        assert_eq!(p.status, ax_api::RecordStatus::Published);
         assert_eq!(p.kind, "outcome");
     }
     let mut conn = w.db.store().acquire().await.unwrap();

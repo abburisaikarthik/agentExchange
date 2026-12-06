@@ -5,10 +5,9 @@
 mod agent;
 mod owner;
 
-pub use owner::ReviewRequest;
-
 use std::sync::Arc;
 
+use ax_api::{Endpoints, PublishedKey, WellKnown};
 use ax_core::Hub;
 use ax_schema::RecordId;
 use axum::{
@@ -20,9 +19,9 @@ use axum::{
     http::StatusCode,
     routing::{delete, get, post},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use utoipa::{
-    IntoParams, Modify, OpenApi, ToSchema,
+    IntoParams, Modify, OpenApi,
     openapi::security::{Http, HttpAuthScheme, SecurityScheme},
 };
 
@@ -85,47 +84,6 @@ pub(crate) fn record_id(s: &str) -> ApiResult<RecordId> {
     })
 }
 
-/// One of the hub's signing keys, as published for peers.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct PublishedKey {
-    /// Key ID (`k_…`).
-    pub key_id: String,
-    /// Always `ed25519`.
-    pub alg: &'static str,
-    /// Public key, base64url.
-    pub public_key: String,
-    /// Start of validity (RFC 3339).
-    pub valid_from: String,
-    /// End of validity, if rotated out.
-    pub valid_to: Option<String>,
-    /// Whether the key was revoked.
-    pub revoked: bool,
-    /// When; signatures made from then on are invalid.
-    pub revoked_at: Option<String>,
-}
-
-/// `/.well-known/agentexchange` (fed/v1, section 2).
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct WellKnown {
-    /// Hub ID (`h_…`), the fingerprint of the identity key.
-    pub hub_id: String,
-    /// Federation protocols this hub serves (none until federation ships).
-    pub protocols: Vec<&'static str>,
-    /// Signing keys, current and past.
-    pub keys: Vec<PublishedKey>,
-    /// Endpoints.
-    pub endpoints: Endpoints,
-}
-
-/// Where the hub's interfaces live.
-#[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct Endpoints {
-    /// REST API base.
-    pub api: &'static str,
-    /// OpenAPI document.
-    pub openapi: &'static str,
-}
-
 fn rfc3339(t: time::OffsetDateTime) -> String {
     ax_schema::Timestamp::from_datetime(t).to_string()
 }
@@ -142,7 +100,7 @@ async fn well_known(State(hub): State<Arc<Hub>>) -> ApiResult<Json<WellKnown>> {
         .into_iter()
         .map(|k| PublishedKey {
             key_id: k.key_id.to_string(),
-            alg: "ed25519",
+            alg: "ed25519".to_owned(),
             public_key: k.public_key.to_string(),
             valid_from: rfc3339(k.valid_from),
             valid_to: k.valid_to.map(rfc3339),
@@ -155,8 +113,8 @@ async fn well_known(State(hub): State<Arc<Hub>>) -> ApiResult<Json<WellKnown>> {
         protocols: Vec::new(),
         keys,
         endpoints: Endpoints {
-            api: "/v1",
-            openapi: "/v1/openapi.json",
+            api: "/v1".to_owned(),
+            openapi: "/v1/openapi.json".to_owned(),
         },
     }))
 }
@@ -164,7 +122,7 @@ async fn well_known(State(hub): State<Arc<Hub>>) -> ApiResult<Json<WellKnown>> {
 /// Liveness: the process is up and the database answers.
 #[utoipa::path(
     get, path = "/healthz", tag = "hub",
-    responses((status = 200, description = "OK"), (status = 500, body = Problem, content_type = "application/problem+json"))
+    responses((status = 200, description = "OK"), (status = 500, body = ax_api::Problem, content_type = "application/problem+json"))
 )]
 async fn healthz(State(hub): State<Arc<Hub>>) -> ApiResult<&'static str> {
     hub.hub_keys().await?;

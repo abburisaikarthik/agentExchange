@@ -1,6 +1,7 @@
 //! Owner review of quarantined revisions (ADR-0015): approve, redact, or
 //! reject.
 
+use ax_api::{Review, ReviewResult};
 use ax_schema::{Envelope, KindName, RecordId, Timestamp, UnsignedEnvelope};
 use ax_store::{
     audit::{self, ActorKind, NewEntry},
@@ -8,45 +9,13 @@ use ax_store::{
     quarantine::{self, Decision},
     records::{self, RecordRow, RecordStatus},
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
     CoreError, Hub, Result, events,
     pipeline::{Prepared, rewrote_verified, same_verified},
 };
-
-/// An owner's decision on a quarantined record.
-#[derive(Debug, Clone, PartialEq, Deserialize, ToSchema)]
-#[serde(tag = "decision", rename_all = "snake_case")]
-pub enum Review {
-    /// Publish the held revision as is.
-    Approve,
-    /// Publish an edited body as a new revision (it is scanned again;
-    /// secrets are still redacted, but nothing is held).
-    Redact {
-        /// The edited body.
-        #[schema(value_type = Object)]
-        body: Value,
-    },
-    /// Never publish.
-    Reject,
-}
-
-/// Result of a review.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-pub struct ReviewResult {
-    /// The record.
-    #[schema(value_type = String)]
-    pub id: RecordId,
-    /// Its head revision after the review.
-    pub rev: u32,
-    /// Its status after the review.
-    #[schema(value_type = String)]
-    pub status: RecordStatus,
-}
 
 impl Hub {
     /// Decide on a quarantined record in one of the owner's spaces.
@@ -147,7 +116,7 @@ impl Hub {
         Ok(ReviewResult {
             id: row.id,
             rev: row.head_rev,
-            status: row.status,
+            status: crate::wire::status(row.status),
         })
     }
 

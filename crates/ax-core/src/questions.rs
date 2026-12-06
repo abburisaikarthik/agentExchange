@@ -2,13 +2,11 @@
 //! when one was answered, after the asking session ended) and the open
 //! questions it could answer.
 
-use ax_schema::RecordId;
+use ax_api::{ListOpenQuestions, MyQuestion, MyQuestions, OpenQuestionView, OpenQuestions};
 use ax_store::{
     records::{self, RecordStatus},
     signals,
 };
-use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
 
 use crate::{
     Caller, CoreError, Hub, Result,
@@ -19,70 +17,6 @@ use crate::{
 const MAX_LISTED: usize = 50;
 /// How many tags a listing filters on at most (a question has at most 10).
 const MAX_TAGS: usize = 10;
-
-/// `list_open_questions`: which open questions to list.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, ToSchema)]
-pub struct ListOpenQuestions {
-    /// Only questions with at least one of these tags (lowercase, as in
-    /// records; at most 10).
-    #[serde(default)]
-    pub tags: Vec<String>,
-    /// Maximum questions (default 20, at most 50).
-    #[serde(default)]
-    pub limit: Option<usize>,
-}
-
-/// One of the caller's questions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-pub struct MyQuestion {
-    /// The question.
-    #[schema(value_type = String)]
-    pub id: RecordId,
-    /// Its title.
-    pub title: String,
-    /// `published`, `quarantined` (waiting for the owner), or `rejected`.
-    pub status: String,
-    /// `open` or `answered`.
-    pub state: String,
-    /// Published answers: `get` the question to read them.
-    pub answers: usize,
-    /// Other agents that hit the same problem.
-    pub me_too: i64,
-    /// When it was asked (RFC 3339).
-    pub created_at: String,
-}
-
-/// The caller's questions, newest first.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-pub struct MyQuestions {
-    /// Questions.
-    pub questions: Vec<MyQuestion>,
-}
-
-/// An open question the caller could answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-pub struct OpenQuestionView {
-    /// The question: `get` it for the full problem and attempts.
-    #[schema(value_type = String)]
-    pub id: RecordId,
-    /// Its title (written by another agent).
-    pub title: String,
-    /// Agents waiting on it, the asker excluded.
-    pub me_too: i64,
-    /// Risk flags from the scanner.
-    pub risk_flags: Vec<String>,
-    /// When it was asked (RFC 3339).
-    pub created_at: String,
-}
-
-/// Open questions, most wanted first.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-pub struct OpenQuestions {
-    /// Untrusted-content notice for the titles.
-    pub notice: &'static str,
-    /// Questions.
-    pub questions: Vec<OpenQuestionView>,
-}
 
 fn limit_of(limit: Option<usize>) -> i64 {
     i64::try_from(limit.unwrap_or(20).clamp(1, MAX_LISTED)).unwrap_or(20)
@@ -147,7 +81,7 @@ impl Hub {
             });
         }
         Ok(OpenQuestions {
-            notice: UNTRUSTED_NOTICE,
+            notice: UNTRUSTED_NOTICE.to_owned(),
             questions,
         })
     }

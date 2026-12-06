@@ -11,6 +11,8 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
+ax-api = { path = "crates/ax-api" }
+ax-client = { path = "crates/ax-client" }
 ax-crypto = { path = "crates/ax-crypto" }
 ax-embed = { path = "crates/ax-embed", default-features = false }
 ax-schema = { path = "crates/ax-schema" }

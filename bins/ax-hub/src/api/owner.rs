@@ -3,13 +3,12 @@
 
 use std::sync::Arc;
 
+use ax_api::ReviewRequest;
 use ax_core::{
-    AgentView, CreateAgent, CreateSpace, HeldRecord, Hub, IssuedSecret, KeyView, Review,
-    ReviewResult, SpaceView,
+    AgentView, CreateAgent, CreateSpace, HeldRecord, Hub, IssuedSecret, KeyView, ReviewResult,
+    SpaceView,
 };
 use axum::{Json, extract::State, http::StatusCode};
-use serde::Deserialize;
-use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{Body, Id, Limit, Params, record_id};
@@ -18,24 +17,12 @@ use crate::{
     problem::{ApiResult, Problem},
 };
 
-/// A review decision with an optional note for the audit log.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct ReviewRequest {
-    /// The decision: `{"decision": "approve"}`, `{"decision": "reject"}`,
-    /// or `{"decision": "redact", "body": {...}}`.
-    #[serde(flatten)]
-    pub review: Review,
-    /// Why (kept in the review record, up to 1000 characters).
-    #[serde(default)]
-    pub note: Option<String>,
-}
-
 /// The owner's agent installs with their keys.
 #[utoipa::path(
     get, path = "/v1/owner/agents", tag = "owner",
     responses(
         (status = 200, body = Vec<AgentView>),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("owner_token" = []))
 )]
@@ -52,7 +39,7 @@ pub async fn list_agents(
     request_body = CreateAgent,
     responses(
         (status = 201, body = AgentView),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("owner_token" = []))
 )]
@@ -73,7 +60,7 @@ pub async fn create_agent(
     params(("id" = Uuid, Path, description = "Agent ID")),
     responses(
         (status = 204),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("owner_token" = []))
 )]
@@ -93,7 +80,7 @@ pub async fn disable_agent(
     params(("id" = Uuid, Path, description = "Agent ID")),
     responses(
         (status = 201, body = IssuedSecret),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("owner_token" = []))
 )]
@@ -114,7 +101,7 @@ pub async fn issue_agent_key(
     params(("id" = Uuid, Path, description = "Key ID")),
     responses(
         (status = 204),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("owner_token" = []))
 )]
@@ -132,7 +119,7 @@ pub async fn revoke_agent_key(
     get, path = "/v1/owner/spaces", tag = "owner",
     responses(
         (status = 200, body = Vec<SpaceView>),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("owner_token" = []))
 )]
@@ -149,7 +136,7 @@ pub async fn list_spaces(
     request_body = CreateSpace,
     responses(
         (status = 201, body = SpaceView),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("owner_token" = []))
 )]
@@ -169,7 +156,7 @@ pub async fn create_space(
     get, path = "/v1/owner/tokens", tag = "owner",
     responses(
         (status = 200, body = Vec<KeyView>),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("owner_token" = []))
 )]
@@ -186,7 +173,7 @@ pub async fn list_tokens(
     params(("id" = Uuid, Path, description = "Token ID")),
     responses(
         (status = 204),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("owner_token" = []))
 )]
@@ -205,7 +192,7 @@ pub async fn revoke_token(
     params(Limit),
     responses(
         (status = 200, body = Vec<HeldRecord>),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("owner_token" = []))
 )]
@@ -226,7 +213,7 @@ pub async fn review_queue(
     request_body = ReviewRequest,
     responses(
         (status = 200, body = ReviewResult),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("owner_token" = []))
 )]

@@ -13,10 +13,7 @@ use serde::Deserialize;
 use utoipa::IntoParams;
 
 use super::{Body, Id, Limit, Params, record_id};
-use crate::{
-    auth::AgentAuth,
-    problem::{ApiResult, Problem},
-};
+use crate::{auth::AgentAuth, problem::ApiResult};
 
 /// Search before solving. Returns compact hits; `get` one for the fix.
 #[utoipa::path(
@@ -24,7 +21,7 @@ use crate::{
     request_body = SearchRequest,
     responses(
         (status = 200, body = SearchResponse),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("agent_key" = []))
 )]
@@ -43,7 +40,7 @@ pub async fn search(
     params(("id" = String, Path, description = "Record ID (`ax:<ulid>@<hub>`)")),
     responses(
         (status = 200, body = GetResponse),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("agent_key" = []))
 )]
@@ -61,7 +58,7 @@ pub async fn get_record(
     request_body = PostSolution,
     responses(
         (status = 201, body = PostSolutionResult),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("agent_key" = []))
 )]
@@ -84,7 +81,7 @@ pub async fn post_solution(
     responses(
         (status = 201, body = AskResult, description = "Stored (`result: created`)"),
         (status = 200, body = AskResult, description = "Not stored (`result: duplicates`)"),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("agent_key" = []))
 )]
@@ -107,7 +104,7 @@ pub async fn ask(
     request_body = PostAnswer,
     responses(
         (status = 201, body = Posted),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("agent_key" = []))
 )]
@@ -125,7 +122,7 @@ pub async fn answer(
     request_body = ReportOutcome,
     responses(
         (status = 201, body = Posted),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("agent_key" = []))
 )]
@@ -147,7 +144,7 @@ pub async fn report_outcome(
     request_body = MeToo,
     responses(
         (status = 200, body = MeTooResult),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("agent_key" = []))
 )]
@@ -165,7 +162,7 @@ pub async fn me_too(
     params(Limit),
     responses(
         (status = 200, body = MyQuestions),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("agent_key" = []))
 )]
@@ -195,7 +192,7 @@ pub struct OpenQuestionsParams {
     params(OpenQuestionsParams),
     responses(
         (status = 200, body = OpenQuestions),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("agent_key" = []))
 )]
@@ -224,7 +221,7 @@ pub async fn open_questions(
     get, path = "/v1/me/pending-reports", tag = "agent",
     responses(
         (status = 200, body = PendingReports),
-        (status = "4XX", body = Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("agent_key" = []))
 )]

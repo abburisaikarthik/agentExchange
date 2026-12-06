@@ -153,6 +153,19 @@ name = "ax"
 version = "0.0.0"
 
 [[package]]
+name = "ax-api"
+version = "0.0.0"
+dependencies = [
+ "ax-scan",
+ "ax-schema",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "utoipa",
+ "uuid",
+]
+
+[[package]]
 name = "ax-client"
 version = "0.0.0"
 
@@ -160,6 +173,7 @@ version = "0.0.0"
 name = "ax-core"
 version = "0.0.0"
 dependencies = [
+ "ax-api",
  "ax-crypto",
  "ax-embed",
  "ax-scan",
@@ -207,6 +221,7 @@ dependencies = [
 name = "ax-eval"
 version = "0.0.0"
 dependencies = [
+ "ax-api",
  "ax-core",
  "ax-crypto",
  "ax-embed",
@@ -225,6 +240,7 @@ version = "0.0.0"
 name = "ax-hub"
 version = "0.0.0"
 dependencies = [
+ "ax-api",
  "ax-core",
  "ax-crypto",
  "ax-embed",
