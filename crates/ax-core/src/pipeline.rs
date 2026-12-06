@@ -92,7 +92,7 @@ pub(crate) struct Author<'a> {
     pub context: &'a RequestContext,
 }
 
-fn sig_rows(body: &Value, fields: &[String]) -> Vec<SigKeyRow> {
+pub(crate) fn sig_rows(body: &Value, fields: &[String]) -> Vec<SigKeyRow> {
     let text: Vec<&str> = fields
         .iter()
         .flat_map(|f| select_strings(body, f))

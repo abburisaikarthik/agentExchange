@@ -1,0 +1,1131 @@
+//! Export and import of one space as signed JSONL (`fed/v1` section 8,
+//! ADR-0023).
+//!
+//! An export carries the exporting hub's signed revisions as they are
+//! stored. An import trusts none of the exporter's judgement: it verifies
+//! each revision against the exporter's identity key, validates the body
+//! against its kind's schema, re-scans it with this hub's scanner, and holds
+//! anything flagged for the owner's review (ADR-0015, ADR-0018). Bodies are
+//! stored exactly as signed, so a body this hub's scanner would rewrite
+//! (a secret, personal data, hidden Unicode) is held rather than published.
+//!
+//! The verification and store steps ([`TrustedKeys`], [`verify_revision`],
+//! [`Hub::import_revisions`]) don't depend on the file format, so
+//! federation (`ax-fed`) reuses them for revisions that arrive over
+//! `/fed/v1`.
+
+use std::collections::HashMap;
+
+use ax_api::{
+    EXPORT_FORMAT, EXPORT_VERSION, ExportHeader, ImportRejection, ImportSummary, MAX_IMPORT_BYTES,
+    MAX_IMPORT_LINE, MAX_IMPORT_REVISIONS, PublishedKey, transfer::MAX_HEADER_KEYS,
+    transfer::MAX_LISTED_REJECTIONS,
+};
+use ax_crypto::{ContentHash, HubId, KeyId, PublicKey};
+use ax_scan::Verdict;
+use ax_schema::{Envelope, EnvelopeError, KindName, RecordId, Timestamp};
+use ax_store::{
+    StoreError, Tx,
+    audit::{self, ActorKind, NewEntry},
+    identity::{self, HubKey, Space},
+    outbox::{self, NewEvent},
+    quarantine,
+    records::{self, RecordRow, RecordStatus, StoredRevision},
+    sqlx::PgConnection,
+};
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::{CoreError, Hub, OwnerCaller, Result, events, pipeline::Prepared};
+
+/// Revisions read per export page.
+const EXPORT_PAGE: i64 = 500;
+
+/// A hub key as `/.well-known/agentexchange` and export headers publish it.
+#[must_use]
+pub fn published_key(k: &HubKey) -> PublishedKey {
+    let at = |t: OffsetDateTime| Timestamp::from_datetime(t).to_string();
+    PublishedKey {
+        key_id: k.key_id.to_string(),
+        alg: ax_schema::SIGNATURE_ALG.to_owned(),
+        public_key: k.public_key.to_string(),
+        valid_from: at(k.valid_from),
+        valid_to: k.valid_to.map(at),
+        revoked: k.revoked_at.is_some(),
+        revoked_at: k.revoked_at.map(at),
+    }
+}
+
+/// A space export: its header line, then its revisions, all read from one
+/// database snapshot.
+pub struct Export {
+    /// The first line of the file.
+    pub header: ExportHeader,
+    /// The revisions, page by page.
+    pub revisions: ExportCursor,
+}
+
+impl std::fmt::Debug for Export {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Export")
+            .field("header", &self.header)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Reads an export's revisions in commit order inside a read-only,
+/// repeatable-read transaction, so the file is one consistent snapshot
+/// however long the download takes.
+pub struct ExportCursor {
+    tx: Option<Tx>,
+    space: Uuid,
+    origin: String,
+    after: i64,
+}
+
+impl ExportCursor {
+    /// The next page of signed envelopes, or `None` once all were read
+    /// (the snapshot then ends).
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub async fn next_page(&mut self) -> Result<Option<Vec<Value>>> {
+        let Some(tx) = self.tx.as_mut() else {
+            return Ok(None);
+        };
+        let page =
+            records::export_page(tx, self.space, &self.origin, self.after, EXPORT_PAGE).await?;
+        let Some(last) = page.last() else {
+            if let Some(tx) = self.tx.take() {
+                tx.commit().await?;
+            }
+            return Ok(None);
+        };
+        self.after = last.seq;
+        Ok(Some(page.into_iter().map(|r| r.envelope).collect()))
+    }
+}
+
+/// The keys an import accepts signatures from, all of one origin hub.
+#[derive(Debug, Clone)]
+pub struct TrustedKeys {
+    origin: HubId,
+    keys: Vec<HubKey>,
+    /// Keys the source listed but that can't be trusted from it alone.
+    untrusted: Vec<KeyId>,
+}
+
+impl TrustedKeys {
+    /// This hub's own keys, from its key table: for re-importing its own
+    /// export.
+    #[must_use]
+    pub fn local(origin: HubId, keys: Vec<HubKey>) -> Self {
+        Self {
+            origin,
+            keys,
+            untrusted: Vec::new(),
+        }
+    }
+
+    /// The keys an export header vouches for. The hub ID must be the
+    /// fingerprint of one of the listed keys, the identity key, and only
+    /// that key is trusted: nothing in a file can vouch for the hub's other
+    /// (rotated) keys, so anyone could list their own key beside a real
+    /// hub's identity key. Pinned peer keys arrive with federation (M6).
+    ///
+    /// # Errors
+    /// [`CoreError::BadRequest`] for an unsupported header, a hub ID that is
+    /// no key's fingerprint, or a malformed key.
+    pub fn from_header(header: &ExportHeader) -> Result<Self> {
+        let bad = |m: String| CoreError::BadRequest(m);
+        if header.format != EXPORT_FORMAT {
+            return Err(bad("line 1 is not an agentExchange export header".into()));
+        }
+        if header.version != EXPORT_VERSION {
+            return Err(bad(format!(
+                "export format version {} is not supported (this hub reads version {EXPORT_VERSION})",
+                header.version
+            )));
+        }
+        let origin: HubId = header
+            .hub_id
+            .parse()
+            .map_err(|_| bad("the header's hub_id is not a hub ID (h_…)".into()))?;
+        if header.keys.len() > MAX_HEADER_KEYS {
+            return Err(bad(format!(
+                "the header lists more than {MAX_HEADER_KEYS} keys"
+            )));
+        }
+        let mut identity = None;
+        let mut untrusted = Vec::new();
+        for k in &header.keys {
+            let key = header_key(k).map_err(bad)?;
+            if key.public_key.hub_id() == origin {
+                identity = Some(key);
+            } else {
+                untrusted.push(key.key_id);
+            }
+        }
+        let identity = identity.ok_or_else(|| {
+            bad(format!(
+                "the header's hub_id {origin} is not the fingerprint of any key it lists"
+            ))
+        })?;
+        Ok(Self {
+            origin,
+            keys: vec![identity],
+            untrusted,
+        })
+    }
+
+    /// The origin hub.
+    #[must_use]
+    pub const fn origin(&self) -> &HubId {
+        &self.origin
+    }
+
+    fn key_for(&self, id: &KeyId, at: Timestamp) -> Option<PublicKey> {
+        self.keys
+            .iter()
+            .find(|k| &k.key_id == id && k.valid_at(at))
+            .map(|k| k.public_key)
+    }
+}
+
+/// Parse a published key, checking that its ID is its fingerprint.
+fn header_key(k: &PublishedKey) -> std::result::Result<HubKey, String> {
+    let public_key: PublicKey = k
+        .public_key
+        .parse()
+        .map_err(|_| format!("key {:?} has a malformed public key", k.key_id))?;
+    let key_id = public_key.key_id();
+    if k.key_id != key_id.to_string() {
+        return Err(format!(
+            "key {:?} is not the fingerprint of its public key",
+            k.key_id
+        ));
+    }
+    if k.alg != ax_schema::SIGNATURE_ALG {
+        return Err(format!(
+            "key {key_id} uses unsupported algorithm {:?}",
+            k.alg
+        ));
+    }
+    let time = |s: &str| {
+        s.parse::<Timestamp>()
+            .map(|t| t.as_datetime())
+            .map_err(|_| format!("key {key_id} has a malformed time {s:?}"))
+    };
+    let valid_from = time(&k.valid_from)?;
+    let valid_to = k.valid_to.as_deref().map(time).transpose()?;
+    // Revoked without a time: no signature by it is trusted.
+    let revoked_at = match (&k.revoked_at, k.revoked) {
+        (Some(t), _) => Some(time(t)?),
+        (None, true) => Some(valid_from),
+        (None, false) => None,
+    };
+    Ok(HubKey {
+        key_id,
+        public_key,
+        identity: true,
+        valid_from,
+        valid_to,
+        revoked_at,
+    })
+}
+
+/// A revision received from another hub (or this hub's own export) whose
+/// signature verified.
+#[derive(Debug, Clone)]
+pub struct Incoming {
+    /// Where it came from: a line number in a file, or a position in a
+    /// batch.
+    pub line: usize,
+    /// The envelope exactly as received; this is what gets stored.
+    pub raw: Value,
+    /// The parsed envelope.
+    pub envelope: Envelope,
+}
+
+/// Why one revision was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// Stable code (see [`ImportRejection::code`]).
+    pub code: &'static str,
+    /// What was wrong.
+    pub reason: String,
+}
+
+impl Refusal {
+    fn new(code: &'static str, reason: impl Into<String>) -> Self {
+        Self {
+            code,
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Verify one received envelope: its content hash, its signature by one of
+/// `keys`, and that it belongs to their origin hub.
+///
+/// # Errors
+/// The refusal, with its code.
+pub fn verify_revision(raw: &Value, keys: &TrustedKeys) -> std::result::Result<Envelope, Refusal> {
+    let envelope = Envelope::verify_json(raw, |id, at| keys.key_for(id, at)).map_err(|e| match e {
+        EnvelopeError::HashMismatch => Refusal::new(
+            "hash_mismatch",
+            "the content hash does not match the content: the revision was altered",
+        ),
+        EnvelopeError::BadSignature => Refusal::new(
+            "bad_signature",
+            format!("the signature does not verify against {}'s key", keys.origin),
+        ),
+        EnvelopeError::UnsupportedAlg(alg) => Refusal::new(
+            "bad_signature",
+            format!("unsupported signature algorithm {alg:?}"),
+        ),
+        EnvelopeError::UnknownKey(key) => {
+            let reason = if keys.untrusted.iter().any(|k| k.as_str() == key) {
+                format!(
+                    "signed by {key}, which is not {}'s identity key; an export file can only vouch for the identity key",
+                    keys.origin
+                )
+            } else {
+                format!("signed by {key}, which is not a valid key of {} at the revision's time", keys.origin)
+            };
+            Refusal::new("unknown_key", reason)
+        }
+        EnvelopeError::OriginMismatch { id, origin } => Refusal::new(
+            "wrong_origin",
+            format!("record {id} does not belong to its stated origin {origin}"),
+        ),
+        e => Refusal::new("malformed", e.to_string()),
+    })?;
+    if envelope.unsigned.origin != keys.origin {
+        return Err(Refusal::new(
+            "wrong_origin",
+            format!(
+                "a record of hub {} in a source from hub {}; only a hub's own records are accepted from it",
+                envelope.unsigned.origin, keys.origin
+            ),
+        ));
+    }
+    Ok(envelope)
+}
+
+/// Running totals of an import.
+#[derive(Debug)]
+struct Tally {
+    summary: ImportSummary,
+}
+
+impl Tally {
+    fn new(hub_id: &HubId, space: &str) -> Self {
+        Self {
+            summary: ImportSummary {
+                hub_id: hub_id.to_string(),
+                space: space.to_owned(),
+                imported: 0,
+                held: 0,
+                skipped: 0,
+                rejected: 0,
+                rejections: Vec::new(),
+                held_records: Vec::new(),
+            },
+        }
+    }
+
+    fn reject(&mut self, line: usize, id: Option<RecordId>, rev: Option<u32>, why: Refusal) {
+        self.summary.rejected += 1;
+        if self.summary.rejections.len() < MAX_LISTED_REJECTIONS {
+            self.summary.rejections.push(ImportRejection {
+                line,
+                id,
+                rev,
+                code: why.code.to_owned(),
+                reason: why.reason,
+            });
+        }
+    }
+
+    fn reject_incoming(&mut self, inc: &Incoming, why: Refusal) {
+        let u = &inc.envelope.unsigned;
+        self.reject(inc.line, Some(u.id.clone()), Some(u.rev), why);
+    }
+}
+
+/// The record ID and revision a line names, best effort (for rejections of
+/// lines that failed verification).
+fn named(raw: &Value) -> (Option<RecordId>, Option<u32>) {
+    let id = raw
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse().ok());
+    let rev = raw
+        .get("rev")
+        .and_then(Value::as_u64)
+        .and_then(|r| u32::try_from(r).ok());
+    (id, rev)
+}
+
+/// The non-empty lines of a file, numbered from 1, after the size checks.
+fn lines(file: &[u8]) -> Result<Vec<(usize, &[u8])>> {
+    if file.len() > MAX_IMPORT_BYTES {
+        return Err(CoreError::TooLarge(format!(
+            "the file is larger than {} MiB",
+            MAX_IMPORT_BYTES >> 20
+        )));
+    }
+    let mut out = Vec::new();
+    for (i, line) in file.split(|b| *b == b'\n').enumerate() {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.len() > MAX_IMPORT_LINE {
+            return Err(CoreError::TooLarge(format!(
+                "line {} is longer than {} KiB",
+                i + 1,
+                MAX_IMPORT_LINE >> 10
+            )));
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        out.push((i + 1, line));
+        if out.len() > MAX_IMPORT_REVISIONS + 1 {
+            return Err(CoreError::TooLarge(format!(
+                "the file holds more than {MAX_IMPORT_REVISIONS} revisions"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// One record's revisions from a source, in revision order.
+struct Group {
+    id: RecordId,
+    revs: Vec<Incoming>,
+}
+
+/// Group verified revisions by record, in order of each record's first
+/// appearance (an origin's commit order puts parents first), each sorted
+/// by revision. A repeated revision with the same content is skipped; one
+/// with different content conflicts with the first.
+fn group(incoming: Vec<Incoming>, tally: &mut Tally) -> Vec<Group> {
+    let mut index: HashMap<RecordId, usize> = HashMap::new();
+    let mut groups: Vec<Group> = Vec::new();
+    for inc in incoming {
+        let id = inc.envelope.unsigned.id.clone();
+        let at = *index.entry(id.clone()).or_insert_with(|| {
+            groups.push(Group {
+                id,
+                revs: Vec::new(),
+            });
+            groups.len() - 1
+        });
+        groups[at].revs.push(inc);
+    }
+    for g in &mut groups {
+        g.revs.sort_by_key(|r| r.envelope.unsigned.rev);
+        let mut kept: Vec<Incoming> = Vec::with_capacity(g.revs.len());
+        for inc in g.revs.drain(..) {
+            match kept.last() {
+                Some(prev) if prev.envelope.unsigned.rev == inc.envelope.unsigned.rev => {
+                    if prev.envelope.content_hash == inc.envelope.content_hash {
+                        tally.summary.skipped += 1;
+                    } else {
+                        let why = Refusal::new(
+                            "conflict",
+                            format!(
+                                "line {} has a different revision {} of this record",
+                                prev.line, inc.envelope.unsigned.rev
+                            ),
+                        );
+                        tally.reject_incoming(&inc, why);
+                    }
+                }
+                _ => kept.push(inc),
+            }
+        }
+        g.revs = kept;
+    }
+    groups
+}
+
+/// What became of one stored revision.
+struct Stored {
+    row: RecordRow,
+    prepared: Prepared,
+}
+
+impl Hub {
+    /// This hub's signing keys as published.
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub async fn published_keys(&self) -> Result<Vec<PublishedKey>> {
+        Ok(self.hub_keys().await?.iter().map(published_key).collect())
+    }
+
+    /// Export one of the owner's spaces: the records this hub created
+    /// there, as signed revisions. Published records bring every revision,
+    /// deleted ones only their tombstone, held and rejected ones nothing.
+    ///
+    /// # Errors
+    /// [`CoreError::NotFound`] if the owner has no such space; storage
+    /// errors.
+    pub async fn export_space(&self, owner: &OwnerCaller, space: &str) -> Result<Export> {
+        let mut tx = self.store.begin().await?;
+        let space = identity::space_by_name(&mut tx, owner.owner.id, space).await?;
+        audit::append(
+            &mut tx,
+            NewEntry {
+                actor_kind: ActorKind::Owner,
+                actor_id: &owner.owner.id.to_string(),
+                action: events::audit::SPACE_EXPORTED,
+                target: Some(&space.id.to_string()),
+                detail: &json!({ "name": space.name }),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+
+        let mut snapshot = self.store.begin().await?;
+        ax_store::sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *snapshot)
+            .await?;
+        let keys = identity::hub_keys(&mut snapshot).await?;
+        Ok(Export {
+            header: ExportHeader {
+                format: EXPORT_FORMAT.to_owned(),
+                version: EXPORT_VERSION,
+                hub_id: self.identity.to_string(),
+                space: space.name,
+                exported_at: Timestamp::now().to_string(),
+                keys: keys.iter().map(published_key).collect(),
+            },
+            revisions: ExportCursor {
+                tx: Some(snapshot),
+                space: space.id,
+                origin: self.identity.to_string(),
+                after: 0,
+            },
+        })
+    }
+
+    /// Import an export file into one of the owner's spaces (by default the
+    /// space the header names). Each revision is verified, validated, and
+    /// re-scanned; flagged ones are held for review. Re-importing a file
+    /// changes nothing.
+    ///
+    /// # Errors
+    /// [`CoreError::TooLarge`] for a file past the size, line, or revision
+    /// limits; [`CoreError::BadRequest`] for a missing or untrustworthy
+    /// header; [`CoreError::NotFound`] if the owner has no such space.
+    /// Refusals of single revisions are listed in the summary instead.
+    pub async fn import_file(
+        &self,
+        owner: &OwnerCaller,
+        space: Option<&str>,
+        file: &[u8],
+    ) -> Result<ImportSummary> {
+        let lines = lines(file)?;
+        let Some(((_, header), body)) = lines.split_first() else {
+            return Err(CoreError::BadRequest("the file is empty".into()));
+        };
+        let header: ExportHeader = serde_json::from_slice(header)
+            .map_err(|e| CoreError::BadRequest(format!("line 1 is not an export header: {e}")))?;
+        let mut keys = TrustedKeys::from_header(&header)?;
+        if keys.origin == self.identity {
+            // This hub's own export: trust its key table, not the file.
+            keys = TrustedKeys::local(self.identity.clone(), self.hub_keys().await?);
+        }
+        let name = space.unwrap_or(&header.space);
+        let target = {
+            let mut conn = self.store.acquire().await?;
+            identity::space_by_name(&mut conn, owner.owner.id, name)
+                .await
+                .map_err(|e| match e {
+                    StoreError::NotFound(_) => CoreError::NotFound(format!(
+                        "space {name}: create it first, or import into another space"
+                    )),
+                    e => e.into(),
+                })?
+        };
+        let mut tally = Tally::new(&keys.origin, &target.name);
+        let mut incoming = Vec::with_capacity(body.len());
+        for &(line, text) in body {
+            let raw: Value = match serde_json::from_slice(text) {
+                Ok(raw) => raw,
+                Err(e) => {
+                    tally.reject(
+                        line,
+                        None,
+                        None,
+                        Refusal::new("malformed", format!("not JSON: {e}")),
+                    );
+                    continue;
+                }
+            };
+            match verify_revision(&raw, &keys) {
+                Ok(envelope) => incoming.push(Incoming {
+                    line,
+                    raw,
+                    envelope,
+                }),
+                Err(why) => {
+                    let (id, rev) = named(&raw);
+                    tally.reject(line, id, rev, why);
+                }
+            }
+        }
+        self.import_into(owner, &target, incoming, &mut tally)
+            .await?;
+
+        let s = &tally.summary;
+        let mut tx = self.store.begin().await?;
+        audit::append(
+            &mut tx,
+            NewEntry {
+                actor_kind: ActorKind::Owner,
+                actor_id: &owner.owner.id.to_string(),
+                action: events::audit::IMPORT_COMPLETED,
+                target: Some(&target.id.to_string()),
+                detail: &json!({
+                    "origin": s.hub_id,
+                    "space": target.name,
+                    "file": ContentHash::of_bytes(file).to_string(),
+                    "bytes": file.len(),
+                    "imported": s.imported,
+                    "held": s.held,
+                    "skipped": s.skipped,
+                    "rejected": s.rejected,
+                }),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(tally.summary)
+    }
+
+    /// Store revisions that already passed [`verify_revision`] against one
+    /// origin's keys, into one of the owner's spaces. Each record commits on
+    /// its own, so a long import doesn't hold up other writers; a failed
+    /// import can simply be repeated.
+    ///
+    /// # Errors
+    /// Storage errors. Refusals of single revisions are in the summary.
+    pub async fn import_revisions(
+        &self,
+        owner: &OwnerCaller,
+        space: &Space,
+        origin: &HubId,
+        incoming: Vec<Incoming>,
+    ) -> Result<ImportSummary> {
+        let mut tally = Tally::new(origin, &space.name);
+        self.import_into(owner, space, incoming, &mut tally).await?;
+        Ok(tally.summary)
+    }
+
+    async fn import_into(
+        &self,
+        owner: &OwnerCaller,
+        space: &Space,
+        incoming: Vec<Incoming>,
+        tally: &mut Tally,
+    ) -> Result<()> {
+        if !owner.spaces.contains(&space.id) {
+            return Err(CoreError::NotFound(format!("space {}", space.name)));
+        }
+        let readable = {
+            let mut conn = self.store.acquire().await?;
+            identity::readable_spaces(&mut conn, owner.owner.id).await?
+        };
+        let mut indexed = false;
+        for g in group(incoming, tally) {
+            indexed |= self
+                .import_record(owner, space, &readable, g, tally)
+                .await?;
+        }
+        if indexed {
+            self.signal_indexer();
+        }
+        Ok(())
+    }
+
+    /// Import one record's revisions in one transaction. Returns whether
+    /// anything was published (so search needs indexing).
+    async fn import_record(
+        &self,
+        owner: &OwnerCaller,
+        space: &Space,
+        readable: &[Uuid],
+        g: Group,
+        tally: &mut Tally,
+    ) -> Result<bool> {
+        let mut tx = self.store.begin().await?;
+        let existing = match records::get_for_update(&mut tx, &g.id).await {
+            Ok(row) => Some(row),
+            Err(StoreError::NotFound(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        if existing
+            .as_ref()
+            .is_some_and(|row| !owner.spaces.contains(&row.space_id))
+        {
+            for inc in &g.revs {
+                tally.reject_incoming(
+                    inc,
+                    Refusal::new(
+                        "forbidden",
+                        "this record is already on this hub, outside your spaces",
+                    ),
+                );
+            }
+            return Ok(false);
+        }
+        let was = existing.as_ref().map(|r| r.status);
+        let Some((stored, head)) = self
+            .apply_revisions(&mut tx, space, readable, existing, &g, tally)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let published = self
+            .finish_record(&mut tx, owner, was, &stored, head, tally)
+            .await?;
+        tx.commit().await?;
+        Ok(published)
+    }
+
+    /// Store the revisions a record doesn't have yet, in order, skipping
+    /// the ones it has. After a refusal, the record's later revisions are
+    /// refused too. Returns the stored revision numbers and the new head,
+    /// if anything was stored.
+    async fn apply_revisions(
+        &self,
+        conn: &mut PgConnection,
+        space: &Space,
+        readable: &[Uuid],
+        existing: Option<RecordRow>,
+        g: &Group,
+        tally: &mut Tally,
+    ) -> Result<Option<(Vec<u32>, Stored)>> {
+        let local: Vec<StoredRevision> = if existing.is_some() {
+            records::history(&mut *conn, &g.id).await?
+        } else {
+            Vec::new()
+        };
+        let mut row = existing;
+        let mut broken: Option<u32> = None;
+        let mut stored = Vec::new();
+        let mut head: Option<Stored> = None;
+        for inc in &g.revs {
+            let rev = inc.envelope.unsigned.rev;
+            if let Some(at) = broken {
+                let why = format!("follows revision {at}, which was refused");
+                tally.reject_incoming(inc, Refusal::new("out_of_order", why));
+                continue;
+            }
+            if let Some(have) = local.iter().find(|l| l.rev == rev) {
+                if have.content_hash == inc.envelope.content_hash {
+                    tally.summary.skipped += 1;
+                } else {
+                    let why = format!(
+                        "this hub has a different revision {rev} ({}); it is kept",
+                        have.content_hash
+                    );
+                    tally.reject_incoming(inc, Refusal::new("conflict", why));
+                    broken = Some(rev);
+                }
+                continue;
+            }
+            match self
+                .store_revision(&mut *conn, space, readable, row.as_ref(), inc)
+                .await?
+            {
+                Ok(Some(s)) => {
+                    stored.push(rev);
+                    row = Some(s.row.clone());
+                    head = Some(s);
+                }
+                // A tombstone of a record this hub never had.
+                Ok(None) => tally.summary.skipped += 1,
+                Err(why) => {
+                    tally.reject_incoming(inc, why);
+                    broken = Some(rev);
+                }
+            }
+        }
+        Ok(head.map(|h| (stored, h)))
+    }
+
+    /// Make a record's new head take effect: publish it (events, search),
+    /// or hold it for review; then audit the import of its revisions.
+    async fn finish_record(
+        &self,
+        conn: &mut PgConnection,
+        owner: &OwnerCaller,
+        was: Option<RecordStatus>,
+        stored: &[u32],
+        head: Stored,
+        tally: &mut Tally,
+    ) -> Result<bool> {
+        let Stored { row, prepared } = head;
+        let id = row.id.to_string();
+        let rules: Vec<&str> = prepared.findings.iter().map(|f| f.rule.as_str()).collect();
+        let published = row.status == RecordStatus::Published;
+        match row.status {
+            RecordStatus::Published if was == Some(RecordStatus::Published) => {
+                // Already visible: refresh its search documents.
+                self.index_record(&mut *conn, &row, &prepared.body).await?;
+            }
+            RecordStatus::Published => {
+                // Imported records have no local author, so there is no
+                // verify run to credit.
+                self.on_published(&mut *conn, &row, &prepared.body, false)
+                    .await?;
+            }
+            RecordStatus::Quarantined => {
+                quarantine::hold(&mut *conn, &row.id, row.head_rev).await?;
+                let payload = json!({
+                    "id": id,
+                    "rev": row.head_rev,
+                    "kind": row.kind,
+                    "space": row.space_id,
+                    "rules": rules,
+                });
+                outbox::enqueue(
+                    &mut *conn,
+                    NewEvent {
+                        event_type: events::POST_QUARANTINED,
+                        owner_id: owner.owner.id,
+                        record_id: Some(&id),
+                        payload: &payload,
+                    },
+                )
+                .await?;
+                tally.summary.held_records.push(row.id.clone());
+            }
+            RecordStatus::Deleted | RecordStatus::Rejected => {}
+        }
+        if row.status == RecordStatus::Quarantined {
+            tally.summary.held += stored.len();
+        } else {
+            tally.summary.imported += stored.len();
+        }
+        audit::append(
+            conn,
+            NewEntry {
+                actor_kind: ActorKind::Owner,
+                actor_id: &owner.owner.id.to_string(),
+                action: events::audit::RECORD_IMPORTED,
+                target: Some(&id),
+                detail: &json!({
+                    "origin": row.origin,
+                    "kind": row.kind,
+                    "revs": stored,
+                    "status": row.status,
+                    "space": row.space_id,
+                    "rules": rules,
+                }),
+            },
+        )
+        .await?;
+        Ok(published)
+    }
+
+    /// Check and store one new revision. `Ok(None)` means there was nothing
+    /// to store (a tombstone of a record this hub never had).
+    async fn store_revision(
+        &self,
+        conn: &mut PgConnection,
+        space: &Space,
+        readable: &[Uuid],
+        row: Option<&RecordRow>,
+        inc: &Incoming,
+    ) -> Result<std::result::Result<Option<Stored>, Refusal>> {
+        match check_chain(&mut *conn, row, inc).await? {
+            Ok(true) => {}
+            Ok(false) => return Ok(Ok(None)),
+            Err(why) => return Ok(Err(why)),
+        }
+        let mut prepared = match self.scan_signed(inc) {
+            Ok(p) => p,
+            Err(why) => return Ok(Err(why)),
+        };
+        if prepared.status != RecordStatus::Deleted {
+            match self
+                .held_by_parent(&mut *conn, readable, row, &prepared, inc)
+                .await?
+            {
+                Ok(true) => prepared.status = RecordStatus::Quarantined,
+                Ok(false) => {}
+                Err(why) => return Ok(Err(why)),
+            }
+        }
+        let findings = serde_json::to_value(&prepared.findings)
+            .map_err(|e| CoreError::Internal(e.to_string()))?;
+        let stored = match row {
+            None => {
+                records::insert(
+                    &mut *conn,
+                    records::NewRecord {
+                        envelope: &inc.envelope,
+                        raw: &inc.raw,
+                        space_id: space.id,
+                        author_agent_id: None,
+                        status: prepared.status,
+                        risk_flags: &prepared.risk_flags,
+                        findings: &findings,
+                    },
+                )
+                .await?
+            }
+            Some(_) => {
+                records::append(
+                    &mut *conn,
+                    &inc.envelope,
+                    &inc.raw,
+                    &findings,
+                    prepared.status,
+                    &prepared.risk_flags,
+                )
+                .await?
+            }
+        };
+        records::replace_signature_keys(&mut *conn, &stored.id, &prepared.sig_keys).await?;
+        Ok(Ok(Some(Stored {
+            row: stored,
+            prepared,
+        })))
+    }
+
+    /// Validate a signed body against its exact kind version and scan it
+    /// with this hub's scanner. The body stays as signed; anything the
+    /// scanner would rewrite holds it, like anything it quarantines.
+    fn scan_signed(&self, inc: &Incoming) -> std::result::Result<Prepared, Refusal> {
+        let u = &inc.envelope.unsigned;
+        let Some(spec) = self.registry.get(&u.kind, u.kind_version) else {
+            return Err(Refusal::new(
+                "unknown_kind",
+                format!("this hub does not know kind {} v{}", u.kind, u.kind_version),
+            ));
+        };
+        if let Err(issues) = spec.validate(&u.body) {
+            let at: Vec<&str> = issues.iter().map(|i| i.pointer.as_str()).collect();
+            return Err(Refusal::new(
+                "invalid_body",
+                format!("the body fails its schema at {}", at.join(", ")),
+            ));
+        }
+        let config = spec.config();
+        let tombstone = u.kind == KindName::tombstone();
+        // Never trust the exporter's scan.
+        let report = self.scanner.scan(&u.body, &config.command_fields);
+        let rewrites = report.body != u.body || report.findings.iter().any(|f| f.unrewritable);
+        let status = if tombstone {
+            RecordStatus::Deleted
+        } else if report.verdict() == Verdict::Quarantine || rewrites {
+            RecordStatus::Quarantined
+        } else {
+            RecordStatus::Published
+        };
+        let sig_keys = if config.searchable && !tombstone {
+            crate::pipeline::sig_rows(&report.body, &config.signature_fields)
+        } else {
+            Vec::new()
+        };
+        let risk_flags = report.risk_flags().into_iter().map(str::to_owned).collect();
+        Ok(Prepared {
+            kind: u.kind.clone(),
+            kind_version: u.kind_version,
+            body: u.body.clone(),
+            findings: report.findings,
+            status,
+            risk_flags,
+            sig_keys,
+            parent_rule: config.parent.clone(),
+        })
+    }
+
+    /// Check a new record's parent (it must be here, readable by the owner,
+    /// and of the right kind), and say whether the revision must wait for
+    /// review because of it: a child of a held or rejected parent waits,
+    /// and so does a new revision of a record the owner rejected.
+    async fn held_by_parent(
+        &self,
+        conn: &mut PgConnection,
+        readable: &[Uuid],
+        row: Option<&RecordRow>,
+        prepared: &Prepared,
+        inc: &Incoming,
+    ) -> Result<std::result::Result<bool, Refusal>> {
+        let parent = inc.envelope.unsigned.parent.as_ref();
+        let parent_status = if let Some(r) = row {
+            match &r.parent_id {
+                Some(p) => Some(records::get(&mut *conn, p).await?.status),
+                None => None,
+            }
+        } else {
+            match self.check_parent(&mut *conn, prepared, parent).await {
+                Ok(s) => s,
+                Err(CoreError::NotFound(_)) => return Ok(Err(parent_missing(parent))),
+                Err(CoreError::BadRequest(m)) => return Ok(Err(Refusal::new("invalid_body", m))),
+                Err(e) => return Err(e),
+            }
+        };
+        if let Some(p) = parent
+            && row.is_none()
+            && !readable.contains(&records::get(&mut *conn, p).await?.space_id)
+        {
+            return Ok(Err(parent_missing(Some(p))));
+        }
+        Ok(Ok(matches!(
+            parent_status,
+            Some(RecordStatus::Quarantined | RecordStatus::Rejected)
+        ) || row
+            .is_some_and(|r| r.status == RecordStatus::Rejected)))
+    }
+}
+
+/// Check that a revision continues its record's chain here. `Ok(true)`:
+/// store it; `Ok(false)`: nothing to store (a tombstone of a record this
+/// hub never had).
+async fn check_chain(
+    conn: &mut PgConnection,
+    row: Option<&RecordRow>,
+    inc: &Incoming,
+) -> Result<std::result::Result<bool, Refusal>> {
+    let u = &inc.envelope.unsigned;
+    let tombstone = u.kind == KindName::tombstone();
+    let Some(r) = row else {
+        return Ok(match (u.rev, tombstone) {
+            (1, false) => Ok(true),
+            (1, true) => Err(Refusal::new(
+                "invalid_body",
+                "a record can't start with a tombstone",
+            )),
+            (_, true) => Ok(false),
+            (_, false) => Err(Refusal::new(
+                "out_of_order",
+                "revision 1 of this record is missing",
+            )),
+        });
+    };
+    if r.status == RecordStatus::Deleted {
+        return Ok(Err(Refusal::new("deleted", "the record was deleted")));
+    }
+    if u.rev != r.head_rev + 1 {
+        return Ok(Err(Refusal::new(
+            "out_of_order",
+            format!("revision {} of this record is missing", r.head_rev + 1),
+        )));
+    }
+    let head = records::head(conn, &r.id).await?;
+    if u.prev_hash.as_ref() != Some(&head.content_hash) {
+        return Ok(Err(Refusal::new(
+            "out_of_order",
+            format!("prev_hash does not name revision {}", r.head_rev),
+        )));
+    }
+    if !tombstone && u.kind.as_str() != r.kind {
+        return Ok(Err(Refusal::new(
+            "invalid_body",
+            format!("a {} revision of a {} record", u.kind, r.kind),
+        )));
+    }
+    if u.parent != r.parent_id {
+        return Ok(Err(Refusal::new(
+            "invalid_body",
+            "the revision names a different parent than the record",
+        )));
+    }
+    Ok(Ok(true))
+}
+
+fn parent_missing(parent: Option<&RecordId>) -> Refusal {
+    Refusal::new(
+        "parent_missing",
+        match parent {
+            Some(p) => {
+                format!("parent {p} is not in your spaces on this hub; import its space first")
+            }
+            None => "the record's parent is missing".to_owned(),
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use ax_crypto::SigningKey;
+
+    use super::*;
+
+    fn header_for(keys: &[&SigningKey], hub: &HubId) -> ExportHeader {
+        ExportHeader {
+            format: EXPORT_FORMAT.into(),
+            version: EXPORT_VERSION,
+            hub_id: hub.to_string(),
+            space: "default".into(),
+            exported_at: Timestamp::now().to_string(),
+            keys: keys
+                .iter()
+                .map(|k| PublishedKey {
+                    key_id: k.key_id().to_string(),
+                    alg: "ed25519".into(),
+                    public_key: k.public_key().to_string(),
+                    valid_from: "2026-01-01T00:00:00.000Z".into(),
+                    valid_to: None,
+                    revoked: false,
+                    revoked_at: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_hub_id_must_be_a_listed_key_and_only_that_key_is_trusted() {
+        let identity = SigningKey::generate().unwrap();
+        let other = SigningKey::generate().unwrap();
+        let hub = identity.public_key().hub_id();
+        let keys = TrustedKeys::from_header(&header_for(&[&other, &identity], &hub)).unwrap();
+        let at: Timestamp = "2026-06-01T00:00:00Z".parse().unwrap();
+        assert!(keys.key_for(&identity.key_id(), at).is_some());
+        assert!(keys.key_for(&other.key_id(), at).is_none());
+        assert_eq!(keys.untrusted, vec![other.key_id()]);
+        // Before the key's validity: not trusted.
+        let early: Timestamp = "2025-06-01T00:00:00Z".parse().unwrap();
+        assert!(keys.key_for(&identity.key_id(), early).is_none());
+
+        let err = TrustedKeys::from_header(&header_for(&[&other], &hub)).unwrap_err();
+        assert!(err.to_string().contains("fingerprint"), "{err}");
+
+        let mut lying = header_for(&[&identity], &hub);
+        lying.keys[0].key_id = other.key_id().to_string();
+        assert!(TrustedKeys::from_header(&lying).is_err());
+
+        let mut revoked = header_for(&[&identity], &hub);
+        revoked.keys[0].revoked = true;
+        let keys = TrustedKeys::from_header(&revoked).unwrap();
+        assert!(keys.key_for(&identity.key_id(), at).is_none());
+
+        let mut newer = header_for(&[&identity], &hub);
+        newer.version = 2;
+        assert!(TrustedKeys::from_header(&newer).is_err());
+    }
+
+    #[test]
+    fn size_limits_refuse_the_whole_file() {
+        let long = vec![b'x'; MAX_IMPORT_LINE + 1];
+        assert!(matches!(lines(&long), Err(CoreError::TooLarge(_))));
+        let many = "{}\n".repeat(MAX_IMPORT_REVISIONS + 2);
+        assert!(matches!(
+            lines(many.as_bytes()),
+            Err(CoreError::TooLarge(_))
+        ));
+        let ok = "{}\r\n\n  \n{}\n".to_owned();
+        let got = lines(ok.as_bytes()).unwrap();
+        assert_eq!(got.iter().map(|(n, _)| *n).collect::<Vec<_>>(), vec![1, 4]);
+        assert_eq!(got[0].1, b"{}");
+    }
+}

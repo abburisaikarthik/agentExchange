@@ -51,4 +51,10 @@ pub mod audit {
     pub const AGENT_KEY_ISSUED: &str = "agent_key.issued";
     /// An owner revoked an agent API key.
     pub const AGENT_KEY_REVOKED: &str = "agent_key.revoked";
+    /// An owner exported a space.
+    pub const SPACE_EXPORTED: &str = "space.exported";
+    /// Revisions of one record were imported from an export (or a peer).
+    pub const RECORD_IMPORTED: &str = "record.imported";
+    /// An owner finished importing an export file.
+    pub const IMPORT_COMPLETED: &str = "import.completed";
 }

@@ -59,6 +59,14 @@ impl Hub {
             }
             Review::Approve => self.approve_held(&mut tx, id, &row).await?,
             Review::Redact { body } => {
+                // A redaction is a new revision signed by this hub; another
+                // hub's record can't be re-signed here.
+                if row.origin != self.identity.to_string() {
+                    return Err(CoreError::BadRequest(format!(
+                        "{id} comes from hub {}, so it can't be edited here; approve or reject it",
+                        row.origin
+                    )));
+                }
                 let prepared = self.prepare(&kind_of(&row)?, &body)?;
                 refuse_unredacted(&prepared, "redact")?;
                 self.check_parent(&mut tx, &prepared, row.parent_id.as_ref())

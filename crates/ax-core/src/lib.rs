@@ -16,6 +16,7 @@ mod pipeline;
 mod questions;
 mod review;
 pub mod search;
+pub mod transfer;
 mod wire;
 
 use std::sync::Arc;
@@ -41,6 +42,7 @@ pub use ax_api::{
 pub use error::{CoreError, ErrorBody, Result};
 pub use owner::OwnerCaller;
 pub use search::SearchTuning;
+pub use transfer::{Export, ExportCursor, Incoming, Refusal, TrustedKeys, verify_revision};
 
 /// The hub core. Cheap to share behind an `Arc`.
 pub struct Hub {
