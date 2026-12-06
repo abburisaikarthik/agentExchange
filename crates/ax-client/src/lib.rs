@@ -50,6 +50,14 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(45);
 /// Longest error body kept in [`Error::Unexpected`].
 const MAX_DETAIL: usize = 512;
 
+/// Most of a successful response body read; past it the response is refused
+/// (the largest the hub sends, a full review queue, is far smaller).
+const MAX_BODY: usize = 64 << 20;
+
+/// Most of an error body read: problem documents are small, and only the
+/// start of anything else is shown.
+const MAX_ERROR_BODY: usize = 64 << 10;
+
 /// What went wrong talking to the hub.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -226,7 +234,20 @@ impl Client {
     async fn send<T: DeserializeOwned>(&self, req: RequestBuilder) -> Result<T> {
         let res = checked(req.send().await.map_err(Error::Transport)?).await?;
         let status = res.status();
-        let bytes = res.bytes().await.map_err(Error::Transport)?;
+        let too_large = || Error::Unexpected {
+            status: status.as_u16(),
+            detail: format!("the response is larger than {} MiB", MAX_BODY >> 20),
+        };
+        if res
+            .content_length()
+            .is_some_and(|n| usize::try_from(n).map_or(true, |n| n > MAX_BODY))
+        {
+            return Err(too_large());
+        }
+        let (bytes, cut) = read_capped(res, MAX_BODY).await?;
+        if cut {
+            return Err(too_large());
+        }
         serde_json::from_slice(&bytes).map_err(|e| Error::Unexpected {
             status: status.as_u16(),
             detail: format!("not the expected JSON: {e}"),
@@ -494,14 +515,28 @@ async fn checked(res: Response) -> Result<Response> {
     if status.is_success() {
         return Ok(res);
     }
-    let bytes = res.bytes().await.map_err(Error::Transport)?;
-    if let Ok(problem) = serde_json::from_slice::<Problem>(&bytes) {
+    let (bytes, cut) = read_capped(res, MAX_ERROR_BODY).await?;
+    if !cut && let Ok(problem) = serde_json::from_slice::<Problem>(&bytes) {
         return Err(Error::Api(Box::new(problem)));
     }
     Err(Error::Unexpected {
         status: status.as_u16(),
         detail: describe(status, &bytes),
     })
+}
+
+/// Read at most `limit` bytes of the body; `true` if there was more.
+async fn read_capped(mut res: Response, limit: usize) -> Result<(Vec<u8>, bool)> {
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await.map_err(Error::Transport)? {
+        let room = limit - body.len();
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            return Ok((body, true));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((body, false))
 }
 
 fn describe(status: StatusCode, body: &[u8]) -> String {
@@ -591,6 +626,69 @@ mod tests {
             err,
             Error::Context(ContextError { field: "harness" })
         ));
+    }
+
+    /// A server that answers every connection with `head`, then streams
+    /// `body_len` bytes of `x` (or as many as the client takes).
+    async fn raw_server(head: String, body_len: usize) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let head = head.clone();
+                tokio::spawn(async move {
+                    let mut request = [0_u8; 4096];
+                    let _ = conn.read(&mut request).await;
+                    conn.write_all(head.as_bytes()).await?;
+                    let chunk = vec![b'x'; 64 << 10];
+                    let mut sent = 0;
+                    while sent < body_len {
+                        let n = chunk.len().min(body_len - sent);
+                        conn.write_all(&chunk[..n]).await?;
+                        sent += n;
+                    }
+                    std::io::Result::Ok(())
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn large_bodies_are_not_buffered() {
+        // An error body far past the cap: only its start is read.
+        let len = 4 * MAX_ERROR_BODY;
+        let hub = raw_server(
+            format!("HTTP/1.1 502 Bad Gateway\r\ncontent-length: {len}\r\n\r\n"),
+            len,
+        )
+        .await;
+        let err = Client::new(&hub).unwrap().health().await.unwrap_err();
+        let Error::Unexpected { status, detail } = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(status, 502);
+        assert_eq!(detail.chars().count(), MAX_DETAIL + 1);
+        // A success body declared past the cap is refused unread.
+        let hub = raw_server(
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                MAX_BODY + 1
+            ),
+            0,
+        )
+        .await;
+        let err = Client::new(&hub).unwrap().well_known().await.unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
+        // And one that streams past it without a length.
+        let hub = raw_server(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n".into(),
+            MAX_BODY + 1,
+        )
+        .await;
+        let err = Client::new(&hub).unwrap().well_known().await.unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
     }
 
     #[test]

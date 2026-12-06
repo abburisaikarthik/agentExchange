@@ -43,6 +43,8 @@ struct Ctx {
     config_path: PathBuf,
     config: Config,
     owner_token: Option<String>,
+    /// `owner_token` came from `AX_OWNER_TOKEN`.
+    owner_token_from_env: bool,
     agent_key: Option<String>,
     json: bool,
 }
@@ -86,12 +88,15 @@ pub async fn run_with_env(
         None => Config::default_path()?,
     };
     let config = Config::load(&config_path)?;
-    let owner_token = env(OWNER_TOKEN_ENV).or_else(|| config.owner_token.clone());
+    let env_owner_token = env(OWNER_TOKEN_ENV);
+    let owner_token_from_env = env_owner_token.is_some();
+    let owner_token = env_owner_token.or_else(|| config.owner_token.clone());
     let ctx = Ctx {
         hub: cli.hub.or_else(|| config.hub.clone()),
         config_path,
         config,
         owner_token,
+        owner_token_from_env,
         agent_key: env(AGENT_KEY_ENV),
         json: cli.json,
     };
@@ -175,23 +180,45 @@ async fn revoke_owner_token(hub: &str, token: &str) -> Result<String, BoxError> 
 /// one) and the saved one.
 async fn logout(mut ctx: Ctx, revoke: bool, io: &mut Io<'_>) -> Result<(), BoxError> {
     let saved = ctx.config.owner_token.clone();
-    let from_env = ctx.owner_token.is_some() && ctx.owner_token != saved;
+    let from_env = ctx.owner_token_from_env;
     let Some(active) = ctx.owner_token.clone() else {
+        if ctx.json {
+            return print_json(
+                io.out,
+                &json!({ "revoked": [], "logged_out": false, "env_token_set": false }),
+            );
+        }
         writeln!(io.err, "Not logged in.")?;
         return Ok(());
     };
+    let mut revoked = Vec::new();
     if revoke {
         let hub = ctx.hub()?.to_owned();
         let mut tokens = vec![active];
         tokens.extend(saved.clone().filter(|s| !tokens.contains(s)));
         for token in &tokens {
             let prefix = revoke_owner_token(&hub, token).await?;
-            writeln!(io.err, "Revoked token {} on the hub.", clean(&prefix))?;
+            if !ctx.json {
+                writeln!(io.err, "Revoked token {} on the hub.", clean(&prefix))?;
+            }
+            revoked.push(prefix);
         }
     }
     if saved.is_some() {
         ctx.config.owner_token = None;
         ctx.config.save(&ctx.config_path)?;
+    }
+    if ctx.json {
+        return print_json(
+            io.out,
+            &json!({
+                "revoked": revoked,
+                "logged_out": saved.is_some(),
+                "env_token_set": from_env,
+            }),
+        );
+    }
+    if saved.is_some() {
         writeln!(io.err, "Logged out.")?;
     }
     if from_env {
@@ -320,6 +347,9 @@ async fn agents(ctx: &Ctx, command: AgentsCommand, io: &mut Io<'_>) -> Result<()
         AgentsCommand::Disable { agent } => {
             let agent = find_agent(&client, &agent).await?;
             client.disable_agent(agent.id).await?;
+            if ctx.json {
+                return print_json(io.out, &json!({ "disabled": agent.id }));
+            }
             writeln!(
                 io.err,
                 "Disabled {}; its keys no longer work.",
@@ -388,6 +418,9 @@ async fn keys(ctx: &Ctx, command: KeysCommand, io: &mut Io<'_>) -> Result<(), Bo
         }
         KeysCommand::Revoke { key } => {
             client.revoke_agent_key(key).await?;
+            if ctx.json {
+                return print_json(io.out, &json!({ "revoked": key }));
+            }
             writeln!(io.err, "Revoked key {key}.")?;
         }
     }
@@ -431,6 +464,9 @@ async fn tokens(ctx: &Ctx, command: TokensCommand, io: &mut Io<'_>) -> Result<()
         }
         TokensCommand::Revoke { token } => {
             client.revoke_owner_token(token).await?;
+            if ctx.json {
+                return print_json(io.out, &json!({ "revoked": token }));
+            }
             writeln!(io.err, "Revoked token {token}.")?;
         }
     }

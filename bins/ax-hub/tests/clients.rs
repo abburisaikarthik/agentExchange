@@ -409,7 +409,9 @@ async fn the_cli_manages_agents_keys_tokens_and_review() {
         .as_str()
         .unwrap()
         .to_owned();
-    ax_ok(&config, &hub, "", &["keys", "revoke", &second]).await;
+    let run = ax_ok(&config, &hub, "", &["--json", "keys", "revoke", &second]).await;
+    let revoked: Value = serde_json::from_str(&run.out).unwrap();
+    assert_eq!(revoked, json!({ "revoked": second }));
     let run = ax_ok(&config, &hub, "", &["keys", "list"]).await;
     assert!(run.out.contains("revoked"), "{}", run.out);
     let run = ax(&config, &hub, "", &["keys", "issue", "nobody"]).await;
@@ -477,13 +479,15 @@ async fn the_cli_manages_agents_keys_tokens_and_review() {
     assert!(run.error.unwrap().contains("conflict"));
 
     // Disabling an agent stops its keys.
-    ax_ok(
+    let run = ax_ok(
         &config,
         &hub,
         "",
-        &["agents", "disable", "claude-code@laptop"],
+        &["--json", "agents", "disable", "claude-code@laptop"],
     )
     .await;
+    let disabled: Value = serde_json::from_str(&run.out).unwrap();
+    assert_eq!(disabled, json!({ "disabled": agent_id }));
     let err = agent.search(&SearchRequest::new(ERR)).await.unwrap_err();
     assert_eq!(err.code(), Some("unauthorized"));
 
@@ -521,14 +525,26 @@ async fn the_cli_manages_agents_keys_tokens_and_review() {
         Some("unauthorized")
     );
     // The saved token still works; log in with it again.
-    let run = ax_ok(
-        &config,
-        &hub,
-        &format!("{}\n", w.owner),
-        &["login", "--with-token"],
-    )
-    .await;
+    let login = format!("{}\n", w.owner);
+    ax_ok(&config, &hub, &login, &["login", "--with-token"]).await;
+    // The same token in the environment as saved: logging out still says
+    // the variable keeps it in use.
+    let run = ax_env(&config, &hub, Some(&w.owner), "", &["--json", "logout"]).await;
+    assert!(run.error.is_none(), "{:?}", run.error);
+    let out: Value = serde_json::from_str(&run.out).unwrap();
+    assert_eq!(
+        out,
+        json!({ "revoked": [], "logged_out": true, "env_token_set": true })
+    );
+    let run = ax_ok(&config, &hub, &login, &["login", "--with-token"]).await;
     assert!(run.err.contains("Logged in"), "{}", run.err);
+    let run = ax_env(&config, &hub, Some(&w.owner), "", &["logout"]).await;
+    assert!(
+        run.err.contains("AX_OWNER_TOKEN is still set"),
+        "{}",
+        run.err
+    );
+    ax_ok(&config, &hub, &login, &["login", "--with-token"]).await;
     // With a different token in the environment, --revoke ends both.
     let other = w
         .hub
