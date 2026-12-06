@@ -262,7 +262,9 @@ dependencies = [
  "ax-crypto",
  "ax-scan",
  "ax-schema",
+ "ax-sig",
  "axum",
+ "blake3",
  "clap",
  "dirs",
  "reqwest 0.13.5",
@@ -273,6 +275,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -4901,6 +4904,7 @@ dependencies = [
  "indexmap 2.14.2",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

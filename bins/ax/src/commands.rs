@@ -20,18 +20,25 @@ use serde_json::{Value, json};
 use crate::{
     BoxError,
     cli::{
-        AgentsCommand, Cli, Command, Decision, KeysCommand, Login, McpCommand, ReviewCommand,
-        SpacesCommand, Stdio, TokensCommand, Visibility, WebhooksCommand,
+        AgentsCommand, Cli, Command, Decision, Event, Harness, HookPlace, HooksCommand,
+        KeysCommand, Login, McpCommand, ReviewCommand, Setup, SpacesCommand, Stdio, Target,
+        TokensCommand, Visibility, WebhooksCommand,
     },
     config::Config,
-    mcp,
+    hooks, mcp,
     output::{Table, clean, safe_json, safe_json_line},
+    setup::{self, Change, Places},
 };
 
 /// Environment variable with an owner token; it overrides the saved one.
 pub const OWNER_TOKEN_ENV: &str = "AX_OWNER_TOKEN";
-/// Environment variable with the agent key for `ax mcp stdio`.
+/// Environment variable with the agent key for `ax mcp stdio` and the
+/// hooks.
 pub const AGENT_KEY_ENV: &str = "AX_KEY";
+/// Environment variable with the project label hooks declare.
+pub const PROJECT_ENV: &str = "AX_PROJECT";
+/// Environment variable with the hooks' state directory.
+pub const HOOKS_STATE_ENV: &str = "AX_HOOKS_STATE_DIR";
 
 /// Where commands read and write.
 pub struct Io<'a> {
@@ -104,7 +111,25 @@ pub async fn run_with_env(
     io: &mut Io<'_>,
     env: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Result<(), BoxError> {
-    let env = |name| env(name).and_then(|v: String| non_empty(&v));
+    let env = |name: &str| env(name).and_then(|v: String| non_empty(&v));
+    // A hook must answer even when the config is unreadable: it fails open.
+    if let Command::Hooks {
+        command: HooksCommand::Run { harness, event },
+    } = cli.command
+    {
+        let hub = cli.hub.or_else(|| {
+            let path = cli.config.or_else(|| Config::default_path().ok())?;
+            Config::load(&path).ok()?.hub
+        });
+        let settings = hooks::Settings {
+            hub,
+            key: env(AGENT_KEY_ENV),
+            project: env(PROJECT_ENV),
+            state_dir: env(HOOKS_STATE_ENV).map(PathBuf::from),
+        };
+        hook_run(harness, event, &settings, io).await;
+        return Ok(());
+    }
     let config_path = match cli.config {
         Some(path) => path,
         None => Config::default_path()?,
@@ -136,7 +161,11 @@ pub async fn run_with_env(
     };
     if !matches!(
         cli.command,
-        Command::Login(_) | Command::Logout { .. } | Command::Mcp { .. }
+        Command::Login(_)
+            | Command::Logout { .. }
+            | Command::Mcp { .. }
+            | Command::Hooks { .. }
+            | Command::Setup(_)
     ) {
         refresh_if_due(&mut ctx, io).await?;
     }
@@ -155,6 +184,8 @@ pub async fn run_with_env(
         Command::Mcp {
             command: McpCommand::Stdio(args),
         } => mcp_stdio(&ctx, args).await,
+        Command::Hooks { command } => hooks_command(&ctx, command, &env, io),
+        Command::Setup(args) => setup_command(&ctx, &args, &env, io),
     }
 }
 
@@ -1413,6 +1444,222 @@ async fn mcp_stdio(ctx: &Ctx, args: Stdio) -> Result<(), BoxError> {
         context,
     };
     mcp::serve_stdio(&opts).await?;
+    Ok(())
+}
+
+/// `ax hooks run`: answer one event, whatever happens.
+async fn hook_run(harness: Harness, event: Event, settings: &hooks::Settings, io: &mut Io<'_>) {
+    let mut input = Vec::new();
+    let limit = u64::try_from(hooks::MAX_INPUT).unwrap_or(u64::MAX);
+    if let Err(e) = (&mut io.stdin).take(limit).read_to_end(&mut input) {
+        tracing::debug!("hook input: {e}");
+    }
+    let answer = hooks::run(harness, event, &input, settings).await;
+    // Hidden characters escaped, like all output; the value is unchanged.
+    let line = safe_json_line(&answer).unwrap_or_else(|_| "{}".into());
+    if let Err(e) = writeln!(io.out, "{line}") {
+        tracing::debug!("hook output: {e}");
+    }
+}
+
+fn places(
+    user: bool,
+    dir: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Places, BoxError> {
+    let project = match dir {
+        Some(dir) => dir.to_owned(),
+        None => std::env::current_dir()?,
+    };
+    Ok(Places::new(project, user, env))
+}
+
+fn hooks_command(
+    ctx: &Ctx,
+    command: HooksCommand,
+    env: &dyn Fn(&str) -> Option<String>,
+    io: &mut Io<'_>,
+) -> Result<(), BoxError> {
+    let mut changes = Vec::new();
+    let mut next = Vec::new();
+    match command {
+        HooksCommand::Run { .. } => unreachable!("handled before the config is read"),
+        HooksCommand::Install(HookPlace { harness, user, dir }) => {
+            let places = places(user, dir.as_deref(), env)?;
+            let hub = ctx.hub()?;
+            changes.push(setup::install_hooks(
+                &places.hooks_file(harness)?,
+                harness,
+                hub,
+            )?);
+            if harness == Harness::Codex {
+                // The MCP server comes with the hooks: they point to its tools.
+                let endpoint = mcp::endpoint(hub)?;
+                changes.push(setup::write_codex_config(
+                    &places.codex_config()?,
+                    &endpoint,
+                    true,
+                )?);
+            }
+            next.extend(next_steps(harness_target(harness), &places, true, ""));
+        }
+        HooksCommand::Uninstall(HookPlace { harness, user, dir }) => {
+            let places = places(user, dir.as_deref(), env)?;
+            changes.push(setup::uninstall_hooks(
+                &places.hooks_file(harness)?,
+                harness,
+            )?);
+        }
+    }
+    report(ctx, &changes, &next, io)
+}
+
+const fn harness_target(harness: Harness) -> Target {
+    match harness {
+        Harness::ClaudeCode => Target::ClaudeCode,
+        Harness::Codex => Target::Codex,
+    }
+}
+
+fn setup_command(
+    ctx: &Ctx,
+    args: &Setup,
+    env: &dyn Fn(&str) -> Option<String>,
+    io: &mut Io<'_>,
+) -> Result<(), BoxError> {
+    let places = places(args.user, args.dir.as_deref(), env)?;
+    let hub = ctx.hub()?;
+    let endpoint = mcp::endpoint(hub)?;
+    let hooks = !args.no_hooks && args.target.harness().is_some();
+    let home = |dir: Option<&PathBuf>| dir.cloned().ok_or(setup::SetupError::NoHome);
+    let mut changes = Vec::new();
+    match args.target {
+        Target::ClaudeCode => {
+            let base = if args.user {
+                home(places.claude_home.as_ref())?
+            } else {
+                places.project.join(".claude")
+            };
+            if !args.user {
+                changes.push(setup::write_mcp_json(
+                    &places.project.join(".mcp.json"),
+                    Target::ClaudeCode,
+                    &endpoint,
+                )?);
+            }
+            changes.push(setup::write_owned(
+                &base
+                    .join("skills")
+                    .join(setup::SERVER_NAME)
+                    .join("SKILL.md"),
+                &setup::claude_skill(),
+            )?);
+        }
+        Target::Cursor => {
+            let base = if args.user {
+                home(places.home.as_ref())?.join(".cursor")
+            } else {
+                places.project.join(".cursor")
+            };
+            changes.push(setup::write_mcp_json(
+                &base.join("mcp.json"),
+                Target::Cursor,
+                &endpoint,
+            )?);
+            if !args.user {
+                changes.push(setup::write_owned(
+                    &base.join("rules").join("agentexchange.mdc"),
+                    &setup::cursor_rule(),
+                )?);
+            }
+        }
+        Target::Codex => {
+            changes.push(setup::write_codex_config(
+                &places.codex_config()?,
+                &endpoint,
+                hooks,
+            )?);
+            let agents = if args.user {
+                home(places.codex_home.as_ref())?.join("AGENTS.md")
+            } else {
+                places.project.join("AGENTS.md")
+            };
+            changes.push(setup::write_agents_md(&agents)?);
+        }
+    }
+    if let (true, Some(harness)) = (hooks, args.target.harness()) {
+        changes.push(setup::install_hooks(
+            &places.hooks_file(harness)?,
+            harness,
+            hub,
+        )?);
+    }
+    let next = next_steps(args.target, &places, hooks, &endpoint);
+    report(ctx, &changes, &next, io)
+}
+
+/// What the user still has to do after `ax setup` or `ax hooks install`.
+fn next_steps(target: Target, places: &Places, hooks: bool, endpoint: &str) -> Vec<String> {
+    let name = target.name();
+    let mut next = vec![format!(
+        "Set AX_KEY to the agent's key (`ax keys issue <agent>`) in the environment {name} starts \
+         from. It is never written to these files."
+    )];
+    match target {
+        Target::ClaudeCode if places.user && !endpoint.is_empty() => next.push(format!(
+            "Add the MCP server for every project: claude mcp add --scope user --transport http \
+             {server} {endpoint} --header 'Authorization: Bearer ${{AX_KEY}}' --header \
+             'X-Ax-Harness: claude-code'",
+            server = setup::SERVER_NAME
+        )),
+        Target::Cursor => {
+            next.push(
+                "Cursor's hooks aren't supported yet; it gets the MCP tools and the rules.".into(),
+            );
+            if places.user {
+                next.push(
+                    "Cursor keeps user rules in its settings: run `ax setup cursor` in a project \
+                     for the rules file, or paste the usage rules into Cursor's settings."
+                        .into(),
+                );
+            }
+        }
+        Target::Codex => {
+            if !places.user {
+                next.push(
+                    "Codex reads a project's .codex/ files only once the project is trusted."
+                        .into(),
+                );
+            }
+            if hooks {
+                next.push(
+                    "Review and trust the hooks in Codex with /hooks; Codex runs a hook only \
+                     after it is trusted, and again after it changes."
+                        .into(),
+                );
+            }
+        }
+        Target::ClaudeCode => {}
+    }
+    next
+}
+
+fn report(ctx: &Ctx, changes: &[Change], next: &[String], io: &mut Io<'_>) -> Result<(), BoxError> {
+    if ctx.json {
+        return print_json(io.out, &json!({ "files": changes, "next": next }));
+    }
+    for c in changes {
+        let action = match c.action {
+            setup::Action::Created => "created",
+            setup::Action::Updated => "updated",
+            setup::Action::Unchanged => "unchanged",
+            setup::Action::Removed => "removed from",
+        };
+        writeln!(io.err, "{action} {}", clean(&c.path.display().to_string()))?;
+    }
+    for n in next {
+        writeln!(io.err, "next: {n}")?;
+    }
     Ok(())
 }
 
