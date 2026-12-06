@@ -74,6 +74,14 @@ pub enum Command {
         #[command(subcommand)]
         command: WebhooksCommand,
     },
+    /// Peer hubs (federation): who may read your public spaces, and whose
+    /// records are pulled into yours.
+    #[command(alias = "peer")]
+    Peers {
+        /// The subcommand.
+        #[command(subcommand)]
+        command: PeersCommand,
+    },
     /// Export a space as signed JSON Lines, to import into another hub.
     /// The file holds the records this hub created in the space, with
     /// every revision as signed. With `-o`, `--json` prints a summary.
@@ -300,6 +308,99 @@ pub enum WebhooksCommand {
         /// Delivery ID (from `ax webhooks deliveries`).
         delivery: i64,
     },
+}
+
+/// `ax peers …`.
+#[derive(Debug, Subcommand)]
+pub enum PeersCommand {
+    /// List peers.
+    List,
+    /// Add a peer. The hub reads the peer's identity document at the URL,
+    /// checks that the hub there is `--hub-id` (get it from the peer's
+    /// owner, not from the URL), and pins its keys.
+    Add {
+        /// The peer's base URL: `https://`, resolving only to public
+        /// addresses.
+        url: String,
+        /// The peer's hub ID (`h_…`), from its owner.
+        #[arg(long)]
+        hub_id: String,
+        /// A space the peer may read (repeat it, or separate with commas):
+        /// public or team, never private. Default: your public spaces.
+        #[arg(long = "share", value_delimiter = ',')]
+        share: Vec<String>,
+        /// Pull the peer's records into this space of yours.
+        #[arg(long)]
+        pull_space: Option<String>,
+        /// How much the peer's outcome reports count, 0 to 1 (default 1).
+        #[arg(long)]
+        trust: Option<f32>,
+        /// A note for yourself (up to 200 characters).
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Show a peer, with its pinned keys and pull state.
+    Show {
+        /// Peer ID.
+        id: uuid::Uuid,
+    },
+    /// Change a peer.
+    Update(PeerUpdate),
+    /// Remove a peer. What was imported from it stays.
+    #[command(alias = "delete")]
+    Remove {
+        /// Peer ID.
+        id: uuid::Uuid,
+    },
+    /// Pin the keys the peer lists now, after it rotated its key. Check the
+    /// rotation with the peer's owner first.
+    Refresh {
+        /// Peer ID.
+        id: uuid::Uuid,
+    },
+    /// Pull from the peer now (a few pages; the hub pulls the rest).
+    Pull {
+        /// Peer ID.
+        id: uuid::Uuid,
+    },
+}
+
+/// `ax peers update`.
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct PeerUpdate {
+    /// Peer ID.
+    pub id: uuid::Uuid,
+    /// A new base URL (the hub ID and keys stay pinned).
+    #[arg(long)]
+    pub url: Option<String>,
+    /// New spaces the peer may read (replacing the old ones).
+    #[arg(long = "share", value_delimiter = ',', conflicts_with = "share_public")]
+    pub share: Vec<String>,
+    /// Let the peer read your public spaces (the default) again.
+    #[arg(long)]
+    pub share_public: bool,
+    /// Pull into this space.
+    #[arg(long, conflicts_with = "no_pull")]
+    pub pull_space: Option<String>,
+    /// Stop pulling.
+    #[arg(long)]
+    pub no_pull: bool,
+    /// A new outcome weight, 0 to 1.
+    #[arg(long)]
+    pub trust: Option<f32>,
+    /// A new note.
+    #[arg(long)]
+    pub description: Option<String>,
+    /// Read the peer's feed from the start again.
+    #[arg(long)]
+    pub reset_cursor: bool,
+    /// Turn the peer on.
+    #[arg(long, conflicts_with = "disable")]
+    pub enable: bool,
+    /// Turn the peer off: its requests are refused and it isn't pulled.
+    #[arg(long)]
+    pub disable: bool,
 }
 
 /// A record and why.
