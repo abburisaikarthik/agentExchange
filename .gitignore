@@ -33,3 +33,6 @@ spikes/**/target/
 spikes/**/hook-log.jsonl
 .model-cache/
 eval-report.json
+
+# Hub data (signing key, model cache) from local runs
+ax-data/

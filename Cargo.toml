@@ -20,6 +20,15 @@ ax-store = { path = "crates/ax-store" }
 ax-core = { path = "crates/ax-core" }
 
 # Third party
+axum = { version = "0.8", features = ["macros"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+http-body-util = "0.1"
+tokio-util = "0.7"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7", features = ["limit", "timeout", "trace"] }
+governor = "0.10"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+blake3 = { version = "1.8", default-features = false, features = ["std", "pure"] }
 data-encoding = "2.11"
 fastembed = { version = "7.8", default-features = false, features = ["onnx", "ort-download-binaries-rustls-tls", "hf-hub-rustls-tls", "fancy-regex"] }
 ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
@@ -36,8 +45,10 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 thiserror = "2.0"
 time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
 ulid = { version = "3.0", features = ["serde"] }
 uuid = { version = "1.29", features = ["v7", "serde"] }
+utoipa = { version = "6.0", features = ["uuid"] }
 zeroize = "1.9"
 
 [workspace.lints.rust]

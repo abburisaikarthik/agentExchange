@@ -295,6 +295,27 @@ async fn ask_dedups_answer_and_me_too() {
     assert!(!r.added);
     assert_eq!(r.count, 1);
 
+    // The asker never counts toward its own question.
+    let err = w
+        .hub
+        .me_too(
+            &w.a,
+            MeToo {
+                question: q.id.clone(),
+                env: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "conflict");
+    let mut conn = w.db.store().acquire().await.unwrap();
+    let votes: i64 = ax_store::sqlx::query_scalar("SELECT count(*) FROM me_toos")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(votes, 1);
+    drop(conn);
+
     // Another owner can read nothing here.
     let err = w
         .hub

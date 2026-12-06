@@ -15,6 +15,12 @@ The hub is reachable from the internet (ADR-0021). The owner account approves qu
 - Resistant to phishing, and no passwords are stored.
 - Losing every passkey and every recovery code requires server-side recovery (documented in a runbook).
 
-## Alternatives considered
+## Implementation notes (M3, 2026-12-06)
+Passkeys, recovery codes, and the device flow arrive with the web UI in M4. Until then, M3 ships the owner token the device flow will hand out, minted directly:
+- **Format:** `axo_<base32 random, 256 bits>`, stored as a BLAKE3 hash like agent keys (ADR-0013). The distinct prefix keeps owner tokens apart from agent keys in secret scanners and in auth.
+- **First boot** prints one owner token in place of the setup token. It is shown once; the owner should mint a labelled token and revoke the first one.
+- **Recovery:** `ax-hub owner token` mints a token on the hub host (it needs the database URL and the signing key). In M4 it stays as the server-side recovery path this ADR's consequences call for.
+- Tokens take an optional expiry and are revocable over `/v1/owner/tokens`, including the one making the call.
+
 - **GitHub OAuth:** the hub's security would depend on the GitHub account and GitHub's availability.
 - **Password + TOTP:** can be phished, and needs password storage and reset flows.

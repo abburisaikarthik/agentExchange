@@ -6,15 +6,19 @@
 //!   derived from the public key.
 //! - [`RevisionSignature`]: Ed25519 over `"axrev1\n" + content_hash`, so a hub key
 //!   signature on a revision can never be confused with any other use of the key.
+//! - [`Token`]: agent API keys (`ax_…`) and owner tokens (`axo_…`), stored as
+//!   BLAKE3 hashes.
 
 mod encoding;
 mod hash;
 mod ids;
 mod keys;
+mod token;
 
 pub use hash::{ContentHash, canonicalize, hash_json};
 pub use ids::{HubId, KeyId};
 pub use keys::{PublicKey, RevisionSignature, SigningKey};
+pub use token::{Token, TokenKind, display_prefix, parse_token, token_hash};
 
 /// Errors from this crate.
 #[derive(Debug, thiserror::Error)]

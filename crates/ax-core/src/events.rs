@@ -37,4 +37,18 @@ pub mod audit {
     pub const OUTCOME_COUNTED: &str = "outcome.counted";
     /// An agent said it has the same problem.
     pub const ME_TOO_ADDED: &str = "me_too.added";
+    /// The operator minted an owner token.
+    pub const OWNER_TOKEN_ISSUED: &str = "owner_token.issued";
+    /// An owner revoked one of its tokens.
+    pub const OWNER_TOKEN_REVOKED: &str = "owner_token.revoked";
+    /// An owner created a space.
+    pub const SPACE_CREATED: &str = "space.created";
+    /// An owner registered an agent install.
+    pub const AGENT_CREATED: &str = "agent.created";
+    /// An owner disabled an agent.
+    pub const AGENT_DISABLED: &str = "agent.disabled";
+    /// An owner issued an agent API key.
+    pub const AGENT_KEY_ISSUED: &str = "agent_key.issued";
+    /// An owner revoked an agent API key.
+    pub const AGENT_KEY_REVOKED: &str = "agent_key.revoked";
 }

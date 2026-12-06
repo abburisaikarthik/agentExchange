@@ -681,6 +681,164 @@ async fn outbox_claims_never_strand_rolled_back_events() {
 }
 
 #[tokio::test]
+async fn owner_tokens_and_listings() {
+    let Some(f) = fixture().await else { return };
+    let mut conn = f.db.store().acquire().await.unwrap();
+    assert_eq!(
+        identity::owners(&mut conn)
+            .await
+            .unwrap()
+            .iter()
+            .map(|o| o.id)
+            .collect::<Vec<_>>(),
+        vec![f.owner]
+    );
+    let live = identity::insert_owner_token(&mut conn, f.owner, "axo_live", &[1; 32], "cli", None)
+        .await
+        .unwrap();
+    let past = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+    // An expired token: insert valid, then age it.
+    let expired =
+        identity::insert_owner_token(&mut conn, f.owner, "axo_old", &[2; 32], "old", None)
+            .await
+            .unwrap();
+    sqlx::query(
+        "UPDATE owner_tokens SET created_at = $2 - interval '1 day', expires_at = $2 WHERE id = $1",
+    )
+    .bind(expired)
+    .bind(past)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let found = identity::owner_by_token_hash(&mut conn, &[1; 32])
+        .await
+        .unwrap();
+    assert_eq!(found.map(|o| o.id), Some(f.owner));
+    assert_eq!(
+        identity::owner_by_token_hash(&mut conn, &[2; 32])
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        identity::owner_by_token_hash(&mut conn, &[3; 32])
+            .await
+            .unwrap(),
+        None
+    );
+    let tokens = identity::owner_tokens_of(&mut conn, f.owner).await.unwrap();
+    assert_eq!(tokens.len(), 2);
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.id == live && t.last_used_at.is_some())
+    );
+    identity::revoke_owner_token(&mut conn, f.owner, live)
+        .await
+        .unwrap();
+    assert_eq!(
+        identity::owner_by_token_hash(&mut conn, &[1; 32])
+            .await
+            .unwrap(),
+        None
+    );
+    // Another owner can't revoke it.
+    let other = identity::create_owner(&mut conn, "other").await.unwrap();
+    assert!(matches!(
+        identity::revoke_owner_token(&mut conn, other.id, expired).await,
+        Err(StoreError::NotFound(_))
+    ));
+
+    let key = identity::insert_agent_key(&mut conn, f.agent.id, "ax_abcdefgh", &[4; 32])
+        .await
+        .unwrap();
+    assert_eq!(
+        identity::agent_key_owner(&mut conn, key).await.unwrap(),
+        Some(f.owner)
+    );
+    let keys = identity::agent_keys_of(&mut conn, f.owner).await.unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].holder_id, f.agent.id);
+    assert_eq!(
+        identity::agent_keys_of(&mut conn, other.id).await.unwrap(),
+        Vec::new()
+    );
+    assert_eq!(
+        identity::agents_of(&mut conn, f.owner)
+            .await
+            .unwrap()
+            .iter()
+            .map(|a| a.id)
+            .collect::<Vec<_>>(),
+        vec![f.agent.id]
+    );
+    assert_eq!(
+        identity::spaces_of(&mut conn, f.owner)
+            .await
+            .unwrap()
+            .iter()
+            .map(|s| s.id)
+            .collect::<Vec<_>>(),
+        vec![f.space]
+    );
+}
+
+#[tokio::test]
+async fn question_listings() {
+    let Some(f) = fixture().await else { return };
+    let mut conn = f.db.store().acquire().await.unwrap();
+    let mut ids = Vec::new();
+    for (i, status) in [
+        RecordStatus::Published,
+        RecordStatus::Published,
+        RecordStatus::Quarantined,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = new_id(&f);
+        let env = seal(
+            &f.key,
+            id.clone(),
+            1,
+            KindName::question(),
+            &f.agent.agent_ref,
+            None,
+            None,
+            question_body(&format!("error {i}")),
+        );
+        insert(&mut conn, &f, &env, status).await;
+        ids.push(id);
+    }
+    // A second agent wants the second question.
+    let other = identity::create_agent(&mut conn, f.owner, "cursor@desk", f.space)
+        .await
+        .unwrap();
+    signals::me_too(&mut conn, &ids[1], other.id, None)
+        .await
+        .unwrap();
+    let mine = records::questions_by_agent(&mut conn, f.agent.id, 10)
+        .await
+        .unwrap();
+    assert_eq!(mine.len(), 3, "held questions are listed for their asker");
+    let open = records::open_questions(&mut conn, &[f.space], 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        open.iter()
+            .map(|q| (q.record.id.clone(), q.me_too))
+            .collect::<Vec<_>>(),
+        vec![(ids[1].clone(), 1), (ids[0].clone(), 0)]
+    );
+    assert_eq!(
+        records::open_questions(&mut conn, &[Uuid::now_v7()], 10)
+            .await
+            .unwrap(),
+        Vec::new()
+    );
+}
+
+#[tokio::test]
 async fn audit_chain_is_contiguous_under_concurrency() {
     let Some(f) = fixture().await else { return };
     let store = f.db.store().clone();

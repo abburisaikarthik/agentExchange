@@ -11,7 +11,9 @@
 mod commands;
 mod error;
 pub mod events;
+mod owner;
 mod pipeline;
+mod questions;
 mod review;
 pub mod search;
 
@@ -32,6 +34,10 @@ pub use commands::{
     QuestionRef, ReportOutcome,
 };
 pub use error::{CoreError, ErrorBody, Result};
+pub use owner::{
+    AgentView, CreateAgent, CreateSpace, HeldRecord, IssuedSecret, KeyView, OwnerCaller, SpaceView,
+};
+pub use questions::{MyQuestion, MyQuestions, OpenQuestionView, OpenQuestions};
 pub use review::{Review, ReviewResult};
 pub use search::{GetResponse, SearchHit, SearchMode, SearchRequest, SearchResponse, SearchTuning};
 
@@ -198,6 +204,16 @@ impl Hub {
     #[must_use]
     pub const fn registry(&self) -> &KindRegistry {
         &self.registry
+    }
+
+    /// This hub's signing keys, current and past, for
+    /// `/.well-known/agentexchange`.
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub async fn hub_keys(&self) -> Result<Vec<identity::HubKey>> {
+        let mut conn = self.store.acquire().await?;
+        Ok(identity::hub_keys(&mut conn).await?)
     }
 
     /// Load a caller by agent ID (after the adapter authenticated its key).

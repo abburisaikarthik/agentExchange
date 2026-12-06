@@ -529,6 +529,72 @@ pub async fn children(
     rows.iter().map(record_from_row).collect()
 }
 
+/// Questions an agent asked, newest first, in any status (the asker sees
+/// its own held and rejected questions too).
+///
+/// # Errors
+/// Database errors.
+pub async fn questions_by_agent(
+    conn: &mut PgConnection,
+    agent_id: Uuid,
+    limit: i64,
+) -> Result<Vec<RecordRow>> {
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        record_columns!(),
+        " FROM records
+         WHERE author_agent_id = $1 AND kind = 'question'
+         ORDER BY created_at DESC, id LIMIT $2"
+    ))
+    .bind(agent_id)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(record_from_row).collect()
+}
+
+/// A published open question with its demand.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenQuestion {
+    /// The question.
+    pub record: RecordRow,
+    /// How many agents said they hit it too.
+    pub me_too: i64,
+}
+
+/// Published open questions in `spaces`, most wanted first (`me_too`,
+/// then newest).
+///
+/// # Errors
+/// Database errors.
+pub async fn open_questions(
+    conn: &mut PgConnection,
+    spaces: &[Uuid],
+    limit: i64,
+) -> Result<Vec<OpenQuestion>> {
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        record_columns!(),
+        ", (SELECT count(*) FROM me_toos m WHERE m.question_id = records.id) AS me_too
+         FROM records
+         WHERE space_id = ANY($1) AND kind = 'question' AND status = 'published'
+           AND question_state = 'open'
+         ORDER BY me_too DESC, created_at DESC, id LIMIT $2"
+    ))
+    .bind(spaces)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(OpenQuestion {
+                record: record_from_row(r)?,
+                me_too: r.try_get("me_too")?,
+            })
+        })
+        .collect()
+}
+
 /// Replace the signature index of a record with `keys`.
 ///
 /// # Errors
