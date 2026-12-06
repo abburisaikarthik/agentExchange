@@ -11,6 +11,20 @@ use crate::{ContentHash, Error, HubId, KeyId, Result, encoding};
 /// Domain-separation prefix for revision signatures (`fed/v1` section 3).
 const REVISION_CONTEXT: &str = "axrev1\n";
 
+/// An RFC 9421 signature base always starts with a quoted component
+/// identifier, so it can never be mistaken for a revision message (which
+/// starts with [`REVISION_CONTEXT`]).
+fn http_base(base: &[u8]) -> Result<&[u8]> {
+    if base.first() == Some(&b'"') {
+        Ok(base)
+    } else {
+        Err(Error::Malformed {
+            what: "HTTP signature base",
+            reason: "must start with a quoted component identifier",
+        })
+    }
+}
+
 fn revision_message(hash: &ContentHash) -> Vec<u8> {
     let mut msg = Vec::with_capacity(REVISION_CONTEXT.len() + 71);
     msg.extend_from_slice(REVISION_CONTEXT.as_bytes());
@@ -61,6 +75,16 @@ impl SigningKey {
     #[must_use]
     pub fn sign_revision(&self, hash: &ContentHash) -> RevisionSignature {
         RevisionSignature(self.0.sign(&revision_message(hash)).to_bytes())
+    }
+
+    /// Sign an RFC 9421 HTTP message signature base (`ed25519`), for the
+    /// signed requests between hubs (`fed/v1` section 4).
+    ///
+    /// # Errors
+    /// [`Error::Malformed`] if `base` is not a signature base (it must
+    /// start with a quoted component identifier).
+    pub fn sign_http_message(&self, base: &[u8]) -> Result<[u8; 64]> {
+        Ok(self.0.sign(http_base(base)?).to_bytes())
     }
 }
 
@@ -118,6 +142,17 @@ impl PublicKey {
     pub fn verify_revision(&self, hash: &ContentHash, sig: &RevisionSignature) -> Result<()> {
         self.0
             .verify_strict(&revision_message(hash), &Signature::from_bytes(&sig.0))
+            .map_err(|_| Error::BadSignature)
+    }
+
+    /// Verify an RFC 9421 HTTP message signature over `base`, strictly.
+    ///
+    /// # Errors
+    /// [`Error::Malformed`] if `base` is not a signature base;
+    /// [`Error::BadSignature`] if the signature does not verify.
+    pub fn verify_http_message(&self, base: &[u8], sig: &[u8; 64]) -> Result<()> {
+        self.0
+            .verify_strict(http_base(base)?, &Signature::from_bytes(sig))
             .map_err(|_| Error::BadSignature)
     }
 }
@@ -238,6 +273,22 @@ mod tests {
             encoding::hex(&sk.public_key().to_bytes()),
             "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
         );
+    }
+
+    #[test]
+    fn http_signatures_are_separate_from_revision_signatures() {
+        let sk = SigningKey::generate().unwrap();
+        let pk = sk.public_key();
+        let base = b"\"@method\": GET\n\"@signature-params\": (\"@method\")";
+        let sig = sk.sign_http_message(base).unwrap();
+        pk.verify_http_message(base, &sig).unwrap();
+        assert!(pk.verify_http_message(b"\"@method\": PUT", &sig).is_err());
+        // A revision message can't be signed or verified as a request.
+        let h = ContentHash::of_bytes(b"revision");
+        let msg = revision_message(&h);
+        assert!(sk.sign_http_message(&msg).is_err());
+        let rev = sk.sign_revision(&h);
+        assert!(pk.verify_http_message(&msg, &rev.to_bytes()).is_err());
     }
 
     #[test]
