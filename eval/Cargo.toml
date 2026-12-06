@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ax-api.workspace = true
 ax-core.workspace = true
 ax-crypto.workspace = true
 ax-embed = { workspace = true, features = ["local"] }

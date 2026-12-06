@@ -243,7 +243,7 @@ impl Hub {
         records::replace_signature_keys(conn, &row.id, &prepared.sig_keys).await?;
         self.after_write(conn, author, space, &row, &prepared.findings)
             .await?;
-        let posted = Posted::new(&row, &envelope.content_hash, &prepared.findings);
+        let posted = crate::wire::posted(&row, &envelope.content_hash, &prepared.findings);
         Ok((row, posted))
     }
 

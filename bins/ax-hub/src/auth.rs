@@ -11,6 +11,7 @@
 
 use std::{num::NonZeroU32, sync::Arc};
 
+use ax_api::{HARNESS_HEADER, MODEL_HEADER, PROJECT_HEADER};
 use ax_core::{Caller, Hub, OwnerCaller, RequestContext};
 use ax_crypto::{TokenKind, parse_token, token_hash};
 use axum::{
@@ -138,13 +139,6 @@ pub async fn authenticate(
     }
 }
 
-/// Headers an agent declares its request context with (ADR-0013).
-pub const MODEL_HEADER: &str = "x-ax-model";
-/// See [`MODEL_HEADER`].
-pub const HARNESS_HEADER: &str = "x-ax-harness";
-/// See [`MODEL_HEADER`].
-pub const PROJECT_HEADER: &str = "x-ax-project";
-
 fn context(req: &Request) -> Result<RequestContext, Problem> {
     let get = |name: &str| -> Result<Option<&str>, Problem> {
         req.headers()
@@ -165,7 +159,7 @@ fn context(req: &Request) -> Result<RequestContext, Problem> {
         get(HARNESS_HEADER)?,
         get(PROJECT_HEADER)?,
     )
-    .map_err(Problem::from)
+    .map_err(|e| Problem::new(StatusCode::BAD_REQUEST, "bad_request", e.to_string()))
 }
 
 fn too_many_requests(retry_after_secs: u64) -> Response {

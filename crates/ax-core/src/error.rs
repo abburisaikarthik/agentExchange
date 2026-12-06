@@ -72,6 +72,12 @@ impl From<ax_store::sqlx::Error> for CoreError {
     }
 }
 
+impl From<ax_api::ContextError> for CoreError {
+    fn from(e: ax_api::ContextError) -> Self {
+        Self::BadRequest(e.to_string())
+    }
+}
+
 impl From<ax_schema::EnvelopeError> for CoreError {
     fn from(e: ax_schema::EnvelopeError) -> Self {
         Self::Internal(e.to_string())

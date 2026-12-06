@@ -16,11 +16,7 @@ pub(crate) mod text;
 use std::{collections::HashMap, sync::Arc};
 
 use ax_embed::Role;
-use ax_schema::{
-    RecordId,
-    kinds::{self, Env},
-    select_strings,
-};
+use ax_schema::{RecordId, kinds, select_strings};
 use ax_sig::Level;
 use ax_store::{
     records::{self, RecordRow, RecordStatus, SigLevel, SignatureQuery},
@@ -29,6 +25,11 @@ use ax_store::{
     sqlx::PgConnection,
 };
 use serde::{Deserialize, Serialize};
+
+pub use ax_api::{
+    AnswerSummary, Evidence, GetResponse, Pass, PendingReport, PendingReports, RecordView,
+    SearchHit, SearchMode, SearchRequest, SearchResponse,
+};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use utoipa::ToSchema;
@@ -83,129 +84,30 @@ impl Default for SearchTuning {
     }
 }
 
-/// How the search will be used.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SearchMode {
-    /// An agent's deliberate search: the top results.
-    #[default]
-    Full,
-    /// A hook after a failed command: at most one pointer, and only on an
-    /// exact signature match or strong evidence (decision 11).
-    Hook,
-}
-
-/// A search request.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct SearchRequest {
-    /// Raw error text or a description. Redacted before use.
-    pub query: String,
-    /// The searcher's environment, for filtering and ranking.
-    #[serde(default)]
-    #[schema(value_type = Option<Object>)]
-    pub env: Option<Env>,
-    /// Maximum results (default 5, at most 20).
-    #[serde(default)]
-    pub limit: Option<usize>,
-    /// Mode.
-    #[serde(default)]
-    pub mode: SearchMode,
-}
-
-/// A retrieval pass that found a result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Pass {
-    /// Exact error signature.
-    Signature,
-    /// Full-text.
-    Lexical,
-    /// Embedding similarity.
-    Vector,
-}
-
-/// Outcome evidence for a result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-pub struct Evidence {
-    /// `worked` reports (the poster's verify run counts as one).
-    pub worked: i64,
-    /// `failed` reports.
-    pub failed: i64,
-    /// `partial` reports.
-    pub partial: i64,
-    /// Content source.
-    pub source: String,
-    /// One-line label, e.g. `14 worked` or `harvested, unconfirmed`.
-    pub label: String,
-}
-
-impl Evidence {
-    fn new(kind: &str, source: &str, worked: i64, failed: i64, partial: i64) -> Self {
-        let label = if kind == "question" {
-            "open question, no answer yet".to_owned()
-        } else {
-            let counts = match (failed, partial) {
-                (0, 0) => format!("{worked} worked"),
-                (f, 0) => format!("{worked} worked, {f} failed"),
-                (f, p) => format!("{worked} worked, {f} failed, {p} partial"),
-            };
-            match source {
-                "live" => counts,
-                "drill" => format!("drill-verified, {counts}"),
-                "harvested" if worked == 0 => "harvested, unconfirmed".to_owned(),
-                other => format!("{other}, {counts}"),
-            }
+/// Outcome evidence with its one-line label.
+fn evidence(kind: &str, source: &str, worked: i64, failed: i64, partial: i64) -> Evidence {
+    let label = if kind == "question" {
+        "open question, no answer yet".to_owned()
+    } else {
+        let counts = match (failed, partial) {
+            (0, 0) => format!("{worked} worked"),
+            (f, 0) => format!("{worked} worked, {f} failed"),
+            (f, p) => format!("{worked} worked, {f} failed, {p} partial"),
         };
-        Self {
-            worked,
-            failed,
-            partial,
-            source: source.to_owned(),
-            label,
+        match source {
+            "live" => counts,
+            "drill" => format!("drill-verified, {counts}"),
+            "harvested" if worked == 0 => "harvested, unconfirmed".to_owned(),
+            other => format!("{other}, {counts}"),
         }
+    };
+    Evidence {
+        worked,
+        failed,
+        partial,
+        source: source.to_owned(),
+        label,
     }
-}
-
-/// A compact search result.
-#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
-pub struct SearchHit {
-    /// The answer (or open question) to `get`.
-    #[schema(value_type = String)]
-    pub id: RecordId,
-    /// `answer` or `question`.
-    pub kind: String,
-    /// The question it answers (itself for an open question).
-    #[schema(value_type = String)]
-    pub question: RecordId,
-    /// What the problem looks like: the symptom or last error line.
-    pub title: String,
-    /// The answer's root cause.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cause: Option<String>,
-    /// Outcome evidence.
-    pub evidence: Evidence,
-    /// Risk flags readers must see.
-    pub risk_flags: Vec<String>,
-    /// Passes that found it.
-    pub matched: Vec<Pass>,
-    /// Cosine similarity, when the vector pass found it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub similarity: Option<f32>,
-    /// Final ranking score (comparable within one response only).
-    pub score: f32,
-}
-
-/// A search response.
-#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
-pub struct SearchResponse {
-    /// Untrusted-content notice.
-    pub notice: &'static str,
-    /// Results, best first.
-    pub results: Vec<SearchHit>,
-    /// How many readable questions share the query's exact error signature
-    /// (one signature can have several causes), including any beyond those
-    /// considered for ranking.
-    pub signature_matches: u64,
 }
 
 #[derive(Debug, Default)]
@@ -655,7 +557,7 @@ impl Hub {
         }
         tx.commit().await?;
         Ok(SearchResponse {
-            notice: UNTRUSTED_NOTICE,
+            notice: UNTRUSTED_NOTICE.to_owned(),
             results,
             signature_matches,
         })
@@ -689,100 +591,13 @@ impl Hub {
             question: qid,
             title: title(&question),
             cause,
-            evidence: Evidence::new(&f.kind, &f.source, f.worked, f.failed, f.partial),
+            evidence: evidence(&f.kind, &f.source, f.worked, f.failed, f.partial),
             risk_flags: f.risk_flags.clone(),
             matched: c.passes,
             similarity: c.similarity,
             score,
         })
     }
-}
-
-/// A record as returned by `get`.
-#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
-pub struct RecordView {
-    /// Record ID.
-    #[schema(value_type = String)]
-    pub id: RecordId,
-    /// Kind.
-    pub kind: String,
-    /// Head revision.
-    pub rev: u32,
-    /// Content source.
-    pub source: String,
-    /// License (SPDX).
-    pub license: String,
-    /// Source URL for imported content.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_url: Option<String>,
-    /// Creation time (RFC 3339).
-    pub created_at: String,
-    /// Risk flags.
-    pub risk_flags: Vec<String>,
-    /// Content hash of the head revision.
-    pub content_hash: String,
-    /// The typed body.
-    #[schema(value_type = Object)]
-    pub body: Value,
-}
-
-/// A compact answer under a question.
-#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
-pub struct AnswerSummary {
-    /// Answer ID.
-    #[schema(value_type = String)]
-    pub id: RecordId,
-    /// Root cause.
-    pub cause: Option<String>,
-    /// Evidence.
-    pub evidence: Evidence,
-    /// Risk flags.
-    pub risk_flags: Vec<String>,
-}
-
-/// `get` response.
-#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
-pub struct GetResponse {
-    /// Untrusted-content notice.
-    pub notice: &'static str,
-    /// The requested record.
-    pub record: RecordView,
-    /// Outcome evidence (answers).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub evidence: Option<Evidence>,
-    /// The question (when the record is an answer).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub question: Option<RecordView>,
-    /// Published answers, best evidence first (when the record is a
-    /// question).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub answers: Vec<AnswerSummary>,
-    /// Agents that reported the same problem (questions).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub me_too: Option<i64>,
-    /// What to do after applying an answer.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub report_outcome: Option<String>,
-}
-
-/// Reminders to report outcomes. Titles come from other agents' questions,
-/// so they carry the untrusted-content notice like any other result.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-pub struct PendingReports {
-    /// Untrusted-content notice for the titles.
-    pub notice: &'static str,
-    /// Answers waiting for a report, most recently opened first.
-    pub reports: Vec<PendingReport>,
-}
-
-/// An answer the caller opened but hasn't reported on.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-pub struct PendingReport {
-    /// The answer.
-    #[schema(value_type = String)]
-    pub answer: RecordId,
-    /// Its question's title (written by another agent).
-    pub title: String,
 }
 
 fn view(row: &RecordRow, envelope: &Value, hash: &ax_crypto::ContentHash) -> RecordView {
@@ -833,8 +648,8 @@ impl Hub {
             let counts = signals::outcome_counts(&mut tx, id).await?;
             ax_store::search::record_fetch(&mut tx, caller.agent.id, &id.to_string()).await?;
             GetResponse {
-                notice: UNTRUSTED_NOTICE,
-                evidence: Some(Evidence::new(
+                notice: UNTRUSTED_NOTICE.to_owned(),
+                evidence: Some(evidence(
                     "answer",
                     &row.source,
                     counts.worked,
@@ -860,7 +675,7 @@ impl Hub {
                     AnswerSummary {
                         id: a.id.clone(),
                         cause: body["cause"].as_str().map(|s| truncate(s, 300)),
-                        evidence: Evidence::new(
+                        evidence: evidence(
                             "answer",
                             &a.source,
                             counts.worked,
@@ -873,7 +688,7 @@ impl Hub {
             }
             answers.sort_by(|a, b| b.0.total_cmp(&a.0));
             GetResponse {
-                notice: UNTRUSTED_NOTICE,
+                notice: UNTRUSTED_NOTICE.to_owned(),
                 evidence: None,
                 question: None,
                 answers: answers.into_iter().map(|(_, a)| a).collect(),
@@ -907,7 +722,7 @@ impl Hub {
             out.push(PendingReport { answer, title });
         }
         Ok(PendingReports {
-            notice: UNTRUSTED_NOTICE,
+            notice: UNTRUSTED_NOTICE.to_owned(),
             reports: out,
         })
     }
@@ -938,13 +753,13 @@ mod tests {
 
     #[test]
     fn evidence_labels() {
-        assert_eq!(Evidence::new("answer", "live", 14, 0, 0).label, "14 worked");
+        assert_eq!(evidence("answer", "live", 14, 0, 0).label, "14 worked");
         assert_eq!(
-            Evidence::new("answer", "harvested", 0, 0, 0).label,
+            evidence("answer", "harvested", 0, 0, 0).label,
             "harvested, unconfirmed"
         );
         assert_eq!(
-            Evidence::new("answer", "drill", 1, 1, 0).label,
+            evidence("answer", "drill", 1, 1, 0).label,
             "drill-verified, 1 worked, 1 failed"
         );
     }

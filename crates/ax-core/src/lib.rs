@@ -9,7 +9,6 @@
 //! here and never touch storage directly.
 
 mod commands;
-mod context;
 mod error;
 pub mod events;
 mod owner;
@@ -17,6 +16,7 @@ mod pipeline;
 mod questions;
 mod review;
 pub mod search;
+mod wire;
 
 use std::sync::Arc;
 
@@ -30,18 +30,17 @@ use ax_store::{
 };
 use uuid::Uuid;
 
-pub use commands::{
-    Ask, AskResult, MeToo, MeTooResult, PostAnswer, PostSolution, PostSolutionResult, Posted,
-    QuestionRef, ReportOutcome,
+// The wire types of `/v1` live in `ax-api`, shared with the clients.
+pub use ax_api::{
+    AgentView, Ask, AskResult, CreateAgent, CreateSpace, GetResponse, HeldRecord, IssuedSecret,
+    KeyView, ListOpenQuestions, MAX_CONTEXT_LEN, MeToo, MeTooResult, MyQuestion, MyQuestions,
+    OpenQuestionView, OpenQuestions, PostAnswer, PostSolution, PostSolutionResult, Posted,
+    QuestionRef, ReportOutcome, RequestContext, Review, ReviewResult, SearchHit, SearchMode,
+    SearchRequest, SearchResponse, SpaceView,
 };
-pub use context::{MAX_CONTEXT_LEN, RequestContext};
 pub use error::{CoreError, ErrorBody, Result};
-pub use owner::{
-    AgentView, CreateAgent, CreateSpace, HeldRecord, IssuedSecret, KeyView, OwnerCaller, SpaceView,
-};
-pub use questions::{ListOpenQuestions, MyQuestion, MyQuestions, OpenQuestionView, OpenQuestions};
-pub use review::{Review, ReviewResult};
-pub use search::{GetResponse, SearchHit, SearchMode, SearchRequest, SearchResponse, SearchTuning};
+pub use owner::OwnerCaller;
+pub use search::SearchTuning;
 
 /// The hub core. Cheap to share behind an `Arc`.
 pub struct Hub {

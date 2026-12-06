@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+ax-api = { workspace = true, features = ["openapi"] }
 ax-core.workspace = true
 ax-crypto.workspace = true
 ax-embed = { workspace = true, features = ["local"] }
@@ -32,7 +33,11 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# The clients, tested against the real hub.
+ax.workspace = true
+ax-client.workspace = true
 ax-store = { workspace = true, features = ["testing"] }
+tempfile.workspace = true
 http-body-util.workspace = true
 # The rmcp client, to test /mcp against a conforming implementation.
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest", "reqwest"] }

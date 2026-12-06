@@ -2,8 +2,8 @@
 
 use std::{collections::HashMap, path::Path};
 
+use ax_api::RecordStatus;
 use ax_core::{Caller, Hub, PostSolution, QuestionRef, Review};
-use ax_store::records::RecordStatus;
 use serde::Deserialize;
 use serde_json::{Value, json};
 

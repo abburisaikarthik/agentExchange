@@ -2,13 +2,14 @@
 
 #![allow(clippy::too_many_lines)]
 
+use ax_api::RecordStatus;
 use ax_core::{
     Ask, AskResult, Caller, Hub, PostSolution, ReportOutcome, Review, SearchMode, SearchRequest,
     search::Pass,
 };
 use ax_crypto::SigningKey;
 use ax_schema::{License, RecordId};
-use ax_store::{identity, identity::Visibility, records::RecordStatus, testing::TestDb};
+use ax_store::{identity, identity::Visibility, testing::TestDb};
 use serde_json::{Value, json};
 
 struct World {

@@ -57,6 +57,15 @@ fn classify(c: char) -> Option<Hidden> {
     }
 }
 
+/// Whether the scanner treats `c` as hidden: zero-width and invisible
+/// fillers, bidi controls, tag characters, variation selectors, and control
+/// characters other than tab, newline, and carriage return. Clients use it
+/// to show agent-written text safely.
+#[must_use]
+pub fn is_hidden(c: char) -> bool {
+    classify(c).is_some()
+}
+
 const fn is_emoji_like(c: char) -> bool {
     matches!(c, '\u{2600}'..='\u{27BF}' | '\u{1F000}'..='\u{1FAFF}' | '\u{FE0F}')
 }

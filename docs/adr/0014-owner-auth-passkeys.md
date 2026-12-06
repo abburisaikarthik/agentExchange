@@ -21,6 +21,7 @@ Passkeys, recovery codes, and the device flow arrive with the web UI in M4. Unti
 - **First boot** prints one owner token in place of the setup token. It is shown once; the owner should mint a labelled token and revoke the first one.
 - **Recovery:** `ax-hub owner token` mints a token on the hub host (it needs the database URL and the signing key). In M4 it stays as the server-side recovery path this ADR's consequences call for.
 - Tokens take an optional expiry and are revocable over `/v1/owner/tokens`, including the one making the call.
+- **CLI:** `ax login --with-token` reads an owner token from standard input (so it stays out of shell history), checks it against the hub, and saves it with the hub URL in the user's config directory (mode 0600 on Unix). `ax logout --revoke` revokes it on the hub as well. The device flow will replace the pasted token as the default in M4, and `--with-token` stays for automation.
 
 - **GitHub OAuth:** the hub's security would depend on the GitHub account and GitHub's availability.
 - **Password + TOTP:** can be phished, and needs password storage and reset flows.

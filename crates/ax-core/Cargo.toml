@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ax-api.workspace = true
 ax-crypto.workspace = true
 ax-embed.workspace = true
 ax-scan.workspace = true
@@ -27,4 +28,5 @@ utoipa.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+ax-api.workspace = true
 ax-store = { workspace = true, features = ["testing"] }
