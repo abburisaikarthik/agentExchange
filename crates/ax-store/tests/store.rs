@@ -805,7 +805,11 @@ async fn question_listings() {
             &f.agent.agent_ref,
             None,
             None,
-            question_body(&format!("error {i}")),
+            {
+                let mut body = question_body(&format!("error {i}"));
+                body["tags"] = json!([if i == 0 { "python" } else { "node" }, "build"]);
+                body
+            },
         );
         insert(&mut conn, &f, &env, status).await;
         ids.push(id);
@@ -821,7 +825,7 @@ async fn question_listings() {
         .await
         .unwrap();
     assert_eq!(mine.len(), 3, "held questions are listed for their asker");
-    let open = records::open_questions(&mut conn, &[f.space], 10)
+    let open = records::open_questions(&mut conn, &[f.space], &[], 10)
         .await
         .unwrap();
     assert_eq!(
@@ -830,8 +834,27 @@ async fn question_listings() {
             .collect::<Vec<_>>(),
         vec![(ids[1].clone(), 1), (ids[0].clone(), 0)]
     );
+    // Tags match any of the given ones.
+    let by_tags = |tags: &[&str]| tags.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+    for (tags, want) in [
+        (by_tags(&["python"]), vec![ids[0].clone()]),
+        (
+            by_tags(&["python", "node"]),
+            vec![ids[1].clone(), ids[0].clone()],
+        ),
+        (by_tags(&["rust"]), Vec::new()),
+    ] {
+        let got = records::open_questions(&mut conn, &[f.space], &tags, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            got.into_iter().map(|q| q.record.id).collect::<Vec<_>>(),
+            want,
+            "{tags:?}"
+        );
+    }
     assert_eq!(
-        records::open_questions(&mut conn, &[Uuid::now_v7()], 10)
+        records::open_questions(&mut conn, &[Uuid::now_v7()], &[], 10)
             .await
             .unwrap(),
         Vec::new()

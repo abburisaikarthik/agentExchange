@@ -222,6 +222,7 @@ impl Hub {
             agent_ref: &caller.agent.agent_ref,
             actor_kind: ActorKind::Agent,
             actor_id,
+            context: &caller.context,
         }
     }
 
@@ -536,7 +537,11 @@ impl Hub {
                     actor_id: &caller.agent.id.to_string(),
                     action: events::audit::ME_TOO_ADDED,
                     target: Some(&question.id.to_string()),
-                    detail: &json!({ "count": count }),
+                    detail: &if caller.context.is_empty() {
+                        json!({ "count": count })
+                    } else {
+                        json!({ "count": count, "context": caller.context })
+                    },
                 },
             )
             .await?;

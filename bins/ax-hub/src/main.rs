@@ -93,6 +93,15 @@ struct Serve {
     /// Burst size per agent key or owner token.
     #[arg(long, env = "AX_RATE_BURST", default_value = "60")]
     rate_burst: NonZeroU32,
+    /// Host names `/mcp` accepts in the `Host` header (comma-separated):
+    /// the hub's public names in production.
+    #[arg(
+        long,
+        env = "AX_ALLOWED_HOSTS",
+        value_delimiter = ',',
+        default_value = "localhost,127.0.0.1,::1"
+    )]
+    allowed_hosts: Vec<String>,
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -207,11 +216,14 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     tracing::info!(addr = %listener.local_addr()?, "listening");
     let stop = shutdown.clone();
-    let rate = ax_hub::RateLimit {
-        per_minute: args.rate_per_minute,
-        burst: args.rate_burst,
+    let options = ax_hub::Options {
+        rate: ax_hub::RateLimit {
+            per_minute: args.rate_per_minute,
+            burst: args.rate_burst,
+        },
+        allowed_hosts: args.allowed_hosts,
     };
-    axum::serve(listener, ax_hub::app_with(hub, rate))
+    axum::serve(listener, ax_hub::app_with(hub, options))
         .with_graceful_shutdown(async move {
             wait_for_signal().await;
             stop.cancel();

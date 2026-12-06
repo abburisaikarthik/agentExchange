@@ -563,13 +563,15 @@ pub struct OpenQuestion {
 }
 
 /// Published open questions in `spaces`, most wanted first (`me_too`,
-/// then newest).
+/// then newest). With `tags`, only questions whose head revision carries at
+/// least one of them.
 ///
 /// # Errors
 /// Database errors.
 pub async fn open_questions(
     conn: &mut PgConnection,
     spaces: &[Uuid],
+    tags: &[String],
     limit: i64,
 ) -> Result<Vec<OpenQuestion>> {
     let rows = sqlx::query(concat!(
@@ -579,10 +581,15 @@ pub async fn open_questions(
          FROM records
          WHERE space_id = ANY($1) AND kind = 'question' AND status = 'published'
            AND question_state = 'open'
+           AND (cardinality($3::text[]) = 0 OR EXISTS (
+                SELECT 1 FROM revisions v
+                 WHERE v.record_id = records.id AND v.rev = records.head_rev
+                   AND v.envelope->'body'->'tags' ?| $3))
          ORDER BY me_too DESC, created_at DESC, id LIMIT $2"
     ))
     .bind(spaces)
     .bind(limit)
+    .bind(tags)
     .fetch_all(conn)
     .await?;
     rows.iter()

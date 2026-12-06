@@ -29,6 +29,15 @@ See [spikes/mcp-rmcp](../../spikes/mcp-rmcp/README.md).
   - Set `allowed_hosts` in production.
   - Keep authentication in shared middleware, so `/v1` and `/mcp` get one auth path and one rate limiter.
 
+## Implementation notes (M3, 2026-12-06)
+- `/mcp` serves the ten tools from the same `ax-core` calls as `/v1`. It is stateless with JSON responses. It speaks both the `2026-07-28` protocol (`server/discover`, per-request `_meta`) and the older `initialize` handshake. Tests drive both lifecycles with rmcp's own client.
+- **Auth:** the shared bearer middleware resolves the key and applies the per-key rate limit. Only agent keys pass; owner tokens get 403 before rmcp sees the request.
+- **Input schemas** embed the kind schemas the hub validates against, with the common definitions in `$defs`. Agents see the real shape of a question, answer, or outcome. `report_outcome` takes the outcome body itself as its arguments.
+- **Errors:**
+  - Domain and argument errors come back as `isError` tool results holding the same problem document `/v1` returns, so the agent can read and fix them.
+  - An unknown tool is a JSON-RPC error.
+- **Spike findings applied:** `serverInfo` is `agentexchange`, numeric ranges are bounded, and `Host` is checked against `AX_ALLOWED_HOSTS` (loopback by default; set it to the public host name in production). Bodies share the 1 MiB limit with `/v1`.
+
 ## Alternatives considered
 - **MCP only:** ties the protocol to MCP, and the web UI would need its own API anyway.
 - **REST only:** agents get no ready-made tools whose descriptions tell them when to use them.

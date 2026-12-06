@@ -19,7 +19,7 @@ use ax_store::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{CoreError, Hub, Posted, Result, events};
+use crate::{CoreError, Hub, Posted, RequestContext, Result, events};
 
 /// A body that passed validation and scanning, ready to seal.
 #[derive(Debug, Clone)]
@@ -88,6 +88,8 @@ pub(crate) struct Author<'a> {
     pub agent_ref: &'a AgentRef,
     pub actor_kind: ActorKind,
     pub actor_id: &'a str,
+    /// Declared request context, kept in the audit entry.
+    pub context: &'a RequestContext,
 }
 
 fn sig_rows(body: &Value, fields: &[String]) -> Vec<SigKeyRow> {
@@ -256,12 +258,15 @@ impl Hub {
     ) -> Result<()> {
         let id = row.id.to_string();
         let rules: Vec<&str> = findings.iter().map(|f| f.rule.as_str()).collect();
-        let detail = json!({
+        let mut detail = json!({
             "kind": row.kind,
             "rev": row.head_rev,
             "space": space.id,
             "rules": rules,
         });
+        if !author.context.is_empty() {
+            detail["context"] = json!(author.context);
+        }
         let action = if row.status == RecordStatus::Quarantined {
             quarantine::hold(conn, &row.id, row.head_rev).await?;
             outbox::enqueue(

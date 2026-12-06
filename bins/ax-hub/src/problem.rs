@@ -104,32 +104,48 @@ impl IntoResponse for Problem {
 /// Handler result.
 pub type ApiResult<T> = Result<T, Problem>;
 
-/// Turn an error response that is not a problem document (the body-limit
-/// and timeout layers, axum's 405) into one with the same status, keeping
-/// headers such as `Allow` and `Retry-After`.
-#[must_use]
-pub fn as_problem(res: Response) -> Response {
-    let status = res.status();
-    let is_problem = res
-        .headers()
+/// Longest plain-text error body kept as a problem's `detail`.
+const MAX_DETAIL: usize = 2048;
+
+fn is_json(res: &Response) -> bool {
+    res.headers()
         .get(header::CONTENT_TYPE)
-        .is_some_and(|v| v == PROBLEM_JSON);
-    if is_problem || !(status.is_client_error() || status.is_server_error()) {
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|essence| essence.trim().ends_with("json"))
+}
+
+/// Turn an error response without a JSON body (the body-limit and timeout
+/// layers, axum's 405, rmcp's transport errors) into a problem document
+/// with the same status and headers, such as `Allow` and `Retry-After`.
+/// A short text body becomes the `detail`. JSON bodies, problem documents
+/// and MCP's JSON-RPC errors alike, pass through.
+pub async fn normalize(res: Response) -> Response {
+    let status = res.status();
+    if !(status.is_client_error() || status.is_server_error()) || is_json(&res) {
         return res;
     }
-    let detail = match status {
-        StatusCode::NOT_FOUND => "no such endpoint",
-        StatusCode::METHOD_NOT_ALLOWED => "method not allowed here",
-        StatusCode::PAYLOAD_TOO_LARGE => "the request body is too large",
-        StatusCode::SERVICE_UNAVAILABLE => "the request took too long",
-        s if s.is_server_error() => "internal error",
-        _ => "the request was refused",
-    };
-    let code = code_for(status);
-    let (mut parts, _) = res.into_parts();
+    let (mut parts, body) = res.into_parts();
+    let text = axum::body::to_bytes(body, MAX_DETAIL)
+        .await
+        .ok()
+        .and_then(|b| String::from_utf8(b.to_vec()).ok())
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty());
+    let detail = text.unwrap_or_else(|| {
+        match status {
+            StatusCode::NOT_FOUND => "no such endpoint",
+            StatusCode::METHOD_NOT_ALLOWED => "method not allowed here",
+            StatusCode::PAYLOAD_TOO_LARGE => "the request body is too large",
+            StatusCode::SERVICE_UNAVAILABLE => "the request took too long",
+            s if s.is_server_error() => "internal error",
+            _ => "the request was refused",
+        }
+        .to_owned()
+    });
     parts.headers.remove(header::CONTENT_TYPE);
     parts.headers.remove(header::CONTENT_LENGTH);
-    let mut out = Problem::new(status, code, detail).into_response();
+    let mut out = Problem::new(status, code_for(status), detail).into_response();
     out.headers_mut().extend(parts.headers);
     out
 }
@@ -148,26 +164,28 @@ pub fn code_for(status: StatusCode) -> &'static str {
     }
 }
 
-/// [`as_problem`] as middleware.
-pub async fn normalize(res: Response) -> Response {
-    as_problem(res)
-}
-
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
 
     use super::*;
 
-    #[test]
-    fn bare_error_responses_become_problems() {
+    async fn json_of(res: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn bare_error_responses_become_problems() {
         let res = Response::builder()
             .status(StatusCode::SERVICE_UNAVAILABLE)
             .header(header::RETRY_AFTER, "5")
             .header(header::CONTENT_LENGTH, "0")
             .body(Body::empty())
             .unwrap();
-        let res = as_problem(res);
+        let res = normalize(res).await;
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(res.headers()[header::CONTENT_TYPE], PROBLEM_JSON);
         assert_eq!(res.headers()[header::RETRY_AFTER], "5");
@@ -175,13 +193,35 @@ mod tests {
             res.headers().get_all(header::CONTENT_TYPE).iter().count(),
             1
         );
+        assert_eq!(json_of(res).await["code"], "timeout");
 
-        // Successes and existing problems pass through untouched.
-        let ok = as_problem(Response::new(Body::from("ok")));
+        // A text body is kept as the detail.
+        let res = Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from("Forbidden: Host header is not allowed"))
+            .unwrap();
+        let body = json_of(normalize(res).await).await;
+        assert_eq!(body["detail"], "Forbidden: Host header is not allowed");
+        assert_eq!(body["code"], "bad_request");
+    }
+
+    #[tokio::test]
+    async fn successes_and_json_errors_pass_through() {
+        let ok = normalize(Response::new(Body::from("ok"))).await;
         assert_eq!(ok.status(), StatusCode::OK);
         assert_eq!(ok.headers().get(header::CONTENT_TYPE), None);
+        let rpc = Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"x"}}"#,
+            ))
+            .unwrap();
+        let rpc = normalize(rpc).await;
+        assert_eq!(rpc.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(json_of(rpc).await["error"]["code"], -32602);
         let p = Problem::new(StatusCode::CONFLICT, "conflict", "x").into_response();
-        let p = as_problem(p);
-        assert_eq!(p.status(), StatusCode::CONFLICT);
+        assert_eq!(normalize(p).await.status(), StatusCode::CONFLICT);
     }
 }

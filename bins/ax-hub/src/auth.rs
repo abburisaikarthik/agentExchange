@@ -11,7 +11,7 @@
 
 use std::{num::NonZeroU32, sync::Arc};
 
-use ax_core::{Caller, Hub, OwnerCaller};
+use ax_core::{Caller, Hub, OwnerCaller, RequestContext};
 use ax_crypto::{TokenKind, parse_token, token_hash};
 use axum::{
     extract::{FromRequestParts, Request, State},
@@ -119,10 +119,16 @@ pub async fn authenticate(
         None => Ok(None),
     };
     match resolved {
-        Ok(Some(p)) => {
+        Ok(Some(mut p)) => {
             if let Err(not_until) = state.limiter.check_key(&hash) {
                 let wait = not_until.wait_time_from(DefaultClock::default().now());
                 return too_many_requests(wait.as_secs() + 1);
+            }
+            if let Principal::Agent(caller) = &mut p {
+                match context(&req) {
+                    Ok(c) => caller.context = c,
+                    Err(problem) => return problem.into_response(),
+                }
             }
             req.extensions_mut().insert(p);
             next.run(req).await
@@ -130,6 +136,36 @@ pub async fn authenticate(
         Ok(None) => Problem::unauthorized("unknown, revoked, or expired token").into_response(),
         Err(e) => Problem::from(e).into_response(),
     }
+}
+
+/// Headers an agent declares its request context with (ADR-0013).
+pub const MODEL_HEADER: &str = "x-ax-model";
+/// See [`MODEL_HEADER`].
+pub const HARNESS_HEADER: &str = "x-ax-harness";
+/// See [`MODEL_HEADER`].
+pub const PROJECT_HEADER: &str = "x-ax-project";
+
+fn context(req: &Request) -> Result<RequestContext, Problem> {
+    let get = |name: &str| -> Result<Option<&str>, Problem> {
+        req.headers()
+            .get(name)
+            .map(|v| {
+                v.to_str().map_err(|_| {
+                    Problem::new(
+                        StatusCode::BAD_REQUEST,
+                        "bad_request",
+                        format!("{name} must be printable ASCII"),
+                    )
+                })
+            })
+            .transpose()
+    };
+    RequestContext::new(
+        get(MODEL_HEADER)?,
+        get(HARNESS_HEADER)?,
+        get(PROJECT_HEADER)?,
+    )
+    .map_err(Problem::from)
 }
 
 fn too_many_requests(retry_after_secs: u64) -> Response {
