@@ -281,6 +281,7 @@ dependencies = [
  "axum",
  "clap",
  "data-encoding",
+ "futures-util",
  "governor",
  "http-body-util",
  "rmcp",

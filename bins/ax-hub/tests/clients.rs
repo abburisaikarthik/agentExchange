@@ -615,6 +615,172 @@ async fn the_cli_manages_agents_keys_tokens_and_review() {
     assert!(run.out.contains("token refused"), "{}", run.out);
 }
 
+#[tokio::test]
+async fn spaces_move_between_hubs_with_the_sdk_and_the_cli() {
+    let (Some(a), Some(b)) = (world().await, world().await) else {
+        return;
+    };
+    let (hub_a, hub_b) = (a.serve().await, b.serve().await);
+    let owner_a = Client::new(&hub_a).unwrap().with_token(&a.owner).unwrap();
+    let owner_b = Client::new(&hub_b).unwrap().with_token(&b.owner).unwrap();
+    let poster = agent_client(&owner_a, &hub_a, "poster", &RequestContext::default()).await;
+    poster
+        .post_solution(&PostSolution {
+            question: question(ERR),
+            answer: answer(),
+            space: None,
+            confirm_new: false,
+        })
+        .await
+        .unwrap();
+
+    // The SDK: export from A, import into another space on B.
+    let file = owner_a.export_space("default").await.unwrap();
+    owner_b
+        .create_space(&CreateSpace {
+            name: "copy".into(),
+            visibility: None,
+        })
+        .await
+        .unwrap();
+    let summary = owner_b.import(file.clone(), Some("copy")).await.unwrap();
+    assert_eq!((summary.imported, summary.space.as_str()), (2, "copy"));
+    assert_eq!(
+        owner_a.export_space("nowhere").await.unwrap_err().code(),
+        Some("not_found")
+    );
+
+    // The CLI, into a fresh hub C.
+    let Some(c) = world().await else { return };
+    let hub_c = c.serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (config_a, config_c) = (dir.path().join("a.toml"), dir.path().join("c.toml"));
+    let path = dir.path().join("default.jsonl");
+    let path_str = path.to_str().unwrap();
+    let run = ax_env(
+        &config_a,
+        &hub_a,
+        Some(&a.owner),
+        "",
+        &["export", "default", "-o", path_str],
+    )
+    .await;
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert!(
+        run.err.contains("Exported 2 revisions of space default"),
+        "{}",
+        run.err
+    );
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written.lines().count(), 3);
+    // To standard output, and a JSON summary with -o.
+    let run = ax_env(
+        &config_a,
+        &hub_a,
+        Some(&a.owner),
+        "",
+        &["export", "default"],
+    )
+    .await;
+    assert_eq!(run.out.lines().count(), 3, "{}", run.out);
+    let run = ax_env(
+        &config_a,
+        &hub_a,
+        Some(&a.owner),
+        "",
+        &["--json", "export", "default", "-o", path_str],
+    )
+    .await;
+    let done: Value = serde_json::from_str(&run.out).unwrap();
+    assert_eq!(done["revisions"], 2);
+    assert_eq!(done["hub_id"], a.hub.hub_id().to_string());
+
+    let run = ax_env(&config_c, &hub_c, Some(&c.owner), "", &["import", path_str]).await;
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert!(
+        run.err
+            .contains("2 new, 0 held for review, 0 already here, 0 refused"),
+        "{}",
+        run.err
+    );
+    // Again, from standard input, as JSON: nothing new.
+    let run = ax_env(
+        &config_c,
+        &hub_c,
+        Some(&c.owner),
+        &written,
+        &["--json", "import", "-"],
+    )
+    .await;
+    assert!(run.error.is_none(), "{:?}", run.error);
+    let again: Value = serde_json::from_str(&run.out).unwrap();
+    assert_eq!(
+        (again["imported"].clone(), again["skipped"].clone()),
+        (json!(0), json!(2))
+    );
+
+    // An altered file: the rest imports, the refusal is reported, and the
+    // command fails.
+    let mut lines: Vec<Value> = written
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    lines[2]["body"]["cause"] = json!("tampered\u{202e} cause");
+    let mut tampered = String::new();
+    for l in &lines {
+        tampered.push_str(&l.to_string());
+        tampered.push('\n');
+    }
+    let bad = dir.path().join("bad.jsonl");
+    std::fs::write(&bad, tampered).unwrap();
+    let Some(d) = world().await else { return };
+    let hub_d = d.serve().await;
+    let config_d = dir.path().join("d.toml");
+    let run = ax_env(
+        &config_d,
+        &hub_d,
+        Some(&d.owner),
+        "",
+        &["import", bad.to_str().unwrap()],
+    )
+    .await;
+    assert!(
+        run.error
+            .unwrap()
+            .contains("1 of the file's revisions were refused")
+    );
+    assert!(run.err.contains("1 new"), "{}", run.err);
+    assert!(
+        run.err.contains("line 3 ax:") && run.err.contains("hash_mismatch"),
+        "{}",
+        run.err
+    );
+
+    // Not an export, or too big to import: refused before uploading.
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, "hello\n").unwrap();
+    let run = ax_env(
+        &config_d,
+        &hub_d,
+        Some(&d.owner),
+        "",
+        &["import", notes.to_str().unwrap()],
+    )
+    .await;
+    assert!(run.error.unwrap().contains("not an agentExchange export"));
+    let big = dir.path().join("big.jsonl");
+    std::fs::write(&big, vec![b' '; ax_api::MAX_IMPORT_BYTES + 1]).unwrap();
+    let run = ax_env(
+        &config_d,
+        &hub_d,
+        Some(&d.owner),
+        "",
+        &["import", big.to_str().unwrap()],
+    )
+    .await;
+    assert!(run.error.unwrap().contains("larger than 64 MiB"));
+}
+
 /// Connect an MCP client to a bridge serving on an in-memory pipe.
 async fn bridged(
     opts: mcp::Options,

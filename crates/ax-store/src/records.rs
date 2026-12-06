@@ -3,7 +3,7 @@
 use std::{fmt, str::FromStr};
 
 use ax_crypto::ContentHash;
-use ax_schema::{Envelope, RecordId};
+use ax_schema::{Envelope, RecordId, Source};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgConnection, Row, postgres::PgRow};
@@ -156,6 +156,9 @@ pub struct NewRecord<'a> {
     pub risk_flags: &'a [String],
     /// Scanner findings.
     pub findings: &'a Value,
+    /// The provenance this hub vouches for: the envelope's own for records
+    /// made here; for imports, never a verification no hub here made.
+    pub source: Source,
 }
 
 /// A signature index entry.
@@ -314,7 +317,7 @@ pub async fn insert(conn: &mut PgConnection, new: NewRecord<'_>) -> Result<Recor
     .bind(u.parent.as_ref().map(ToString::to_string))
     .bind(new.status.as_str())
     .bind(question_state)
-    .bind(u.source.as_str())
+    .bind(new.source.as_str())
     .bind(u.license.as_str())
     .bind(u.source_url.as_deref())
     .bind(new.risk_flags)
@@ -358,9 +361,11 @@ pub async fn append(
         });
     }
     insert_revision(&mut *conn, envelope, raw, findings).await?;
+    // A tombstone keeps the record's kind, and with it the kind version.
     let row = sqlx::query(concat!(
-        "UPDATE records SET head_rev = $2, kind_version = $3, status = $4, risk_flags = $5,
-                license = $6, updated_at = $7
+        "UPDATE records SET head_rev = $2,
+                kind_version = CASE WHEN kind = $8 THEN $3 ELSE kind_version END,
+                status = $4, risk_flags = $5, license = $6, updated_at = $7
          WHERE id = $1 RETURNING ",
         record_columns!(),
         ""
@@ -372,9 +377,42 @@ pub async fn append(
     .bind(risk_flags)
     .bind(u.license.as_str())
     .bind(u.created_at.as_datetime())
+    .bind(u.kind.as_str())
     .fetch_one(conn)
     .await?;
     record_from_row(&row)
+}
+
+/// One page of a space's export (`fed/v1` section 8): revisions of
+/// records `origin` created in `space`, after `after_seq` in commit order.
+/// Published records contribute every revision; deleted records only their
+/// tombstone, so a deletion travels without the deleted content. Held and
+/// rejected records contribute nothing.
+///
+/// # Errors
+/// Database errors.
+pub async fn export_page(
+    conn: &mut PgConnection,
+    space: Uuid,
+    origin: &str,
+    after_seq: i64,
+    limit: i64,
+) -> Result<Vec<StoredRevision>> {
+    let rows = sqlx::query(
+        "SELECT v.record_id, v.rev, v.envelope, v.content_hash, v.findings, v.seq
+         FROM revisions v JOIN records r ON r.id = v.record_id
+         WHERE r.space_id = $1 AND r.origin = $2 AND v.seq > $3
+           AND (r.status = 'published'
+                OR (r.status = 'deleted' AND v.rev = r.head_rev AND v.kind = 'tombstone'))
+         ORDER BY v.seq LIMIT $4",
+    )
+    .bind(space)
+    .bind(origin)
+    .bind(after_seq)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(revision_from_row).collect()
 }
 
 /// Get a record row.
@@ -392,6 +430,78 @@ pub async fn get(conn: &mut PgConnection, id: &RecordId) -> Result<RecordRow> {
     .await
     .map_err(not_found(format!("record {id}")))?;
     record_from_row(&row)
+}
+
+/// A record deleted on its origin hub before this hub had it: the
+/// tombstone's identity, kept so the record can't come back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deletion {
+    /// The space the tombstone was imported into.
+    pub space_id: Uuid,
+    /// The tombstone's revision.
+    pub rev: u32,
+    /// The tombstone's content hash.
+    pub content_hash: ContentHash,
+}
+
+/// Serialize work on one record ID until the transaction ends, whether or
+/// not the record exists yet (`FOR UPDATE` locks only rows that do).
+///
+/// # Errors
+/// Storage errors.
+pub async fn lock_id(conn: &mut PgConnection, id: &RecordId) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(id.to_string())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// The deletion recorded for a record this hub never had, if any.
+///
+/// # Errors
+/// Storage errors.
+pub async fn deletion(conn: &mut PgConnection, id: &RecordId) -> Result<Option<Deletion>> {
+    let row = sqlx::query("SELECT space_id, rev, content_hash FROM deleted_records WHERE id = $1")
+        .bind(id.to_string())
+        .fetch_optional(conn)
+        .await?;
+    row.map(|row| {
+        Ok(Deletion {
+            space_id: row.try_get("space_id")?,
+            rev: to_u32(row.try_get("rev")?)?,
+            content_hash: row
+                .try_get::<String, _>("content_hash")?
+                .parse()
+                .map_err(corrupt)?,
+        })
+    })
+    .transpose()
+}
+
+/// Record that `tombstone` deleted a record this hub never had, in
+/// `space`. Revisions of that record are refused from then on.
+///
+/// # Errors
+/// Storage errors.
+pub async fn record_deletion(
+    conn: &mut PgConnection,
+    tombstone: &Envelope,
+    space: Uuid,
+) -> Result<()> {
+    let u = &tombstone.unsigned;
+    sqlx::query(
+        "INSERT INTO deleted_records (id, origin, space_id, rev, content_hash)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(u.id.to_string())
+    .bind(u.origin.to_string())
+    .bind(space)
+    .bind(to_i32(u.rev)?)
+    .bind(tombstone.content_hash.to_string())
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Get a record row, locking it for the rest of the transaction.

@@ -31,22 +31,17 @@ pub fn clean_message(s: &str) -> Cow<'_, str> {
 /// # Errors
 /// Serialization failures.
 pub fn safe_json(value: &impl Serialize) -> serde_json::Result<String> {
-    let text = serde_json::to_string_pretty(value)?;
-    if !text.chars().any(ax_scan::is_hidden) {
-        return Ok(text);
-    }
-    let mut out = String::with_capacity(text.len() + 16);
-    for c in text.chars() {
-        if ax_scan::is_hidden(c) {
-            let mut units = [0_u16; 2];
-            for unit in c.encode_utf16(&mut units) {
-                let _ = write!(out, "\\u{unit:04x}");
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    Ok(out)
+    Ok(ax_scan::escape_hidden_json(serde_json::to_string_pretty(
+        value,
+    )?))
+}
+
+/// [`safe_json`] on one line, for JSON Lines output.
+///
+/// # Errors
+/// Serialization failures.
+pub fn safe_json_line(value: &impl Serialize) -> serde_json::Result<String> {
+    Ok(ax_scan::escape_hidden_json(serde_json::to_string(value)?))
 }
 
 fn escape(s: &str, hide: impl Fn(char) -> bool) -> Cow<'_, str> {
@@ -163,6 +158,15 @@ mod tests {
         );
         let back: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(back, value);
+        let line = safe_json_line(&value).unwrap();
+        assert!(
+            !line.contains('\n') && !line.chars().any(ax_scan::is_hidden),
+            "{line}"
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            value
+        );
     }
 
     #[test]

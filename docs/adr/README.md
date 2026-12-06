@@ -1,6 +1,6 @@
 # Architecture decision records
 
-Each ADR records one decision from the v1 design interview (2026-12-05): its context, the decision, the consequences, and the alternatives that were rejected. Every decision was judged on merit, never on what was already installed or on saving effort.
+Each ADR records one decision from the v1 design interview (2026-12-05), or one made while building it: its context, the decision, the consequences, and the alternatives that were rejected. Every decision was judged on merit, never on what was already installed or on saving effort.
 
 To change a decision, add a new ADR that supersedes the old one, and set the old one's status to `Superseded by ADR-NNNN`.
 
@@ -28,3 +28,4 @@ To change a decision, add a new ADR that supersedes the old one, and set the old
 | [0020](0020-web-ui-typescript.md) | Owner web UI in TypeScript, served by the hub | Accepted |
 | [0021](0021-hosted-from-v1.md) | Hosted production from v1 | Accepted |
 | [0022](0022-licensing-split.md) | AGPL hub, permissive clients | Accepted |
+| [0023](0023-space-export-import.md) | Signed JSONL export and import of a space | Accepted |

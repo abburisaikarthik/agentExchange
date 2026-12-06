@@ -7,7 +7,7 @@ mod common;
 
 use std::num::NonZeroU32;
 
-use ax_hub::{Options, RateLimit};
+use ax_hub::{BulkLimits, Options, RateLimit};
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
@@ -39,6 +39,8 @@ async fn public_endpoints_describe_the_hub() {
         "/v1/solutions",
         "/v1/questions",
         "/v1/owner/review/{id}",
+        "/v1/owner/spaces/{name}/export",
+        "/v1/owner/import",
     ] {
         assert!(
             paths.contains_key(p),
@@ -559,4 +561,233 @@ async fn agents_declare_context_and_filter_open_questions() {
         )
         .await;
     assert_problem(&r, StatusCode::BAD_REQUEST, "bad_request");
+}
+
+fn bearer(method: Method, uri: &str, token: &str, body: Body) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, ax_api::EXPORT_MEDIA_TYPE)
+        .body(body)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn spaces_travel_between_hubs_as_signed_jsonl() {
+    let (Some(a), Some(b)) = (world().await, world().await) else {
+        return;
+    };
+    let poster = a.agent("poster").await;
+    let r = a
+        .call(
+            Method::POST,
+            "/v1/solutions",
+            Some(&poster),
+            Some(json!({ "question": question(ERR), "answer": answer() })),
+        )
+        .await;
+    assert!(r.status.is_success(), "{:?}", r.body);
+
+    let export = "/v1/owner/spaces/default/export";
+    let r = a
+        .raw(bearer(Method::GET, export, &a.owner, Body::empty()))
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.content_type, "application/x-ndjson");
+    let text = r.body.as_str().unwrap().to_owned();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert_eq!(lines[0]["format"], "agentexchange-export");
+    assert_eq!(lines[0]["hub_id"], a.hub.hub_id().to_string());
+    assert_eq!(lines[1]["kind"], "question");
+    assert_eq!(lines[2]["kind"], "answer");
+
+    // Owner tokens only, and only the owner's spaces.
+    let r = a.call(Method::GET, export, Some(&poster), None).await;
+    assert_problem(&r, StatusCode::FORBIDDEN, "forbidden");
+    let r = a
+        .call(
+            Method::GET,
+            "/v1/owner/spaces/nowhere/export",
+            Some(&a.owner),
+            None,
+        )
+        .await;
+    assert_problem(&r, StatusCode::NOT_FOUND, "not_found");
+    let reader = b.agent("reader").await;
+    let r = b
+        .raw(bearer(
+            Method::POST,
+            "/v1/owner/import",
+            &reader,
+            Body::from(text.clone()),
+        ))
+        .await;
+    assert_problem(&r, StatusCode::FORBIDDEN, "forbidden");
+
+    let r = b
+        .raw(bearer(
+            Method::POST,
+            "/v1/owner/import",
+            &b.owner,
+            Body::from(text.clone()),
+        ))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["imported"], 2);
+    assert_eq!(r.body["hub_id"], a.hub.hub_id().to_string());
+    let r = b
+        .raw(bearer(
+            Method::POST,
+            "/v1/owner/import",
+            &b.owner,
+            Body::from(text.clone()),
+        ))
+        .await;
+    assert_eq!(
+        (r.body["imported"].clone(), r.body["skipped"].clone()),
+        (json!(0), json!(2))
+    );
+    let r = b
+        .raw(bearer(
+            Method::POST,
+            "/v1/owner/import?space=nowhere",
+            &b.owner,
+            Body::from(text.clone()),
+        ))
+        .await;
+    assert_problem(&r, StatusCode::NOT_FOUND, "not_found");
+    let r = b
+        .raw(bearer(
+            Method::POST,
+            "/v1/owner/import",
+            &b.owner,
+            Body::from("{}\n"),
+        ))
+        .await;
+    assert_problem(&r, StatusCode::BAD_REQUEST, "bad_request");
+
+    // Bulk routes take bodies past the 1 MiB limit of the others, up to
+    // their own.
+    let header = text.lines().next().unwrap();
+    let padded = format!("{header}\n{}", "\n".repeat(2 << 20));
+    let r = b
+        .raw(bearer(
+            Method::POST,
+            "/v1/owner/import",
+            &b.owner,
+            Body::from(padded),
+        ))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let huge = vec![b'\n'; ax_api::MAX_IMPORT_BYTES + 1];
+    let r = b
+        .raw(bearer(
+            Method::POST,
+            "/v1/owner/import",
+            &b.owner,
+            Body::from(huge),
+        ))
+        .await;
+    assert_problem(&r, StatusCode::PAYLOAD_TOO_LARGE, "too_large");
+}
+
+/// A request body that never arrives.
+fn never() -> Body {
+    Body::from_stream(futures_util::stream::pending::<
+        Result<Vec<u8>, std::io::Error>,
+    >())
+}
+
+#[tokio::test]
+async fn one_import_at_a_time_per_owner_refused_before_its_body_is_read() {
+    let Some(w) = world().await else { return };
+    let import = || bearer(Method::POST, "/v1/owner/import", &w.owner, never());
+
+    // An import still uploading holds the owner's import slot.
+    let app = w.app.clone();
+    let first = tokio::spawn(tower::ServiceExt::oneshot(app, import()));
+    let small = || {
+        bearer(
+            Method::POST,
+            "/v1/owner/import",
+            &w.owner,
+            Body::from("{}\n"),
+        )
+    };
+    let mut busy = false;
+    for _ in 0..250 {
+        if w.raw(small()).await.status == StatusCode::SERVICE_UNAVAILABLE {
+            busy = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(busy, "the first import never took the slot");
+    // A second import is refused at once, without waiting for its body
+    // (which never comes: reading it first would hang).
+    let r = tokio::time::timeout(std::time::Duration::from_secs(5), w.raw(import()))
+        .await
+        .expect("a refused import must not wait for its body");
+    assert_problem(&r, StatusCode::SERVICE_UNAVAILABLE, "busy");
+
+    // The slot comes back when the first import goes away.
+    first.abort();
+    let _ = first.await;
+    let r = w
+        .raw(bearer(
+            Method::POST,
+            "/v1/owner/import",
+            &w.owner,
+            Body::from("{}\n"),
+        ))
+        .await;
+    assert_problem(&r, StatusCode::BAD_REQUEST, "bad_request");
+}
+
+#[tokio::test]
+async fn stalled_and_trickling_uploads_lose_their_import_slot() {
+    use std::time::Duration;
+    let Some(w) = world_with(Options {
+        bulk: BulkLimits {
+            stall: Duration::from_millis(300),
+            min_upload_rate: 1 << 20,
+            ..BulkLimits::default()
+        },
+        ..Options::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let import = |body| bearer(Method::POST, "/v1/owner/import", &w.owner, body);
+    let slot_is_free = || async {
+        let r = w.raw(import(Body::from("{}\n"))).await;
+        assert_problem(&r, StatusCode::BAD_REQUEST, "bad_request");
+    };
+
+    // An upload that stops sending is cut off once the stall limit passes.
+    let r = tokio::time::timeout(Duration::from_secs(10), w.raw(import(never())))
+        .await
+        .expect("a stalled upload must be cut off");
+    assert_problem(&r, StatusCode::REQUEST_TIMEOUT, "timeout");
+    assert!(r.body["detail"].as_str().unwrap().contains("stopped"));
+    slot_is_free().await;
+
+    // So is one that sends a byte now and then: never stalled, but far
+    // slower than the minimum rate.
+    let trickle = Body::from_stream(futures_util::stream::unfold((), |()| async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Some((Ok::<_, std::io::Error>(vec![b'\n']), ()))
+    }));
+    let r = tokio::time::timeout(Duration::from_secs(10), w.raw(import(trickle)))
+        .await
+        .expect("a trickling upload must be cut off");
+    assert_problem(&r, StatusCode::REQUEST_TIMEOUT, "timeout");
+    assert!(r.body["detail"].as_str().unwrap().contains("too slow"));
+    slot_is_free().await;
 }

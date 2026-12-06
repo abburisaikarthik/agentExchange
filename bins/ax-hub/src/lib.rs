@@ -13,7 +13,8 @@ use std::{sync::Arc, time::Duration};
 
 use ax_core::Hub;
 use axum::{
-    Router,
+    Extension, Router,
+    extract::DefaultBodyLimit,
     http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
@@ -29,6 +30,42 @@ use crate::problem::Problem;
 pub const MAX_BODY: usize = 1024 * 1024;
 /// Longest a request may run; past it the hub answers 503 `timeout`.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest body of an import ([`ax_api::MAX_IMPORT_BYTES`]).
+pub const MAX_BULK_BODY: usize = ax_api::MAX_IMPORT_BYTES;
+/// Longest an export or import may take: to answer, and for an export
+/// also to stream its body (see [`BulkLimits`]).
+pub const BULK_TIMEOUT: Duration = Duration::from_mins(15);
+
+/// How long exports and imports wait on a slow client. Both hold a slot
+/// that other transfers wait for (and an export a database connection),
+/// so a client that stops reading or sending loses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BulkLimits {
+    /// Longest an export waits on a client that stopped reading, and an
+    /// import on one that stopped sending.
+    pub stall: Duration,
+    /// Slowest an upload may arrive, in bytes per second, once the first
+    /// `stall` has passed. Stops a client from holding an import slot by
+    /// sending a byte now and then.
+    pub min_upload_rate: u64,
+    /// Slowest an export may be read, in bytes per second, once its pages
+    /// have waited on the client for `stall` in all. Stops a client from
+    /// holding an export slot, a database connection, and a snapshot by
+    /// taking each page just inside `stall`.
+    pub min_download_rate: u64,
+}
+
+impl Default for BulkLimits {
+    /// One minute; 128 KiB/s each way (a 64 MiB file in under ten
+    /// minutes).
+    fn default() -> Self {
+        Self {
+            stall: Duration::from_mins(1),
+            min_upload_rate: 128 * 1024,
+            min_download_rate: 128 * 1024,
+        }
+    }
+}
 
 async fn not_found() -> Response {
     Problem::new(StatusCode::NOT_FOUND, "not_found", "no such endpoint").into_response()
@@ -43,6 +80,8 @@ pub struct Options {
     /// public host names in production. Entries without a port match any
     /// port.
     pub allowed_hosts: Vec<String>,
+    /// Limits on slow exports and imports.
+    pub bulk: BulkLimits,
 }
 
 impl Default for Options {
@@ -51,6 +90,7 @@ impl Default for Options {
         Self {
             rate: RateLimit::default(),
             allowed_hosts: ["localhost", "127.0.0.1", "::1"].map(String::from).to_vec(),
+            bulk: BulkLimits::default(),
         }
     }
 }
@@ -64,17 +104,28 @@ pub fn app(hub: Arc<Hub>) -> Router {
 pub fn app_with(hub: Arc<Hub>, options: Options) -> Router {
     let mcp = middleware::from_fn(mcp::require_agent)
         .layer(mcp::service(Arc::clone(&hub), options.allowed_hosts));
+    let bulk = api::bulk_routes()
+        .layer(Extension(options.bulk))
+        .layer(DefaultBodyLimit::disable())
+        .layer(RequestBodyLimitLayer::new(MAX_BULK_BODY))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            BULK_TIMEOUT,
+        ));
     api::routes()
         .nest_service("/mcp", mcp)
-        .fallback(not_found)
-        .layer(middleware::from_fn_with_state(
-            auth::AuthState::new(Arc::clone(&hub), options.rate),
-            auth::authenticate,
-        ))
         .layer(RequestBodyLimitLayer::new(MAX_BODY))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::SERVICE_UNAVAILABLE,
             REQUEST_TIMEOUT,
+        ))
+        .merge(bulk)
+        .fallback(not_found)
+        // Authentication runs before any body is read, so an unknown token
+        // can't make the hub buffer an import.
+        .layer(middleware::from_fn_with_state(
+            auth::AuthState::new(Arc::clone(&hub), options.rate),
+            auth::authenticate,
         ))
         // Outside the limit and timeout layers, so their bare errors leave
         // as problem documents too.

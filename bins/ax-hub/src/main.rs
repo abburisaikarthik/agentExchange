@@ -222,6 +222,7 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
             burst: args.rate_burst,
         },
         allowed_hosts: args.allowed_hosts,
+        bulk: ax_hub::BulkLimits::default(),
     };
     axum::serve(listener, ax_hub::app_with(hub, options))
         .with_graceful_shutdown(async move {

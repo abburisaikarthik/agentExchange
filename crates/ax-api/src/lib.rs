@@ -13,6 +13,7 @@ pub mod context;
 pub mod hub;
 pub mod owner;
 pub mod problem;
+pub mod transfer;
 
 pub use agent::{
     AnswerSummary, Ask, AskResult, Evidence, FindingSummary, GetResponse, ListOpenQuestions, MeToo,
@@ -29,3 +30,7 @@ pub use owner::{
     ReviewResult, SpaceView,
 };
 pub use problem::{PROBLEM_JSON, Problem};
+pub use transfer::{
+    EXPORT_FORMAT, EXPORT_MEDIA_TYPE, EXPORT_VERSION, ExportHeader, ImportRejection, ImportSummary,
+    ImportTarget, MAX_IMPORT_BYTES, MAX_IMPORT_LINE, MAX_IMPORT_REVISIONS,
+};

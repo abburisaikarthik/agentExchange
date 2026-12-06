@@ -59,9 +59,18 @@ impl Hub {
             }
             Review::Approve => self.approve_held(&mut tx, id, &row).await?,
             Review::Redact { body } => {
+                // A redaction is a new revision signed by this hub; another
+                // hub's record can't be re-signed here.
+                if row.origin != self.identity.to_string() {
+                    return Err(CoreError::BadRequest(format!(
+                        "{id} comes from hub {}, so it can't be edited here; approve it as \
+                         signed, or reject it",
+                        row.origin
+                    )));
+                }
                 let prepared = self.prepare(&kind_of(&row)?, &body)?;
                 refuse_unredacted(&prepared, "redact")?;
-                self.check_parent(&mut tx, &prepared, row.parent_id.as_ref())
+                self.check_parent(&mut tx, &prepared, row.parent_id.as_ref(), false)
                     .await?;
                 require_published_parent(&mut tx, &row).await?;
                 let head = records::head(&mut tx, id).await?;
@@ -131,13 +140,40 @@ impl Hub {
         let head = records::head(&mut *conn, id).await?;
         let body = head.envelope.get("body").cloned().unwrap_or(Value::Null);
         let rescanned = self.prepare(&kind_of(row)?, &body)?;
-        refuse_unredacted(&rescanned, "approve")?;
+        // Another hub's record can't be redacted here (its origin signed
+        // the body), so when approving is refused, rejecting is all that
+        // is left; say so rather than point at a redaction that will be
+        // refused too.
+        let refuse = |why: String, redact: &str| {
+            CoreError::BadRequest(if row.origin == self.identity.to_string() {
+                format!("cannot approve: {why}; {redact}")
+            } else {
+                format!(
+                    "cannot approve: {why}; {id} comes from hub {} and its body is signed \
+                     there, so it can't be redacted here: reject it",
+                    row.origin
+                )
+            })
+        };
+        // Object keys can't be rewritten in place, so publishing a key the
+        // scanner would redact or clean leaks it.
+        let keys = rescanned.unrewritable();
+        if !keys.is_empty() {
+            return Err(refuse(
+                format!(
+                    "object keys hold secrets, personal data, or hidden characters that can't \
+                     be rewritten ({})",
+                    keys.join(", ")
+                ),
+                "redact with those keys removed",
+            ));
+        }
         // The scanner may have learned new rules since the post was
         // held; never publish text it would now rewrite.
         if rescanned.body != body {
-            return Err(CoreError::BadRequest(
-                "cannot approve: the current scanner would redact parts of this record; redact it instead"
-                    .into(),
+            return Err(refuse(
+                "the current scanner would redact parts of this record".into(),
+                "redact it instead",
             ));
         }
         // Nor publish without risk flags the owner hasn't seen. Revisions
@@ -145,10 +181,13 @@ impl Hub {
         let stored = stored_findings(&head.findings)?;
         let unseen = unseen_rules(&stored, &rescanned.findings);
         if !unseen.is_empty() {
-            return Err(CoreError::BadRequest(format!(
-                "cannot approve: the current scanner flags {} that the held scan did not; review the flags and redact (the body may stay as is) to publish with them",
-                unseen.join(", ")
-            )));
+            return Err(refuse(
+                format!(
+                    "the current scanner flags {} that the held scan did not",
+                    unseen.join(", ")
+                ),
+                "review the flags and redact (the body may stay as is) to publish with them",
+            ));
         }
         require_published_parent(&mut *conn, row).await?;
         records::set_status(&mut *conn, id, RecordStatus::Published).await?;

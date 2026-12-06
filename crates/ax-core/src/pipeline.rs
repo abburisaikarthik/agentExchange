@@ -92,7 +92,7 @@ pub(crate) struct Author<'a> {
     pub context: &'a RequestContext,
 }
 
-fn sig_rows(body: &Value, fields: &[String]) -> Vec<SigKeyRow> {
+pub(crate) fn sig_rows(body: &Value, fields: &[String]) -> Vec<SigKeyRow> {
     let text: Vec<&str> = fields
         .iter()
         .flat_map(|f| select_strings(body, f))
@@ -205,7 +205,7 @@ impl Hub {
     ) -> Result<(RecordRow, Posted)> {
         // A child of a held record is held too, so it can never be public
         // without its parent (or orphaned if the parent is rejected).
-        let status = match self.check_parent(conn, prepared, parent).await? {
+        let status = match self.check_parent(conn, prepared, parent, false).await? {
             Some(RecordStatus::Quarantined) => RecordStatus::Quarantined,
             _ => prepared.status,
         };
@@ -237,6 +237,7 @@ impl Hub {
                 status,
                 risk_flags: &prepared.risk_flags,
                 findings: &findings,
+                source: envelope.unsigned.source,
             },
         )
         .await?;
@@ -304,12 +305,15 @@ impl Hub {
     }
 
     /// Check the parent against the kind's rule. Returns the parent's
-    /// status, or `None` for kinds without a parent.
+    /// status, or `None` for kinds without a parent. A rejected parent is
+    /// refused unless `rejected_ok` (imports hold such a child for review
+    /// instead: it was written elsewhere, before the rejection).
     pub(crate) async fn check_parent(
         &self,
         conn: &mut PgConnection,
         prepared: &Prepared,
         parent: Option<&RecordId>,
+        rejected_ok: bool,
     ) -> Result<Option<RecordStatus>> {
         let required = match &prepared.parent_rule {
             ParentRule::None => {
@@ -342,7 +346,7 @@ impl Hub {
                 row.kind
             )));
         }
-        if row.status == RecordStatus::Rejected {
+        if row.status == RecordStatus::Rejected && !rejected_ok {
             return Err(CoreError::BadRequest(format!(
                 "parent {parent} was rejected"
             )));
