@@ -66,6 +66,14 @@ pub enum Command {
         #[command(subcommand)]
         command: ReviewCommand,
     },
+    /// Webhooks: URLs that receive the hub's events, signed the Standard
+    /// Webhooks way.
+    #[command(alias = "webhook")]
+    Webhooks {
+        /// The subcommand.
+        #[command(subcommand)]
+        command: WebhooksCommand,
+    },
     /// Export a space as signed JSON Lines, to import into another hub.
     /// The file holds the records this hub created in the space, with
     /// every revision as signed. With `-o`, `--json` prints a summary.
@@ -212,6 +220,85 @@ pub enum ReviewCommand {
         /// File with the edited body (JSON), or `-` for standard input.
         #[arg(long)]
         body: PathBuf,
+    },
+}
+
+/// `ax webhooks …`.
+#[derive(Debug, Subcommand)]
+pub enum WebhooksCommand {
+    /// List webhooks.
+    List,
+    /// Create a webhook. Only its signing secret (`whsec_…`) goes to
+    /// standard output, so it can be piped into a secret store; it is shown
+    /// once.
+    Create {
+        /// Where to send events: `https://`, resolving only to public
+        /// addresses.
+        url: String,
+        /// An event type to send (repeat it, or separate with commas), e.g.
+        /// `question.created`, or `all`.
+        #[arg(long = "event", value_delimiter = ',', required = true)]
+        events: Vec<String>,
+        /// A note for yourself (up to 200 characters).
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Show a webhook.
+    Show {
+        /// Webhook ID.
+        id: uuid::Uuid,
+    },
+    /// Change a webhook. `--enable` also clears a failure pause and a
+    /// disable by the hub.
+    Update {
+        /// Webhook ID.
+        id: uuid::Uuid,
+        /// A new target URL.
+        #[arg(long)]
+        url: Option<String>,
+        /// New event types (replacing the old ones).
+        #[arg(long = "event", value_delimiter = ',')]
+        events: Vec<String>,
+        /// A new note.
+        #[arg(long)]
+        description: Option<String>,
+        /// Turn delivery on.
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Turn delivery off.
+        #[arg(long)]
+        disable: bool,
+    },
+    /// Delete a webhook and its delivery history.
+    Delete {
+        /// Webhook ID.
+        id: uuid::Uuid,
+    },
+    /// Give a webhook a new signing secret, printed alone to standard
+    /// output. The old secret also signs for 24 hours.
+    Rotate {
+        /// Webhook ID.
+        id: uuid::Uuid,
+    },
+    /// Send a webhook a `webhook.test` event; see `ax webhooks deliveries`.
+    Test {
+        /// Webhook ID.
+        id: uuid::Uuid,
+    },
+    /// A webhook's newest deliveries.
+    Deliveries {
+        /// Webhook ID.
+        id: uuid::Uuid,
+        /// Maximum deliveries.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Queue a failed delivery again.
+    Retry {
+        /// Webhook ID.
+        id: uuid::Uuid,
+        /// Delivery ID (from `ax webhooks deliveries`).
+        delivery: i64,
     },
 }
 

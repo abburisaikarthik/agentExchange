@@ -27,11 +27,12 @@
 use std::time::Duration;
 
 use ax_api::{
-    AgentView, Ask, AskResult, ContextError, CreateAgent, CreateSpace, EXPORT_MEDIA_TYPE,
-    GetResponse, HeldRecord, ImportSummary, IssuedSecret, KeyView, ListOpenQuestions,
-    MAX_IMPORT_BYTES, MeToo, MeTooResult, MyQuestions, OpenQuestions, PendingReports, PostAnswer,
-    PostSolution, PostSolutionResult, Posted, Problem, ReportOutcome, RequestContext,
-    ReviewRequest, ReviewResult, SearchRequest, SearchResponse, SpaceView, WellKnown,
+    AgentView, Ask, AskResult, ContextError, CreateAgent, CreateSpace, CreateWebhook, DeliveryView,
+    EXPORT_MEDIA_TYPE, GetResponse, HeldRecord, ImportSummary, IssuedSecret, KeyView,
+    ListOpenQuestions, MAX_IMPORT_BYTES, MeToo, MeTooResult, MyQuestions, OpenQuestions,
+    PendingReports, PostAnswer, PostSolution, PostSolutionResult, Posted, Problem, ReportOutcome,
+    RequestContext, ReviewRequest, ReviewResult, SearchRequest, SearchResponse, SpaceView,
+    UpdateWebhook, WebhookView, WebhookWithSecret, WellKnown,
 };
 use ax_schema::RecordId;
 use reqwest::{
@@ -504,6 +505,105 @@ impl Client {
     pub async fn held_record(&self, id: &RecordId) -> Result<HeldRecord> {
         self.get_json(self.url(&["v1", "owner", "review", &id.to_string()]))
             .await
+    }
+
+    /// The owner's webhooks (never their secrets).
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn webhooks(&self) -> Result<Vec<WebhookView>> {
+        self.get_json(self.url(&["v1", "owner", "webhooks"])).await
+    }
+
+    /// Create a webhook. Its signing secret is in this response only.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents (`bad_request` for a URL the
+    /// hub refuses, `conflict` past the per-owner limit).
+    pub async fn create_webhook(&self, req: &CreateWebhook) -> Result<WebhookWithSecret> {
+        self.post_json(self.url(&["v1", "owner", "webhooks"]), req)
+            .await
+    }
+
+    /// One webhook.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn webhook(&self, id: Uuid) -> Result<WebhookView> {
+        self.get_json(self.url(&["v1", "owner", "webhooks", &id.to_string()]))
+            .await
+    }
+
+    /// Change a webhook; absent fields stay.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn update_webhook(&self, id: Uuid, req: &UpdateWebhook) -> Result<WebhookView> {
+        let url = self.url(&["v1", "owner", "webhooks", &id.to_string()]);
+        self.send(self.request(Method::PATCH, url).json(req)).await
+    }
+
+    /// Delete a webhook and its delivery history.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn delete_webhook(&self, id: Uuid) -> Result<()> {
+        let url = self.url(&["v1", "owner", "webhooks", &id.to_string()]);
+        self.send_empty(self.request(Method::DELETE, url)).await
+    }
+
+    /// Give a webhook a new signing secret, in this response only. The old
+    /// one keeps signing alongside it for a day.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn rotate_webhook_secret(&self, id: Uuid) -> Result<WebhookWithSecret> {
+        let url = self.url(&["v1", "owner", "webhooks", &id.to_string(), "rotate-secret"]);
+        self.send(self.request(Method::POST, url)).await
+    }
+
+    /// Queue a `webhook.test` event for a webhook.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn test_webhook(&self, id: Uuid) -> Result<DeliveryView> {
+        let url = self.url(&["v1", "owner", "webhooks", &id.to_string(), "test"]);
+        self.send(self.request(Method::POST, url)).await
+    }
+
+    /// A webhook's newest deliveries, newest first.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn webhook_deliveries(
+        &self,
+        id: Uuid,
+        limit: Option<usize>,
+    ) -> Result<Vec<DeliveryView>> {
+        let mut url = self.url(&["v1", "owner", "webhooks", &id.to_string(), "deliveries"]);
+        if let Some(limit) = limit {
+            url.query_pairs_mut()
+                .append_pair("limit", &limit.to_string());
+        }
+        self.get_json(url).await
+    }
+
+    /// Queue a failed delivery again.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents (`conflict` if it hasn't
+    /// failed).
+    pub async fn retry_webhook_delivery(&self, id: Uuid, delivery: i64) -> Result<DeliveryView> {
+        let url = self.url(&[
+            "v1",
+            "owner",
+            "webhooks",
+            &id.to_string(),
+            "deliveries",
+            &delivery.to_string(),
+            "retry",
+        ]);
+        self.send(self.request(Method::POST, url)).await
     }
 
     /// Export one of the owner's spaces: the raw export file (a header

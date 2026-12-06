@@ -10,8 +10,9 @@ use std::path::Path;
 
 use ax::{config::Config, mcp};
 use ax_api::{
-    Ask, AskResult, CreateAgent, CreateSpace, ListOpenQuestions, MeToo, PostAnswer, PostSolution,
-    QuestionRef, RecordStatus, ReportOutcome, RequestContext, Review, ReviewRequest, SearchRequest,
+    Ask, AskResult, CreateAgent, CreateSpace, CreateWebhook, DeliveryState, ListOpenQuestions,
+    MeToo, PostAnswer, PostSolution, QuestionRef, RecordStatus, ReportOutcome, RequestContext,
+    Review, ReviewRequest, SearchRequest, UpdateWebhook,
 };
 use ax_client::Client;
 use ax_hub::mcp::INSTRUCTIONS;
@@ -613,6 +614,194 @@ async fn the_cli_manages_agents_keys_tokens_and_review() {
     assert_eq!(status["owner"]["state"], "token_refused");
     let run = ax_ok(&config, &hub, "", &["status"]).await;
     assert!(run.out.contains("token refused"), "{}", run.out);
+}
+
+#[tokio::test]
+async fn webhooks_with_the_sdk_and_the_cli() {
+    let Some(w) = world().await else { return };
+    let hub = w.serve().await;
+    let owner = Client::new(&hub).unwrap().with_token(&w.owner).unwrap();
+
+    // The SDK.
+    let created = owner
+        .create_webhook(&CreateWebhook {
+            url: "https://1.1.1.1/sdk".into(),
+            events: vec!["question.created".into()],
+            description: "sdk".into(),
+        })
+        .await
+        .unwrap();
+    assert!(created.secret.starts_with("whsec_"));
+    let id = created.webhook.id;
+    assert_eq!(owner.webhooks().await.unwrap().len(), 1);
+    assert_eq!(owner.webhook(id).await.unwrap().description, "sdk");
+    let updated = owner
+        .update_webhook(
+            id,
+            &UpdateWebhook {
+                enabled: Some(false),
+                ..UpdateWebhook::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!updated.enabled);
+    let rotated = owner.rotate_webhook_secret(id).await.unwrap();
+    assert_ne!(rotated.secret, created.secret);
+    let test = owner.test_webhook(id).await.unwrap();
+    assert_eq!(test.state, DeliveryState::Pending);
+    let list = owner.webhook_deliveries(id, Some(1)).await.unwrap();
+    assert_eq!(list[0].id, test.id);
+    let err = owner.retry_webhook_delivery(id, test.id).await.unwrap_err();
+    assert_eq!(err.code(), Some("conflict"));
+    let err = owner
+        .create_webhook(&CreateWebhook {
+            url: "https://169.254.169.254/".into(),
+            events: vec!["question.created".into()],
+            description: String::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some("bad_request"));
+    owner.delete_webhook(id).await.unwrap();
+    assert_eq!(
+        owner.webhook(id).await.unwrap_err().code(),
+        Some("not_found")
+    );
+
+    // The CLI: the secret alone on standard output.
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let token = Some(w.owner.as_str());
+    let run = ax_env(
+        &config,
+        &hub,
+        token,
+        "",
+        &[
+            "webhooks",
+            "create",
+            "https://1.1.1.1/cli",
+            "--event",
+            "question.created,review.decided",
+            "--description",
+            "ops \u{202e}channel",
+        ],
+    )
+    .await;
+    assert!(run.error.is_none(), "{:?} {}", run.error, run.err);
+    let secret = run.out.trim().to_owned();
+    assert!(
+        secret.starts_with("whsec_") && !secret.contains('\n'),
+        "{}",
+        run.out
+    );
+    assert!(run.err.contains("shown once"), "{}", run.err);
+    let id = owner.webhooks().await.unwrap()[0].id.to_string();
+
+    let run = ax_env(&config, &hub, token, "", &["webhook", "list"]).await;
+    assert!(run.out.starts_with("ID"), "{}", run.out);
+    assert!(
+        run.out.contains("question.created,review.decided"),
+        "{}",
+        run.out
+    );
+    assert!(!run.out.contains("whsec_"));
+    let run = ax_env(&config, &hub, token, "", &["webhooks", "show", &id]).await;
+    assert!(
+        run.out.contains(r"ops \u{202e}channel"),
+        "escaped: {}",
+        run.out
+    );
+    assert!(run.out.contains("status       active"), "{}", run.out);
+
+    let run = ax_env(&config, &hub, token, "", &["webhooks", "update", &id]).await;
+    assert!(run.error.unwrap().contains("nothing to change"));
+    let run = ax_env(
+        &config,
+        &hub,
+        token,
+        "",
+        &["webhooks", "update", &id, "--disable", "--event", "all"],
+    )
+    .await;
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert!(run.out.contains("status       disabled"), "{}", run.out);
+    assert!(run.out.contains("import.completed"), "{}", run.out);
+
+    let run = ax_env(&config, &hub, token, "", &["webhooks", "rotate", &id]).await;
+    let new_secret = run.out.trim();
+    assert!(new_secret.starts_with("whsec_") && new_secret != secret);
+    assert!(run.err.contains("old secret"), "{}", run.err);
+
+    let run = ax_env(&config, &hub, token, "", &["webhooks", "test", &id]).await;
+    let delivery = run.out.trim().to_owned();
+    assert!(delivery.parse::<i64>().is_ok(), "{}", run.out);
+    let run = ax_env(
+        &config,
+        &hub,
+        token,
+        "",
+        &["webhooks", "deliveries", &id, "--limit", "5"],
+    )
+    .await;
+    assert!(run.out.contains("webhook.test"), "{}", run.out);
+    assert!(run.out.contains("pending"), "{}", run.out);
+    let run = ax_env(
+        &config,
+        &hub,
+        token,
+        "",
+        &["--json", "webhooks", "deliveries", &id],
+    )
+    .await;
+    let list: Value = serde_json::from_str(&run.out).unwrap();
+    assert_eq!(list[0]["id"].to_string(), delivery);
+    let run = ax_env(
+        &config,
+        &hub,
+        token,
+        "",
+        &["webhooks", "retry", &id, &delivery],
+    )
+    .await;
+    assert!(run.error.unwrap().contains("hasn't failed"));
+
+    let run = ax_env(
+        &config,
+        &hub,
+        token,
+        "",
+        &["webhooks", "create", "http://1.1.1.1/x", "--event", "all"],
+    )
+    .await;
+    assert!(run.error.unwrap().contains("https://"));
+    let run = ax_env(
+        &config,
+        &hub,
+        token,
+        "",
+        &[
+            "--json",
+            "webhooks",
+            "create",
+            "https://1.1.1.1/j",
+            "--event",
+            "all",
+        ],
+    )
+    .await;
+    let made: Value = serde_json::from_str(&run.out).unwrap();
+    assert!(made["secret"].as_str().unwrap().starts_with("whsec_"));
+    assert_eq!(made["webhook"]["events"].as_array().unwrap().len(), 7);
+
+    let run = ax_env(&config, &hub, token, "", &["webhooks", "delete", &id]).await;
+    assert!(
+        run.error.is_none() && run.err.contains("Deleted"),
+        "{}",
+        run.err
+    );
+    assert_eq!(owner.webhooks().await.unwrap().len(), 1);
 }
 
 #[tokio::test]

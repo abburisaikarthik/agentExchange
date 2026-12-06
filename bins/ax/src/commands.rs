@@ -6,8 +6,9 @@ use std::{
 };
 
 use ax_api::{
-    AgentView, CreateAgent, CreateSpace, ExportHeader, ImportSummary, KeyView, MAX_IMPORT_BYTES,
-    MAX_IMPORT_LINE, RequestContext, Review, ReviewRequest,
+    AgentView, CreateAgent, CreateSpace, CreateWebhook, DeliveryState, DeliveryView, ExportHeader,
+    ImportSummary, KeyView, MAX_IMPORT_BYTES, MAX_IMPORT_LINE, RequestContext, Review,
+    ReviewRequest, UpdateWebhook, WebhookView, WebhookWithSecret, webhook::event,
 };
 use ax_client::Client;
 use ax_schema::RecordId;
@@ -18,7 +19,7 @@ use crate::{
     BoxError,
     cli::{
         AgentsCommand, Cli, Command, Decision, KeysCommand, Login, McpCommand, ReviewCommand,
-        SpacesCommand, Stdio, TokensCommand, Visibility,
+        SpacesCommand, Stdio, TokensCommand, Visibility, WebhooksCommand,
     },
     config::Config,
     mcp,
@@ -135,6 +136,7 @@ pub async fn run_with_env(
         Command::Tokens { command } => tokens(&ctx, command, io).await,
         Command::Spaces { command } => spaces(&ctx, command, io).await,
         Command::Review { command } => review(&ctx, command, io).await,
+        Command::Webhooks { command } => webhooks(&ctx, command, io).await,
         Command::Export { space, output } => export(&ctx, &space, output.as_deref(), io).await,
         Command::Import { file, space } => import(&ctx, &file, space.as_deref(), io).await,
         Command::Mcp {
@@ -590,6 +592,239 @@ async fn spaces(ctx: &Ctx, command: SpacesCommand, io: &mut Io<'_>) -> Result<()
                 clean(&space.visibility),
                 clean(&space.name)
             )?;
+        }
+    }
+    Ok(())
+}
+
+/// Event types as given: `all` stands for every subscribable type.
+fn event_types(given: Vec<String>) -> Vec<String> {
+    if given.iter().any(|e| e.trim() == "all") {
+        return event::ALL.iter().map(|&e| e.to_owned()).collect();
+    }
+    given.into_iter().map(|e| e.trim().to_owned()).collect()
+}
+
+fn webhook_status(w: &WebhookView) -> String {
+    if !w.enabled {
+        return match &w.disabled_reason {
+            Some(why) => format!("disabled by the hub: {why}"),
+            None => "disabled".to_owned(),
+        };
+    }
+    match (w.consecutive_failures, &w.failing_since) {
+        (0, _) => "active".to_owned(),
+        (n, Some(since)) => format!("failing ({n} in a row since {since})"),
+        (n, None) => format!("failing ({n} in a row)"),
+    }
+}
+
+fn delivery_state(d: &DeliveryView) -> &'static str {
+    match d.state {
+        DeliveryState::Pending => "pending",
+        DeliveryState::Delivered => "delivered",
+        DeliveryState::Failed => "failed",
+    }
+}
+
+fn webhook_details(w: &WebhookView, out: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(out, "id           {}", w.id)?;
+    writeln!(out, "url          {}", clean(&w.url))?;
+    writeln!(out, "events       {}", clean(&w.events.join(", ")))?;
+    if !w.description.is_empty() {
+        writeln!(out, "description  {}", clean(&w.description))?;
+    }
+    writeln!(out, "status       {}", clean(&webhook_status(w)))?;
+    if let Some(until) = &w.previous_secret_until {
+        writeln!(out, "old secret   also signs until {}", clean(until))?;
+    }
+    writeln!(out, "created      {}", clean(&w.created_at))?;
+    writeln!(out, "updated      {}", clean(&w.updated_at))
+}
+
+/// Print a webhook's secret alone on standard output (or all of it as
+/// JSON), and what happened on standard error.
+fn print_secret(
+    ctx: &Ctx,
+    w: &WebhookWithSecret,
+    what: &str,
+    io: &mut Io<'_>,
+) -> Result<(), BoxError> {
+    if ctx.json {
+        return print_json(io.out, w);
+    }
+    // A real secret is printable ASCII: escaping leaves it as is.
+    writeln!(io.out, "{}", clean(&w.secret))?;
+    writeln!(
+        io.err,
+        "{what} webhook {} for {}. The secret is shown once: store it now, and verify each \
+         delivery's webhook-signature with it.",
+        w.webhook.id,
+        clean(&w.webhook.url)
+    )?;
+    if let Some(until) = &w.webhook.previous_secret_until {
+        writeln!(
+            io.err,
+            "Deliveries carry the old secret's signature too until {}.",
+            clean(until)
+        )?;
+    }
+    Ok(())
+}
+
+fn update_request(
+    url: Option<String>,
+    events: Vec<String>,
+    description: Option<String>,
+    enable: bool,
+    disable: bool,
+) -> Result<UpdateWebhook, BoxError> {
+    let req = UpdateWebhook {
+        url,
+        events: (!events.is_empty()).then(|| event_types(events)),
+        description,
+        enabled: if enable {
+            Some(true)
+        } else if disable {
+            Some(false)
+        } else {
+            None
+        },
+    };
+    if req == UpdateWebhook::default() {
+        return Err(
+            "nothing to change: pass --url, --event, --description, --enable, or --disable".into(),
+        );
+    }
+    Ok(req)
+}
+
+fn webhooks_table(list: &[WebhookView]) -> Table {
+    let mut table = Table::new(&["ID", "URL", "EVENTS", "STATUS"]);
+    for w in list {
+        table.row([
+            w.id.to_string(),
+            w.url.clone(),
+            w.events.join(","),
+            webhook_status(w),
+        ]);
+    }
+    table
+}
+
+fn deliveries_table(list: &[DeliveryView]) -> Table {
+    let mut table = Table::new(&[
+        "ID", "EVENT", "TYPE", "STATE", "ATTEMPTS", "STATUS", "WHEN", "ERROR",
+    ]);
+    for d in list {
+        let when = d
+            .finished_at
+            .as_ref()
+            .or(d.next_attempt_at.as_ref())
+            .unwrap_or(&d.created_at);
+        table.row([
+            d.id.to_string(),
+            d.event_id.to_string(),
+            d.event_type.clone(),
+            delivery_state(d).to_owned(),
+            d.attempts.to_string(),
+            d.last_status.map(|s| s.to_string()).unwrap_or_default(),
+            when.clone(),
+            d.last_error.clone().unwrap_or_default(),
+        ]);
+    }
+    table
+}
+
+async fn webhooks(ctx: &Ctx, command: WebhooksCommand, io: &mut Io<'_>) -> Result<(), BoxError> {
+    let client = ctx.owner()?;
+    match command {
+        WebhooksCommand::List => {
+            let hooks = client.webhooks().await?;
+            if ctx.json {
+                return print_json(io.out, &hooks);
+            }
+            if hooks.is_empty() {
+                writeln!(
+                    io.err,
+                    "No webhooks yet: ax webhooks create <url> --event <type>"
+                )?;
+                return Ok(());
+            }
+            webhooks_table(&hooks).write(io.out)?;
+        }
+        WebhooksCommand::Create {
+            url,
+            events,
+            description,
+        } => {
+            let created = client
+                .create_webhook(&CreateWebhook {
+                    url,
+                    events: event_types(events),
+                    description,
+                })
+                .await?;
+            print_secret(ctx, &created, "Created", io)?;
+        }
+        WebhooksCommand::Show { id } => {
+            let w = client.webhook(id).await?;
+            if ctx.json {
+                return print_json(io.out, &w);
+            }
+            webhook_details(&w, io.out)?;
+        }
+        WebhooksCommand::Update {
+            id,
+            url,
+            events,
+            description,
+            enable,
+            disable,
+        } => {
+            let req = update_request(url, events, description, enable, disable)?;
+            let w = client.update_webhook(id, &req).await?;
+            if ctx.json {
+                return print_json(io.out, &w);
+            }
+            webhook_details(&w, io.out)?;
+        }
+        WebhooksCommand::Delete { id } => {
+            client.delete_webhook(id).await?;
+            if ctx.json {
+                return print_json(io.out, &json!({ "deleted": id }));
+            }
+            writeln!(io.err, "Deleted webhook {id}.")?;
+        }
+        WebhooksCommand::Rotate { id } => {
+            let rotated = client.rotate_webhook_secret(id).await?;
+            print_secret(ctx, &rotated, "Rotated the secret of", io)?;
+        }
+        WebhooksCommand::Test { id } => {
+            let d = client.test_webhook(id).await?;
+            if ctx.json {
+                return print_json(io.out, &d);
+            }
+            writeln!(io.out, "{}", d.id)?;
+            writeln!(
+                io.err,
+                "Queued test event {} as delivery {}. See: ax webhooks deliveries {id}",
+                d.event_id, d.id
+            )?;
+        }
+        WebhooksCommand::Deliveries { id, limit } => {
+            let list = client.webhook_deliveries(id, Some(limit)).await?;
+            if ctx.json {
+                return print_json(io.out, &list);
+            }
+            deliveries_table(&list).write(io.out)?;
+        }
+        WebhooksCommand::Retry { id, delivery } => {
+            let d = client.retry_webhook_delivery(id, delivery).await?;
+            if ctx.json {
+                return print_json(io.out, &d);
+            }
+            writeln!(io.err, "Queued delivery {} again.", d.id)?;
         }
     }
     Ok(())
