@@ -21,7 +21,7 @@ use ax_core::{
 };
 use ax_crypto::{SigningKey, token_hash, webhook::WebhookSecret};
 use ax_schema::License;
-use ax_store::{Store, identity, testing::TestDb};
+use ax_store::{Store, identity, testing::TestDb, webhooks};
 use axum::{
     Router,
     body::Bytes,
@@ -99,6 +99,9 @@ async fn receive(
         signature: header("webhook-signature"),
         body: body.to_vec(),
     });
+    if uri.path().starts_with("/slow") {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     if uri.path() == "/redirect" {
         return (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, "/ok")]).into_response();
     }
@@ -1074,4 +1077,163 @@ async fn a_webhook_failing_too_long_is_disabled_until_enabled_again() {
         DeliveryState::Delivered,
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owners_take_turns_and_never_hold_more_than_their_share_of_leases() {
+    let Some(s) = setup(WebhookTargets::AllowLoopback, fast()).await else {
+        return;
+    };
+    let other = other_owner(&s.hub, "other").await;
+    let mut mine = Vec::new();
+    for n in 0..5 {
+        let w = create(
+            &s.hub,
+            &s.owner,
+            &format!("http://127.0.0.1:9/{n}"),
+            &[event::QUESTION_CREATED],
+        )
+        .await
+        .unwrap();
+        s.hub.test_webhook(&s.owner, w.webhook.id).await.unwrap();
+        mine.push(w.webhook.id);
+    }
+    let theirs = create(
+        &s.hub,
+        &other,
+        "http://127.0.0.1:9/b",
+        &[event::QUESTION_CREATED],
+    )
+    .await
+    .unwrap();
+    s.hub.test_webhook(&other, theirs.webhook.id).await.unwrap();
+
+    let lease = time::Duration::seconds(30);
+    let mut conn = s.hub.store().acquire().await.unwrap();
+    // Three slots, two per owner: the other owner's turn comes before my
+    // second webhook, though all of mine fell due first.
+    let first = webhooks::lease(&mut conn, 3, 2, lease).await.unwrap();
+    let owners: Vec<Uuid> = first.iter().map(|l| l.owner_id).collect();
+    assert_eq!(first.len(), 3, "{first:?}");
+    assert_eq!(owners.iter().filter(|&&o| o == other.owner.id).count(), 1);
+    assert_eq!(owners.iter().filter(|&&o| o == s.owner.owner.id).count(), 2);
+    // Leases already held count: no more for me, however many slots.
+    assert_eq!(webhooks::lease(&mut conn, 16, 2, lease).await.unwrap(), []);
+    // One let go: one more.
+    let mine_held = first
+        .iter()
+        .find(|l| l.owner_id == s.owner.owner.id)
+        .unwrap();
+    webhooks::release(&mut conn, mine_held).await.unwrap();
+    let next = webhooks::lease(&mut conn, 16, 2, lease).await.unwrap();
+    assert_eq!(next.len(), 1, "{next:?}");
+    assert_eq!(next[0].owner_id, s.owner.owner.id);
+    assert!(mine.contains(&next[0].webhook_id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backlog_does_not_hold_up_new_events() {
+    let Some(s) = setup(WebhookTargets::AllowLoopback, fast()).await else {
+        return;
+    };
+    let rx = receiver().await;
+    // Three slow receivers with ten events each: five seconds of work.
+    let mut slow = Vec::new();
+    for n in 0..3 {
+        let w = create(
+            &s.hub,
+            &s.owner,
+            &rx.url(&format!("/slow{n}")),
+            &[event::ANSWER_CREATED],
+        )
+        .await
+        .unwrap();
+        for _ in 0..10 {
+            s.hub.test_webhook(&s.owner, w.webhook.id).await.unwrap();
+        }
+        slow.push(w.webhook.id);
+    }
+    let fast_hook = create(
+        &s.hub,
+        &s.owner,
+        &rx.url("/fast"),
+        &[event::QUESTION_CREATED],
+    )
+    .await
+    .unwrap();
+    let _w = worker(&s.hub);
+    eventually("the backlog to start", async || {
+        (!rx.got().is_empty()).then_some(())
+    })
+    .await;
+
+    // A new event, while the backlog is being worked through.
+    let asked = Instant::now();
+    ask(&s.hub, &s.agent, question("OSError: during a backlog")).await;
+    eventually("the new event", async || {
+        rx.got().iter().any(|r| r.path == "/fast").then_some(())
+    })
+    .await;
+    assert!(
+        asked.elapsed() < Duration::from_millis(2500),
+        "fanned out during the round: {:?}",
+        asked.elapsed()
+    );
+    let mut waiting = 0;
+    for id in &slow {
+        waiting += s
+            .hub
+            .webhook_deliveries(&s.owner, *id, Some(50))
+            .await
+            .unwrap()
+            .iter()
+            .filter(|d| d.state == DeliveryState::Pending)
+            .count();
+    }
+    assert!(waiting > 0, "the backlog was still going");
+    assert_eq!(
+        s.hub
+            .webhook_deliveries(&s.owner, fast_hook.webhook.id, None)
+            .await
+            .unwrap()[0]
+            .state,
+        DeliveryState::Delivered
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_events_waiting_per_webhook_are_capped() {
+    let Some(s) = setup(WebhookTargets::AllowLoopback, fast()).await else {
+        return;
+    };
+    let w = create(
+        &s.hub,
+        &s.owner,
+        "http://127.0.0.1:9/hook",
+        &[event::QUESTION_CREATED],
+    )
+    .await
+    .unwrap();
+    for _ in 0..ax_core::MAX_PENDING_TESTS {
+        s.hub.test_webhook(&s.owner, w.webhook.id).await.unwrap();
+    }
+    let err = s
+        .hub
+        .test_webhook(&s.owner, w.webhook.id)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "conflict", "{err}");
+    // Another webhook has its own allowance.
+    let other = create(
+        &s.hub,
+        &s.owner,
+        "http://127.0.0.1:9/other",
+        &[event::QUESTION_CREATED],
+    )
+    .await
+    .unwrap();
+    s.hub
+        .test_webhook(&s.owner, other.webhook.id)
+        .await
+        .unwrap();
 }

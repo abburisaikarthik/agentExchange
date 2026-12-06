@@ -39,6 +39,8 @@ const EVENTS_CHANNEL: &str = "ax_events";
 const DISPATCH_BATCH: i64 = 500;
 /// Response bytes read (and thrown away) from a receiver.
 const MAX_RESPONSE: usize = 4 << 10;
+/// Test events that may wait for one webhook at once.
+pub const MAX_PENDING_TESTS: i64 = 10;
 /// Longest stored error.
 const MAX_ERROR: usize = 500;
 /// How long a name may take to resolve when a webhook is saved.
@@ -690,7 +692,9 @@ impl Hub {
     /// (a disabled one gets it once it's enabled).
     ///
     /// # Errors
-    /// [`CoreError::NotFound`] if the owner has no such webhook.
+    /// [`CoreError::NotFound`] if the owner has no such webhook;
+    /// [`CoreError::Conflict`] if [`MAX_PENDING_TESTS`] test events are
+    /// already waiting for it.
     pub async fn test_webhook(&self, owner: &OwnerCaller, id: Uuid) -> Result<DeliveryView> {
         let mut tx = self.store.begin().await?;
         let d = webhooks::queue_test(
@@ -699,8 +703,17 @@ impl Hub {
             id,
             events::WEBHOOK_TEST,
             &json!({ "webhook": id, "message": "A test event, sent because the owner asked." }),
+            MAX_PENDING_TESTS,
         )
-        .await?;
+        .await
+        .map_err(|e| match e {
+            StoreError::Conflict { constraint } if constraint == "webhook_tests_pending" => {
+                CoreError::Conflict(format!(
+                    "{MAX_PENDING_TESTS} test events are already waiting for this webhook; see its deliveries"
+                ))
+            }
+            e => e.into(),
+        })?;
         audit_webhook(
             &mut tx,
             owner,
@@ -771,6 +784,27 @@ impl Hub {
 
 // ---------------------------------------------------------------------
 // Delivery.
+
+fn finished(r: Result<()>) {
+    if let Err(e) = r {
+        tracing::warn!(error = %e, "webhook delivery failed");
+    }
+}
+
+/// Run `work` while the deliveries under way keep going: `work` may need
+/// a pool connection that one of them holds.
+async fn alongside<F, T>(running: &mut FuturesUnordered<F>, work: impl Future<Output = T>) -> T
+where
+    F: Future<Output = Result<()>>,
+{
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            r = &mut work => return r,
+            Some(r) = running.next() => finished(r),
+        }
+    }
+}
 
 impl Hub {
     /// Fan claimed outbox events out to subscribed webhooks, a batch per
@@ -856,42 +890,53 @@ impl Hub {
         }
     }
 
-    /// One pass: fan out, expire and prune, then deliver until nothing is
-    /// due.
+    /// Fan out new events, expire deliveries past `max_age`, and now and
+    /// then prune old ones.
+    async fn housekeeping(&self, pruned_at: &mut Option<tokio::time::Instant>) -> Result<()> {
+        let timing = self.webhooks.timing;
+        self.dispatch_events().await?;
+        let mut conn = self.store.acquire().await?;
+        let now = OffsetDateTime::now_utc();
+        let expired = webhooks::expire(
+            &mut conn,
+            now - td(timing.max_age),
+            &format!(
+                "gave up: queued more than {} hours ago",
+                timing.max_age.as_secs() / 3600
+            ),
+        )
+        .await?;
+        if expired > 0 {
+            tracing::info!(expired, "webhook deliveries expired");
+        }
+        if pruned_at.is_none_or(|t| t.elapsed() > Duration::from_mins(10)) {
+            webhooks::prune(&mut conn, now - td(timing.retention), 1000).await?;
+            *pruned_at = Some(tokio::time::Instant::now());
+        }
+        Ok(())
+    }
+
+    /// One pass: deliver until nothing is due, doing the housekeeping at
+    /// the start and every [`WebhookTiming::sweep`] while deliveries run,
+    /// so a long backlog never holds up other owners' new events.
     async fn webhook_round(
         &self,
         client: &reqwest::Client,
         pruned_at: &mut Option<tokio::time::Instant>,
     ) -> Result<()> {
         let timing = self.webhooks.timing;
-        self.dispatch_events().await?;
-        {
-            let mut conn = self.store.acquire().await?;
-            let now = OffsetDateTime::now_utc();
-            let expired = webhooks::expire(
-                &mut conn,
-                now - td(timing.max_age),
-                &format!(
-                    "gave up: queued more than {} hours ago",
-                    timing.max_age.as_secs() / 3600
-                ),
-            )
-            .await?;
-            if expired > 0 {
-                tracing::info!(expired, "webhook deliveries expired");
-            }
-            if pruned_at.is_none_or(|t| t.elapsed() > Duration::from_mins(10)) {
-                webhooks::prune(&mut conn, now - td(timing.retention), 1000).await?;
-                *pruned_at = Some(tokio::time::Instant::now());
-            }
-        }
         let mut running = FuturesUnordered::new();
-        let finished = |r: Result<()>| {
-            if let Err(e) = r {
-                tracing::warn!(error = %e, "webhook delivery failed");
-            }
-        };
+        let mut housekept: Option<tokio::time::Instant> = None;
         loop {
+            if housekept.is_none_or(|t| t.elapsed() >= timing.sweep) {
+                let done = alongside(&mut running, self.housekeeping(pruned_at)).await;
+                housekept = Some(tokio::time::Instant::now());
+                match done {
+                    Ok(()) => {}
+                    Err(e) if running.is_empty() => return Err(e),
+                    Err(e) => tracing::warn!(error = %e, "webhook housekeeping failed"),
+                }
+            }
             let room = timing.concurrency.saturating_sub(running.len());
             if room > 0 {
                 let leasing = async {
@@ -905,16 +950,7 @@ impl Hub {
                     .await?;
                     Ok::<_, CoreError>(leases)
                 };
-                tokio::pin!(leasing);
-                // Deliveries under way keep going while this waits for a
-                // connection: they may hold the ones it is waiting for.
-                let claimed = loop {
-                    tokio::select! {
-                        r = &mut leasing => break r,
-                        Some(r) = running.next() => finished(r),
-                    }
-                };
-                match claimed {
+                match alongside(&mut running, leasing).await {
                     Ok(leases) => {
                         for lease in leases {
                             running.push(self.deliver_lease(client, lease));
@@ -927,9 +963,13 @@ impl Hub {
                     ),
                 }
             }
-            match running.next().await {
-                None => return Ok(()),
-                Some(r) => finished(r),
+            let next = housekept.unwrap_or_else(tokio::time::Instant::now) + timing.sweep;
+            tokio::select! {
+                r = running.next() => match r {
+                    None => return Ok(()),
+                    Some(r) => finished(r),
+                },
+                () = tokio::time::sleep_until(next) => {}
             }
         }
     }

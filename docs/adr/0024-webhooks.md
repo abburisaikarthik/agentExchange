@@ -27,7 +27,7 @@ A webhook makes the hub send HTTP requests to a URL that someone else chose. Tha
   - Losing the key file changes every secret; back it up with the signing key.
 - **Fan-out, then delivery.** A dispatcher claims undispatched outbox events (`FOR UPDATE SKIP LOCKED`) and inserts one delivery per enabled webhook of the event's owner that subscribes to its type, in one transaction. Webhooks get only events newer than themselves. A Postgres `NOTIFY` on new events wakes it; it also sweeps every few seconds for retries.
 - **At-least-once, one in flight per webhook.**
-  - **Leasing:** delivery workers lease whole webhooks, not single deliveries. A worker claims webhooks with due deliveries (`SKIP LOCKED`, at most 4 per owner per claim) and delivers each one's due events in the order they happened, one at a time. Order is best effort: a delivery waiting for its retry doesn't hold back newer ones once the webhook's pause ends, so receivers that care order by the event's `timestamp`.
+  - **Leasing:** delivery workers lease whole webhooks, not single deliveries. A worker claims webhooks with due deliveries (`SKIP LOCKED`; owners take turns, and no owner has more than 4 webhooks leased at once across the hub, counting the leases already held) and delivers each one's due events in the order they happened, one at a time. Order is best effort: a delivery waiting for its retry doesn't hold back newer ones once the webhook's pause ends, so receivers that care order by the event's `timestamp`.
   - **Fencing:** a lease token on the row means a worker whose lease expired can't record a result over another's. Two hub processes never deliver one event at once. An event can still arrive twice if a process dies after the receiver answered but before the result was stored, so receivers dedupe on `webhook-id`.
   - **Survives restarts:** deliveries are rows, not memory.
 - **Retries.**
@@ -46,6 +46,7 @@ A webhook makes the hub send HTTP requests to a URL that someone else chose. Tha
   - **Client settings:** no redirects and no proxy, a 5-second connect timeout and a 10-second total, and response bodies read up to 4 KiB.
   - **Dev and test:** `AX_WEBHOOK_ALLOW_LOOPBACK=1` admits plain http to loopback addresses only. Everything else stays refused.
 - **Secrets in URLs.** Webhook URLs are often secrets themselves (a chat service's incoming-webhook path). The owner sees the full URL; logs, audit entries and delivery errors show only the host.
+- **Fairness.** A worker re-runs fan-out and expiry every sweep interval while it delivers, so a long backlog never holds up other owners' new events. At most 10 test events wait per webhook.
 - **Limits.** 20 webhooks per owner, 16 at once in delivery per hub process, deliveries and dispatched events kept 30 days.
 - **API.** Owner-only `/v1/owner/webhooks`: create, list, get, update, delete, rotate secret, send a test event, list recent deliveries, retry a delivery. CLI: `ax webhooks …`. Every change is audited.
 

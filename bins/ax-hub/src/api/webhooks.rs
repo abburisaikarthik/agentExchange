@@ -136,6 +136,8 @@ pub async fn rotate_secret(
     params(("id" = Uuid, Path, description = "Webhook ID")),
     responses(
         (status = 202, body = DeliveryView),
+        (status = 409, description = "`conflict`: 10 test events are already waiting.",
+         body = ax_api::Problem, content_type = "application/problem+json"),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("owner_token" = []))

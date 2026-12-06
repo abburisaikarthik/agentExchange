@@ -48,7 +48,7 @@ pub use transfer::{
     IMPORT_SLOTS, IMPORT_SLOTS_PER_OWNER, Incoming, Refusal, Slot, TransferLimits, TrustedKeys,
     export_line, verify_revision,
 };
-pub use webhooks::{WebhookTargets, WebhookTiming, refused_address};
+pub use webhooks::{MAX_PENDING_TESTS, WebhookTargets, WebhookTiming, refused_address};
 
 /// The hub core. Cheap to share behind an `Arc`.
 pub struct Hub {

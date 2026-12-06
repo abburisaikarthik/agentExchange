@@ -7,7 +7,7 @@
 //! ([`release`]). A worker whose lease expired can't record anything.
 
 use serde_json::Value;
-use sqlx::{AssertSqlSafe, PgConnection, Row, postgres::PgRow};
+use sqlx::{AssertSqlSafe, Connection as _, PgConnection, Row, postgres::PgRow};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -303,9 +303,12 @@ pub struct Lease {
     pub failing_since: Option<OffsetDateTime>,
 }
 
-/// Lease up to `limit` enabled, unpaused, unleased webhooks that have due
-/// deliveries, at most `per_owner` per owner, for `lease`. Rows another
-/// worker holds are skipped.
+/// Lease up to `limit` enabled, unpaused webhooks that have due
+/// deliveries, for `lease`. An owner never has more than `per_owner`
+/// webhooks leased at once across the hub, counting the leases workers
+/// already hold, and owners take turns: every owner's first candidate
+/// comes before anyone's second. Rows another worker is leasing are
+/// skipped.
 ///
 /// # Errors
 /// Database errors.
@@ -317,11 +320,24 @@ pub async fn lease(
 ) -> Result<Vec<Lease>> {
     let available = "w.enabled AND (w.paused_until IS NULL OR w.paused_until <= now())
          AND (w.leased_until IS NULL OR w.leased_until < now())";
+    // One leasing at a time across the hub, so concurrent workers can't
+    // both count an owner's leases before either takes more.
+    let mut tx = conn.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('ax.webhooks.lease', 0))")
+        .execute(&mut *tx)
+        .await?;
     let rows = sqlx::query(AssertSqlSafe(format!(
-        "WITH candidates AS (
+        "WITH held AS (
+             SELECT owner_id, count(*) AS n FROM webhooks
+             WHERE leased_until >= now()
+             GROUP BY owner_id
+         ),
+         candidates AS (
              SELECT w.id, due.first,
-                 row_number() OVER (PARTITION BY w.owner_id ORDER BY due.first) AS n
+                 row_number() OVER (PARTITION BY w.owner_id ORDER BY due.first) AS turn,
+                 coalesce(held.n, 0) AS held
              FROM webhooks w
+             LEFT JOIN held ON held.owner_id = w.owner_id
              CROSS JOIN LATERAL (
                  SELECT min(d.next_attempt_at) AS first FROM webhook_deliveries d
                  WHERE d.webhook_id = w.id AND d.state = 'pending'
@@ -332,7 +348,8 @@ pub async fn lease(
          locked AS (
              SELECT w.id FROM webhooks w
              WHERE w.id IN (
-                 SELECT id FROM candidates WHERE n <= $2 ORDER BY first LIMIT $1
+                 SELECT id FROM candidates WHERE held + turn <= $2
+                 ORDER BY turn, first LIMIT $1
              ) AND {available}
              FOR UPDATE SKIP LOCKED
          )
@@ -345,8 +362,9 @@ pub async fn lease(
     .bind(limit)
     .bind(per_owner)
     .bind(lease)
-    .fetch_all(conn)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     rows.iter()
         .map(|r| {
             Ok(Lease {
@@ -685,18 +703,38 @@ pub async fn retry(
 
 /// Queue a `webhook.test` event for one webhook only: the event is stored
 /// as already dispatched, so no other webhook gets it. Returns the
-/// delivery.
+/// delivery. At most `max_pending` test events wait per webhook.
 ///
 /// # Errors
-/// [`StoreError::NotFound`] if the owner has no such webhook.
+/// [`StoreError::NotFound`] if the owner has no such webhook;
+/// [`StoreError::Conflict`] (`webhook_tests_pending`) if `max_pending`
+/// test events are already waiting.
 pub async fn queue_test(
     conn: &mut PgConnection,
     owner_id: Uuid,
     webhook_id: Uuid,
     event_type: &str,
     payload: &Value,
+    max_pending: i64,
 ) -> Result<Delivery> {
     get(&mut *conn, owner_id, webhook_id).await?;
+    // The row lock serializes tests of one webhook, so two can't both
+    // pass the count.
+    let waiting: i64 = sqlx::query_scalar(
+        "WITH w AS (SELECT id FROM webhooks WHERE id = $1 FOR UPDATE)
+         SELECT count(*) FROM webhook_deliveries d
+         JOIN events_outbox e ON e.event_id = d.event_id
+         WHERE d.webhook_id = (SELECT id FROM w) AND d.state = 'pending' AND e.type = $2",
+    )
+    .bind(webhook_id)
+    .bind(event_type)
+    .fetch_one(&mut *conn)
+    .await?;
+    if waiting >= max_pending {
+        return Err(StoreError::Conflict {
+            constraint: "webhook_tests_pending".into(),
+        });
+    }
     let event_id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO events_outbox (event_id, type, owner_id, payload, dispatched_at)
