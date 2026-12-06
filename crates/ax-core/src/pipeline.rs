@@ -237,6 +237,7 @@ impl Hub {
                 status,
                 risk_flags: &prepared.risk_flags,
                 findings: &findings,
+                source: envelope.unsigned.source,
             },
         )
         .await?;

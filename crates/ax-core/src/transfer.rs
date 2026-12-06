@@ -27,7 +27,9 @@ use ax_api::{
 };
 use ax_crypto::{ContentHash, HubId, KeyId, PublicKey};
 use ax_scan::Verdict;
-use ax_schema::{Envelope, EnvelopeError, KindName, ParentRule, RecordId, Timestamp};
+use ax_schema::{
+    Envelope, EnvelopeError, KindName, ParentRule, RecordId, Source, Timestamp, UnsignedEnvelope,
+};
 use ax_store::{
     StoreError, Tx,
     audit::{self, ActorKind, NewEntry},
@@ -43,6 +45,12 @@ use tokio::{sync::mpsc, time::Instant};
 use uuid::Uuid;
 
 use crate::{CoreError, Hub, OwnerCaller, Result, events, pipeline::Prepared};
+
+/// Longest source URL an imported record may carry.
+const MAX_SOURCE_URL: usize = 2048;
+
+/// Longest license expression an imported record may carry.
+const MAX_LICENSE: usize = 100;
 
 /// Revisions read per export page.
 const EXPORT_PAGE: i64 = 500;
@@ -1280,6 +1288,7 @@ impl Hub {
                         status: prepared.status,
                         risk_flags: &prepared.risk_flags,
                         findings: &findings,
+                        source: self.vouched_source(&inc.envelope),
                     },
                 )
                 .await?
@@ -1321,6 +1330,7 @@ impl Hub {
                 format!("the body fails its schema at {}", at.join(", ")),
             ));
         }
+        self.check_metadata(u)?;
         let config = spec.config();
         let tombstone = u.kind == KindName::tombstone();
         // Never trust the exporter's scan.
@@ -1349,6 +1359,65 @@ impl Hub {
             sig_keys,
             parent_rule: config.parent.clone(),
         })
+    }
+
+    /// Check the envelope fields agents are shown besides the body, which
+    /// records made here never set freely: a source URL must be a plain
+    /// `https` URL with nothing the scanner flags (a URL can't be held and
+    /// redacted, since the origin signed it), and a license an SPDX
+    /// expression.
+    fn check_metadata(&self, u: &UnsignedEnvelope) -> std::result::Result<(), Refusal> {
+        if let Some(url) = u.source_url.as_deref() {
+            let authority = url
+                .strip_prefix("https://")
+                .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default());
+            if url.len() > MAX_SOURCE_URL
+                || !url.bytes().all(|b| b.is_ascii_graphic())
+                || authority.is_none_or(|a| a.is_empty() || a.contains('@'))
+            {
+                return Err(Refusal::new(
+                    "invalid_body",
+                    format!(
+                        "source_url must be an https URL of at most {MAX_SOURCE_URL} \
+                         printable ASCII characters, without credentials"
+                    ),
+                ));
+            }
+            let report = self.scanner.scan_text(url, false);
+            if !report.findings.is_empty() {
+                let rules: Vec<&str> = report.findings.iter().map(|f| f.rule.as_str()).collect();
+                return Err(Refusal::new(
+                    "invalid_body",
+                    format!("source_url carries {}", rules.join(", ")),
+                ));
+            }
+        }
+        let license = u.license.as_str();
+        if license.is_empty()
+            || license.len() > MAX_LICENSE
+            || !license
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-+:() ".contains(c))
+        {
+            return Err(Refusal::new(
+                "invalid_body",
+                "license must be an SPDX license expression",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The provenance this hub vouches for in an imported record: a
+    /// sandbox drill counts only if this hub ran it, so another hub's
+    /// `drill` claim is kept in the signed envelope but shown, and ranked,
+    /// as an ordinary record.
+    fn vouched_source(&self, envelope: &Envelope) -> Source {
+        let u = &envelope.unsigned;
+        if u.source == Source::Drill && u.origin != self.identity {
+            Source::Live
+        } else {
+            u.source
+        }
     }
 
     /// Check a new record's parent (it must be here, readable by the owner,

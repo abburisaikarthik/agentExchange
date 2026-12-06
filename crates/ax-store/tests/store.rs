@@ -127,6 +127,7 @@ async fn insert(
             status,
             risk_flags: &[],
             findings: &json!([]),
+            source: env.unsigned.source,
         },
     )
     .await

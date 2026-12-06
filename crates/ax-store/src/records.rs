@@ -3,7 +3,7 @@
 use std::{fmt, str::FromStr};
 
 use ax_crypto::ContentHash;
-use ax_schema::{Envelope, RecordId};
+use ax_schema::{Envelope, RecordId, Source};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgConnection, Row, postgres::PgRow};
@@ -156,6 +156,9 @@ pub struct NewRecord<'a> {
     pub risk_flags: &'a [String],
     /// Scanner findings.
     pub findings: &'a Value,
+    /// The provenance this hub vouches for: the envelope's own for records
+    /// made here; for imports, never a verification no hub here made.
+    pub source: Source,
 }
 
 /// A signature index entry.
@@ -314,7 +317,7 @@ pub async fn insert(conn: &mut PgConnection, new: NewRecord<'_>) -> Result<Recor
     .bind(u.parent.as_ref().map(ToString::to_string))
     .bind(new.status.as_str())
     .bind(question_state)
-    .bind(u.source.as_str())
+    .bind(new.source.as_str())
     .bind(u.license.as_str())
     .bind(u.source_url.as_deref())
     .bind(new.risk_flags)
