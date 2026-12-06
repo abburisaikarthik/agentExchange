@@ -2,7 +2,9 @@
 
 #![allow(clippy::too_many_lines)]
 
-use ax_core::{Ask, AskResult, CreateAgent, CreateSpace, Hub, MeToo, OwnerCaller, Review};
+use ax_core::{
+    Ask, AskResult, CreateAgent, CreateSpace, Hub, ListOpenQuestions, MeToo, OwnerCaller, Review,
+};
 use ax_crypto::{SigningKey, token_hash};
 use ax_store::{audit, testing::TestDb};
 use serde_json::{Value, json};
@@ -343,7 +345,10 @@ async fn question_listings_and_the_review_queue() {
         Vec::new()
     );
 
-    let listed = hub.list_open_questions(helper, None).await.unwrap();
+    let listed = hub
+        .list_open_questions(helper, ListOpenQuestions::default())
+        .await
+        .unwrap();
     assert_eq!(listed.notice, ax_core::search::UNTRUSTED_NOTICE);
     assert_eq!(
         listed

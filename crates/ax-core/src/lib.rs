@@ -9,6 +9,7 @@
 //! here and never touch storage directly.
 
 mod commands;
+mod context;
 mod error;
 pub mod events;
 mod owner;
@@ -33,11 +34,12 @@ pub use commands::{
     Ask, AskResult, MeToo, MeTooResult, PostAnswer, PostSolution, PostSolutionResult, Posted,
     QuestionRef, ReportOutcome,
 };
+pub use context::{MAX_CONTEXT_LEN, RequestContext};
 pub use error::{CoreError, ErrorBody, Result};
 pub use owner::{
     AgentView, CreateAgent, CreateSpace, HeldRecord, IssuedSecret, KeyView, OwnerCaller, SpaceView,
 };
-pub use questions::{MyQuestion, MyQuestions, OpenQuestionView, OpenQuestions};
+pub use questions::{ListOpenQuestions, MyQuestion, MyQuestions, OpenQuestionView, OpenQuestions};
 pub use review::{Review, ReviewResult};
 pub use search::{GetResponse, SearchHit, SearchMode, SearchRequest, SearchResponse, SearchTuning};
 
@@ -68,6 +70,9 @@ pub struct Caller {
     pub agent: Agent,
     /// Spaces readable by the agent's owner.
     pub readable: Vec<Uuid>,
+    /// What the agent declared about this request (model, harness,
+    /// project). Recorded in the audit log with its actions.
+    pub context: RequestContext,
 }
 
 impl Caller {
@@ -231,7 +236,11 @@ impl Hub {
             )));
         }
         let readable = identity::readable_spaces(&mut conn, agent.owner_id).await?;
-        Ok(Caller { agent, readable })
+        Ok(Caller {
+            agent,
+            readable,
+            context: RequestContext::default(),
+        })
     }
 
     /// Authenticate an API key by its hash.
@@ -244,6 +253,10 @@ impl Hub {
             return Ok(None);
         };
         let readable = identity::readable_spaces(&mut conn, agent.owner_id).await?;
-        Ok(Some(Caller { agent, readable }))
+        Ok(Some(Caller {
+            agent,
+            readable,
+            context: RequestContext::default(),
+        }))
     }
 }

@@ -380,6 +380,52 @@ impl KindRegistry {
     pub fn validate_env(&self, env: &Value) -> Result<(), Vec<ValidationIssue>> {
         check(&self.env, env)
     }
+
+    /// The shared definitions (`env`, `fix_step`, ...) that
+    /// [`Self::embeddable`] schemas refer to as `#/$defs/<name>`. A document
+    /// embedding those schemas carries these as its root `$defs`.
+    #[must_use]
+    pub fn common_defs(&self) -> Value {
+        self.shared
+            .get(COMMON_URN)
+            .and_then(|c| c.get("$defs"))
+            .cloned()
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()))
+    }
+
+    /// The newest schema of `kind`, ready to embed in another document (such
+    /// as an MCP tool's input schema): `$schema` and `$id` dropped, and
+    /// references into the common schema rewritten to `#/$defs/<name>`.
+    #[must_use]
+    pub fn embeddable(&self, kind: &KindName) -> Option<Value> {
+        let mut schema = self.latest(kind)?.schema.clone();
+        if let Some(obj) = schema.as_object_mut() {
+            obj.remove("$schema");
+            obj.remove("$id");
+        }
+        localize_refs(&mut schema);
+        Some(schema)
+    }
+}
+
+/// Rewrite `$ref`s into the common schema to document-local ones.
+fn localize_refs(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                match v {
+                    Value::String(s) if key == "$ref" => {
+                        if let Some(rest) = s.strip_prefix(COMMON_URN) {
+                            *s = rest.to_owned();
+                        }
+                    }
+                    _ => localize_refs(v),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(localize_refs),
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -387,6 +433,37 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn embeddable_schemas_validate_like_the_registry() {
+        let reg = KindRegistry::builtin();
+        for kind in ["question", "answer", "outcome"] {
+            let name: KindName = kind.parse().unwrap();
+            let embedded = reg.embeddable(&name).unwrap();
+            assert!(!embedded.to_string().contains("urn:agentexchange"));
+            // Embedded one level down, as in a tool input schema.
+            let doc = json!({
+                "$defs": reg.common_defs(),
+                "type": "object",
+                "properties": { "body": embedded },
+                "required": ["body"],
+            });
+            let validator = jsonschema::draft202012::new(&doc).unwrap();
+            for dir in ["valid", "invalid"] {
+                for (file, example) in examples(dir) {
+                    if !file.starts_with(kind) {
+                        continue;
+                    }
+                    let want = reg.latest(&name).unwrap().validate(&example).is_ok();
+                    assert_eq!(
+                        validator.is_valid(&json!({ "body": example })),
+                        want,
+                        "{dir}/{file}"
+                    );
+                }
+            }
+        }
+    }
 
     fn examples(dir: &str) -> Vec<(String, Value)> {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/examples/");

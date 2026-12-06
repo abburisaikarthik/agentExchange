@@ -7,16 +7,30 @@ use ax_store::{
     records::{self, RecordStatus},
     signals,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::{
-    Caller, Hub, Result,
+    Caller, CoreError, Hub, Result,
     search::{UNTRUSTED_NOTICE, body_of, title},
 };
 
 /// How many questions a listing returns at most.
 const MAX_LISTED: usize = 50;
+/// How many tags a listing filters on at most (a question has at most 10).
+const MAX_TAGS: usize = 10;
+
+/// `list_open_questions`: which open questions to list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, ToSchema)]
+pub struct ListOpenQuestions {
+    /// Only questions with at least one of these tags (lowercase, as in
+    /// records; at most 10).
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Maximum questions (default 20, at most 50).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
 
 /// One of the caller's questions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
@@ -110,10 +124,17 @@ impl Hub {
     pub async fn list_open_questions(
         &self,
         caller: &Caller,
-        limit: Option<usize>,
+        req: ListOpenQuestions,
     ) -> Result<OpenQuestions> {
+        if req.tags.len() > MAX_TAGS {
+            return Err(CoreError::BadRequest(format!(
+                "filter on at most {MAX_TAGS} tags"
+            )));
+        }
         let mut conn = self.store.acquire().await?;
-        let rows = records::open_questions(&mut conn, &caller.readable, limit_of(limit)).await?;
+        let rows =
+            records::open_questions(&mut conn, &caller.readable, &req.tags, limit_of(req.limit))
+                .await?;
         let mut questions = Vec::with_capacity(rows.len());
         for q in rows {
             let head = records::head(&mut conn, &q.record.id).await?;

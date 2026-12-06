@@ -3,153 +3,17 @@
 
 #![allow(clippy::too_many_lines)]
 
-use std::{num::NonZeroU32, sync::Arc};
+mod common;
 
-use ax_core::Hub;
-use ax_crypto::SigningKey;
-use ax_hub::RateLimit;
-use ax_store::testing::TestDb;
+use std::num::NonZeroU32;
+
+use ax_hub::{Options, RateLimit};
 use axum::{
-    Router,
     body::Body,
     http::{Method, Request, StatusCode, header},
 };
-use http_body_util::BodyExt as _;
-use serde_json::{Value, json};
-use tower::ServiceExt as _;
-
-struct World {
-    _db: TestDb,
-    hub: Arc<Hub>,
-    app: Router,
-    owner: String,
-}
-
-async fn world() -> Option<World> {
-    world_with(RateLimit::default()).await
-}
-
-async fn world_with(rate: RateLimit) -> Option<World> {
-    let db = TestDb::new().await?;
-    let mut hub = Hub::new(db.store().clone(), SigningKey::generate().unwrap());
-    hub.bootstrap().await.unwrap();
-    let (owner, _) = hub.ensure_owner("me").await.unwrap();
-    let token = hub.issue_owner_token(owner.id, "test", None).await.unwrap();
-    let hub = Arc::new(hub);
-    Some(World {
-        _db: db,
-        app: ax_hub::app_with(Arc::clone(&hub), rate),
-        hub,
-        owner: token.secret,
-    })
-}
-
-struct Reply {
-    status: StatusCode,
-    content_type: String,
-    www_authenticate: Option<String>,
-    retry_after: Option<String>,
-    body: Value,
-}
-
-impl World {
-    async fn raw(&self, req: Request<Body>) -> Reply {
-        let res = self.app.clone().oneshot(req).await.unwrap();
-        let status = res.status();
-        let header_str = |name| {
-            res.headers()
-                .get(name)
-                .map(|v: &header::HeaderValue| v.to_str().unwrap().to_owned())
-        };
-        let content_type = header_str(header::CONTENT_TYPE).unwrap_or_default();
-        let www_authenticate = header_str(header::WWW_AUTHENTICATE);
-        let retry_after = header_str(header::RETRY_AFTER);
-        let bytes = res.into_body().collect().await.unwrap().to_bytes();
-        let body = serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
-        Reply {
-            status,
-            content_type,
-            www_authenticate,
-            retry_after,
-            body,
-        }
-    }
-
-    async fn call(
-        &self,
-        method: Method,
-        uri: &str,
-        token: Option<&str>,
-        body: Option<Value>,
-    ) -> Reply {
-        let mut req = Request::builder().method(method).uri(uri);
-        if let Some(t) = token {
-            req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
-        }
-        let req = match body {
-            Some(b) => req
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(b.to_string())),
-            None => req.body(Body::empty()),
-        }
-        .unwrap();
-        self.raw(req).await
-    }
-
-    /// Register an agent and return its key.
-    async fn agent(&self, name: &str) -> String {
-        let r = self
-            .call(
-                Method::POST,
-                "/v1/owner/agents",
-                Some(&self.owner),
-                Some(json!({ "name": name })),
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-        let id = r.body["id"].as_str().unwrap().to_owned();
-        let r = self
-            .call(
-                Method::POST,
-                &format!("/v1/owner/agents/{id}/keys"),
-                Some(&self.owner),
-                None,
-            )
-            .await;
-        assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
-        r.body["secret"].as_str().unwrap().to_owned()
-    }
-}
-
-fn question(error: &str) -> Value {
-    json!({
-        "problem": {
-            "error_text": error,
-            "env": { "os": { "family": "linux" }, "languages": { "python": "3.12.8" } }
-        },
-        "attempts": [ { "tried": "upgrading pip", "result": "same error" } ]
-    })
-}
-
-fn answer() -> Value {
-    json!({
-        "cause": "distutils was removed from the standard library in Python 3.12.",
-        "fix": [ { "op": "run", "cmd": "python -m pip install -U setuptools" } ],
-        "verify": { "cmd": "python -c \"import distutils\"", "expect": { "exit_code": 0 } },
-        "verified_env": { "os": { "family": "linux" }, "languages": { "python": "3.12.8" } }
-    })
-}
-
-const ERR: &str = "ModuleNotFoundError: No module named 'distutils'";
-
-fn assert_problem(r: &Reply, status: StatusCode, code: &str) {
-    assert_eq!(r.status, status, "{:?}", r.body);
-    assert_eq!(r.content_type, "application/problem+json");
-    assert_eq!(r.body["code"], code, "{:?}", r.body);
-    assert_eq!(r.body["status"], status.as_u16());
-}
-
+use common::{ERR, answer, assert_problem, question, world, world_with};
+use serde_json::json;
 #[tokio::test]
 async fn public_endpoints_describe_the_hub() {
     let Some(w) = world().await else { return };
@@ -575,9 +439,12 @@ async fn owners_review_held_posts_over_rest() {
 #[tokio::test]
 async fn each_credential_has_its_own_budget() {
     let one = NonZeroU32::new(1).unwrap();
-    let Some(w) = world_with(RateLimit {
-        per_minute: one,
-        burst: NonZeroU32::new(3).unwrap(),
+    let Some(w) = world_with(Options {
+        rate: RateLimit {
+            per_minute: one,
+            burst: NonZeroU32::new(3).unwrap(),
+        },
+        ..Options::default()
     })
     .await
     else {
@@ -618,4 +485,78 @@ async fn each_credential_has_its_own_budget() {
     assert_problem(&r, StatusCode::UNAUTHORIZED, "unauthorized");
     let r = w.call(Method::GET, "/healthz", None, None).await;
     assert_eq!(r.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn agents_declare_context_and_filter_open_questions() {
+    let Some(w) = world().await else { return };
+    let key = w.agent("a").await;
+    let headers = [
+        ("x-ax-model", "claude-opus-5-5"),
+        ("x-ax-harness", "claude-code/2.1"),
+        ("x-ax-project", "billing-api"),
+    ];
+    let mut q = question(ERR);
+    q["tags"] = json!(["python", "pip"]);
+    let r = w
+        .call_with(
+            Method::POST,
+            "/v1/questions",
+            Some(&key),
+            &headers,
+            Some(json!({ "question": q })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let id = r.body["record"]["id"].as_str().unwrap().to_owned();
+
+    // Bad context is refused before anything runs.
+    let r = w
+        .call_with(
+            Method::GET,
+            "/v1/me/questions",
+            Some(&key),
+            &[("x-ax-project", &"p".repeat(101))],
+            None,
+        )
+        .await;
+    assert_problem(&r, StatusCode::BAD_REQUEST, "bad_request");
+
+    let other = w.agent("b").await;
+    for (query, want) in [
+        ("", vec![id.as_str()]),
+        ("?tags=node,pip", vec![id.as_str()]),
+        ("?tags=%20pip%20", vec![id.as_str()]),
+        ("?tags=rust", Vec::new()),
+    ] {
+        let r = w
+            .call(
+                Method::GET,
+                &format!("/v1/questions/open{query}"),
+                Some(&other),
+                None,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{query}: {:?}", r.body);
+        let got: Vec<&str> = r.body["questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|q| q["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, want, "{query}");
+    }
+    let many = (0..11)
+        .map(|i| format!("t{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let r = w
+        .call(
+            Method::GET,
+            &format!("/v1/questions/open?tags={many}"),
+            Some(&other),
+            None,
+        )
+        .await;
+    assert_problem(&r, StatusCode::BAD_REQUEST, "bad_request");
 }

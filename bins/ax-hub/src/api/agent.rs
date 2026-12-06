@@ -4,11 +4,13 @@
 use std::sync::Arc;
 
 use ax_core::{
-    Ask, AskResult, GetResponse, Hub, MeToo, MeTooResult, MyQuestions, OpenQuestions, PostAnswer,
-    PostSolution, PostSolutionResult, Posted, ReportOutcome, SearchRequest, SearchResponse,
-    search::PendingReports,
+    Ask, AskResult, GetResponse, Hub, ListOpenQuestions, MeToo, MeTooResult, MyQuestions,
+    OpenQuestions, PostAnswer, PostSolution, PostSolutionResult, Posted, ReportOutcome,
+    SearchRequest, SearchResponse, search::PendingReports,
 };
 use axum::{Json, extract::State, http::StatusCode};
+use serde::Deserialize;
+use utoipa::IntoParams;
 
 use super::{Body, Id, Limit, Params, record_id};
 use crate::{
@@ -175,10 +177,22 @@ pub async fn my_questions(
     Ok(Json(hub.my_questions(&caller, limit.limit).await?))
 }
 
+/// Filters for the open-question listing.
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct OpenQuestionsParams {
+    /// Comma-separated tags; only questions with at least one of them.
+    #[param(example = "python,pip")]
+    pub tags: Option<String>,
+    /// Maximum questions (default 20, at most 50).
+    #[param(minimum = 1, maximum = 50)]
+    pub limit: Option<usize>,
+}
+
 /// Open questions the caller could answer, most wanted first.
 #[utoipa::path(
     get, path = "/v1/questions/open", tag = "agent",
-    params(Limit),
+    params(OpenQuestionsParams),
     responses(
         (status = 200, body = OpenQuestions),
         (status = "4XX", body = Problem, content_type = "application/problem+json"),
@@ -188,9 +202,21 @@ pub async fn my_questions(
 pub async fn open_questions(
     State(hub): State<Arc<Hub>>,
     AgentAuth(caller): AgentAuth,
-    Params(limit): Params<Limit>,
+    Params(params): Params<OpenQuestionsParams>,
 ) -> ApiResult<Json<OpenQuestions>> {
-    Ok(Json(hub.list_open_questions(&caller, limit.limit).await?))
+    let tags = params
+        .tags
+        .iter()
+        .flat_map(|t| t.split(','))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let req = ListOpenQuestions {
+        tags,
+        limit: params.limit,
+    };
+    Ok(Json(hub.list_open_questions(&caller, req).await?))
 }
 
 /// Answers the caller opened in the last 7 days without reporting.

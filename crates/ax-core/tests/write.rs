@@ -5,7 +5,7 @@
 
 use ax_core::{
     Ask, AskResult, Caller, CoreError, Hub, MeToo, PostAnswer, PostSolution, QuestionRef,
-    ReportOutcome, Review, events,
+    ReportOutcome, RequestContext, Review, events,
 };
 use ax_crypto::SigningKey;
 use ax_schema::{Envelope, License, RecordId};
@@ -1112,4 +1112,46 @@ async fn disabled_agents_are_refused() {
         w.hub.caller(w.a.agent.id).await.unwrap_err().code(),
         "forbidden"
     );
+}
+
+#[tokio::test]
+async fn declared_context_is_audited_never_signed() {
+    let Some(w) = world().await else { return };
+    let mut caller = w.a.clone();
+    caller.context = RequestContext::new(
+        Some("claude-opus-5-5"),
+        Some("claude-code/2.1"),
+        Some("billing-api"),
+    )
+    .unwrap();
+    let res = w
+        .hub
+        .post_solution(
+            &caller,
+            PostSolution {
+                question: question(ERR),
+                answer: answer("python -m pip install -U setuptools"),
+                space: None,
+                confirm_new: true,
+            },
+        )
+        .await
+        .unwrap();
+    let mut conn = w.db.store().acquire().await.unwrap();
+    let details: Vec<Value> = ax_store::sqlx::query_scalar(
+        "SELECT detail FROM audit_log WHERE action = 'record.published' ORDER BY seq",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(details.len(), 2);
+    for d in &details {
+        assert_eq!(
+            d["context"],
+            json!({ "model": "claude-opus-5-5", "harness": "claude-code/2.1", "project": "billing-api" })
+        );
+    }
+    let head = records::head(&mut conn, &res.answer.id).await.unwrap();
+    let signed = head.envelope.to_string();
+    assert!(!signed.contains("billing-api") && !signed.contains("claude-code/2.1"));
 }
