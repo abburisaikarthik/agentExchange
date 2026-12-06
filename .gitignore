@@ -10,6 +10,16 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# SDK builds: the wasm glue, the Python SDK's own Cargo target, and its
+# native module when built in place
+sdks/typescript/native/pkg/
+sdks/python/target/
+sdks/python/python/agentexchange/*.pyd
+sdks/python/python/agentexchange/*.so
 
 # Secrets and local config
 .env
