@@ -74,7 +74,7 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 | Oversized payloads | Request-size limits. Bounded schema field lengths. Limits on fix steps and diff sizes |
 | Embedding CPU exhaustion | An async job queue with backpressure. Search degrades to exact and lexical passes |
 | Federation feed abuse | Allowlisted peers only. Pagination caps. Per-peer rate limits |
-| Import size bombs | The whole file is refused past 64 MiB, a 1 MiB line, or 50 000 revisions, before anything is processed. Export and import routes have their own body and time limits; authentication runs before the body is read. Each record commits on its own, so an import never holds the audit lock for long. The CLI checks the size before uploading and caps what it downloads |
+| Import size bombs | The whole file is refused past 64 MiB, a 1 MiB line, or 50 000 revisions, before anything is processed. Export and import routes have their own body and time limits; authentication runs before the body is read. One import runs at a time per owner and two per hub (`503 busy` past that); the slot is taken before the body is read, so uploads can't pile up in memory. Each record commits on its own, so an import never holds the audit lock for long. The CLI checks the size before uploading and caps what it downloads |
 | Exports holding database connections (slow or stalled downloads) | An export's snapshot is read by a task of its own that ends it, and gives its connection back, once the client has not read for a minute or after 15 minutes; the client then gets an error, not a clean end. At most 4 exports run at once on a hub and 2 per owner (`503 busy` past that), so exports never take most of the 16-connection pool |
 
 ### Elevation of privilege

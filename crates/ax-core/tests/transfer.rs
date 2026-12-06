@@ -7,8 +7,8 @@ use ax_api::{EXPORT_FORMAT, ExportHeader, ImportSummary, MAX_IMPORT_BYTES, Publi
 use std::time::Duration;
 
 use ax_core::{
-    Caller, CoreError, CreateAgent, EXPORT_SLOTS, ExportLimits, Hub, OwnerCaller, PostSolution,
-    ReportOutcome, Review,
+    Caller, CoreError, CreateAgent, EXPORT_SLOTS, ExportLimits, Hub, IMPORT_SLOTS, OwnerCaller,
+    PostSolution, ReportOutcome, Review,
 };
 use ax_crypto::{ContentHash, HubId, SigningKey, token_hash};
 use ax_schema::{
@@ -986,4 +986,34 @@ async fn exports_are_bounded_and_a_stalled_reader_lets_go() {
     busy(a.hub.export_space(&c, "default").await);
     drop(more);
     a.hub.export_space(&c, "default").await.unwrap();
+}
+
+#[tokio::test]
+async fn imports_run_one_per_owner_and_two_per_hub() {
+    let Some(a) = side().await else { return };
+    let (_, _, file) = export(&a, "default").await;
+    let busy = |r: Result<ImportSummary, CoreError>| {
+        let err = r.unwrap_err();
+        assert_eq!(err.code(), "busy", "{err}");
+    };
+
+    // One import at a time per owner.
+    let slot = a.hub.import_slot(&a.owner).unwrap();
+    busy(a.hub.import_file(&a.owner, None, &file).await);
+    a.hub
+        .import_file_in(&slot, &a.owner, None, &file)
+        .await
+        .unwrap();
+
+    // At most IMPORT_SLOTS on the hub, whoever runs them.
+    let b = other_owner(&a, "b").await;
+    let c = other_owner(&a, "c").await;
+    let held = a.hub.import_slot(&b).unwrap();
+    assert_eq!(IMPORT_SLOTS, 2);
+    busy(a.hub.import_file(&c, None, &file).await);
+
+    // Slots come back when dropped.
+    drop((slot, held));
+    a.hub.import_file(&c, None, &file).await.unwrap();
+    a.hub.import_file(&a.owner, None, &file).await.unwrap();
 }

@@ -108,48 +108,78 @@ impl Default for ExportLimits {
     }
 }
 
-/// The exports running on a hub, counted overall and per owner.
-#[derive(Debug, Default)]
-pub(crate) struct ExportSlots {
+/// Imports running at once on one hub. An import holds its whole file in
+/// memory, and its parsed revisions too, until it ends.
+pub const IMPORT_SLOTS: usize = 2;
+
+/// Imports running at once for one owner.
+pub const IMPORT_SLOTS_PER_OWNER: usize = 1;
+
+/// Bulk work (exports or imports) running on a hub, counted overall and
+/// per owner.
+#[derive(Debug)]
+pub(crate) struct Slots {
+    what: &'static str,
+    total: usize,
+    per_owner: usize,
     running: Mutex<(usize, HashMap<Uuid, usize>)>,
 }
 
-impl ExportSlots {
+impl Slots {
+    pub(crate) fn new(what: &'static str, total: usize, per_owner: usize) -> Self {
+        Self {
+            what,
+            total,
+            per_owner,
+            running: Mutex::default(),
+        }
+    }
+
     /// Take a slot for `owner`, or say why there is none.
-    fn take(self: &Arc<Self>, owner: Uuid) -> Result<ExportSlot> {
+    fn take(self: &Arc<Self>, owner: Uuid) -> Result<Slot> {
         let mut guard = self
             .running
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (total, per_owner) = &mut *guard;
         let mine = per_owner.entry(owner).or_default();
-        if *mine >= EXPORT_SLOTS_PER_OWNER {
+        if *mine >= self.per_owner {
             return Err(CoreError::Busy(format!(
-                "{EXPORT_SLOTS_PER_OWNER} of your exports are already running; \
-                 finish or cancel one first"
+                "you already run as many {} at once as the hub allows ({});                  wait for one to finish",
+                self.what, self.per_owner
             )));
         }
-        if *total >= EXPORT_SLOTS {
-            return Err(CoreError::Busy(
-                "the hub is running as many exports as it allows; try again shortly".to_owned(),
-            ));
+        if *total >= self.total {
+            return Err(CoreError::Busy(format!(
+                "the hub is running as many {} as it allows; try again shortly",
+                self.what
+            )));
         }
         *mine += 1;
         *total += 1;
-        Ok(ExportSlot {
+        Ok(Slot {
             slots: Arc::clone(self),
             owner,
         })
     }
 }
 
-/// One running export's slot, given back when dropped.
-struct ExportSlot {
-    slots: Arc<ExportSlots>,
+/// One running export's or import's slot, given back when dropped.
+pub struct Slot {
+    slots: Arc<Slots>,
     owner: Uuid,
 }
 
-impl Drop for ExportSlot {
+impl std::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Slot")
+            .field("what", &self.slots.what)
+            .field("owner", &self.owner)
+            .finish()
+    }
+}
+
+impl Drop for Slot {
     fn drop(&mut self) {
         let mut guard = self
             .slots
@@ -175,7 +205,7 @@ pub struct ExportCursor {
     space: Uuid,
     origin: String,
     after: i64,
-    _slot: ExportSlot,
+    _slot: Slot,
 }
 
 /// What the export task hands the reader.
@@ -698,9 +728,38 @@ impl Hub {
     /// [`CoreError::TooLarge`] for a file past the size, line, or revision
     /// limits; [`CoreError::BadRequest`] for a missing or untrustworthy
     /// header; [`CoreError::NotFound`] if the owner has no such space.
-    /// Refusals of single revisions are listed in the summary instead.
+    /// [`CoreError::Busy`] if the owner, or the hub, already runs as many
+    /// imports as it may. Refusals of single revisions are listed in the
+    /// summary instead.
     pub async fn import_file(
         &self,
+        owner: &OwnerCaller,
+        space: Option<&str>,
+        file: &[u8],
+    ) -> Result<ImportSummary> {
+        let slot = self.import_slot(owner)?;
+        self.import_file_in(&slot, owner, space, file).await
+    }
+
+    /// Take one of the hub's [`IMPORT_SLOTS`] for `owner`, before reading
+    /// the file, so that files waiting to be imported can't pile up in
+    /// memory. Pass it to [`Hub::import_file_in`].
+    ///
+    /// # Errors
+    /// [`CoreError::Busy`] if the owner, or the hub, already runs as many
+    /// imports as it may.
+    pub fn import_slot(&self, owner: &OwnerCaller) -> Result<Slot> {
+        self.imports.take(owner.owner.id)
+    }
+
+    /// [`Hub::import_file`] in a slot already taken with
+    /// [`Hub::import_slot`].
+    ///
+    /// # Errors
+    /// As [`Hub::import_file`], except [`CoreError::Busy`].
+    pub async fn import_file_in(
+        &self,
+        _slot: &Slot,
         owner: &OwnerCaller,
         space: Option<&str>,
         file: &[u8],

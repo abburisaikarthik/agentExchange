@@ -124,7 +124,9 @@ pub async fn export_space(
 /// its kind's schema, and re-scanned by this hub; flagged revisions are
 /// held for review. Importing the same file again changes nothing.
 /// Revisions refused one by one are listed in the summary; a file past the
-/// size limits, or without a trustworthy header, is refused whole.
+/// size limits, or without a trustworthy header, is refused whole. One
+/// import at a time per owner, two per hub: the slot is taken before the
+/// file is read, so files can't pile up in memory.
 #[utoipa::path(
     post, path = "/v1/owner/import", tag = "owner",
     params(ImportTarget),
@@ -133,6 +135,8 @@ pub async fn export_space(
     responses(
         (status = 200, body = ImportSummary),
         (status = 413, body = ax_api::Problem, content_type = "application/problem+json"),
+        (status = 503, description = "`busy`: the owner (1) or the hub (2) already runs as many imports as allowed.",
+         body = ax_api::Problem, content_type = "application/problem+json"),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("owner_token" = []))
@@ -141,10 +145,13 @@ pub async fn import(
     State(hub): State<Arc<Hub>>,
     OwnerAuth(owner): OwnerAuth,
     Params(target): Params<ImportTarget>,
-    RawBody(file): RawBody,
+    req: Request,
 ) -> ApiResult<Json<ImportSummary>> {
+    // The slot first, the body after: a refused import reads nothing.
+    let slot = hub.import_slot(&owner)?;
+    let RawBody(file) = RawBody::from_request(req, &()).await?;
     Ok(Json(
-        hub.import_file(&owner, target.space.as_deref(), &file)
+        hub.import_file_in(&slot, &owner, target.space.as_deref(), &file)
             .await?,
     ))
 }

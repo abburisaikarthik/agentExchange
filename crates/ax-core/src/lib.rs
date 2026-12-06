@@ -44,7 +44,7 @@ pub use owner::OwnerCaller;
 pub use search::SearchTuning;
 pub use transfer::{
     EXPORT_SLOTS, EXPORT_SLOTS_PER_OWNER, Export, ExportCursor, ExportLimits, ExportPages,
-    Incoming, Refusal, TrustedKeys, verify_revision,
+    IMPORT_SLOTS, IMPORT_SLOTS_PER_OWNER, Incoming, Refusal, Slot, TrustedKeys, verify_revision,
 };
 
 /// The hub core. Cheap to share behind an `Arc`.
@@ -57,7 +57,8 @@ pub struct Hub {
     embedder: Arc<dyn Embedder>,
     tuning: SearchTuning,
     index_signal: Arc<tokio::sync::Notify>,
-    exports: Arc<transfer::ExportSlots>,
+    exports: Arc<transfer::Slots>,
+    imports: Arc<transfer::Slots>,
 }
 
 impl std::fmt::Debug for Hub {
@@ -105,7 +106,16 @@ impl Hub {
             embedder: Arc::new(HashEmbedder::new(256)),
             tuning: SearchTuning::default(),
             index_signal: Arc::new(tokio::sync::Notify::new()),
-            exports: Arc::default(),
+            exports: Arc::new(transfer::Slots::new(
+                "exports",
+                transfer::EXPORT_SLOTS,
+                transfer::EXPORT_SLOTS_PER_OWNER,
+            )),
+            imports: Arc::new(transfer::Slots::new(
+                "imports",
+                transfer::IMPORT_SLOTS,
+                transfer::IMPORT_SLOTS_PER_OWNER,
+            )),
         }
     }
 

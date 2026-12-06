@@ -13,7 +13,7 @@ Owners need to move a space between hubs: backups, moving to a new hub, and seed
 - **Idempotent by (record ID, rev).** Same content hash: skipped. Different content hash: reported as a conflict; the stored revision stays.
 - **Bounded:** 64 MiB, lines of 1 MiB, 50 000 revisions; past any bound the whole file is refused before anything is stored.
 - **Into an existing space** of the importing owner: the header's space by default, or one the owner names. Records already on the hub in another owner's space are refused.
-- **Per-record transactions,** audited per record and per import, so a long import doesn't block other writers and a failed one can be repeated.
+- **Per-record transactions,** audited per record and per import, so a long import doesn't block other writers and a failed one can be repeated. One import at a time per owner and two per hub, the slot taken before the body is read, since an import holds its file and parsed revisions in memory.
 - **The review queue shows the held head** of each still-quarantined record, since an imported newer revision or tombstone supersedes an older held one.
 
 ## Consequences

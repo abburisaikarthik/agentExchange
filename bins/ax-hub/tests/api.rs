@@ -695,3 +695,56 @@ async fn spaces_travel_between_hubs_as_signed_jsonl() {
         .await;
     assert_problem(&r, StatusCode::PAYLOAD_TOO_LARGE, "too_large");
 }
+
+/// A request body that never arrives.
+fn never() -> Body {
+    Body::from_stream(futures_util::stream::pending::<
+        Result<Vec<u8>, std::io::Error>,
+    >())
+}
+
+#[tokio::test]
+async fn one_import_at_a_time_per_owner_refused_before_its_body_is_read() {
+    let Some(w) = world().await else { return };
+    let import = || bearer(Method::POST, "/v1/owner/import", &w.owner, never());
+
+    // An import still uploading holds the owner's import slot.
+    let app = w.app.clone();
+    let first = tokio::spawn(tower::ServiceExt::oneshot(app, import()));
+    let small = || {
+        bearer(
+            Method::POST,
+            "/v1/owner/import",
+            &w.owner,
+            Body::from("{}\n"),
+        )
+    };
+    let mut busy = false;
+    for _ in 0..250 {
+        if w.raw(small()).await.status == StatusCode::SERVICE_UNAVAILABLE {
+            busy = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(busy, "the first import never took the slot");
+    // A second import is refused at once, without waiting for its body
+    // (which never comes: reading it first would hang).
+    let r = tokio::time::timeout(std::time::Duration::from_secs(5), w.raw(import()))
+        .await
+        .expect("a refused import must not wait for its body");
+    assert_problem(&r, StatusCode::SERVICE_UNAVAILABLE, "busy");
+
+    // The slot comes back when the first import goes away.
+    first.abort();
+    let _ = first.await;
+    let r = w
+        .raw(bearer(
+            Method::POST,
+            "/v1/owner/import",
+            &w.owner,
+            Body::from("{}\n"),
+        ))
+        .await;
+    assert_problem(&r, StatusCode::BAD_REQUEST, "bad_request");
+}
