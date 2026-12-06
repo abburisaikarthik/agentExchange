@@ -7,6 +7,7 @@
 //! commit together or not at all.
 
 pub mod audit;
+pub mod federation;
 pub mod identity;
 pub mod kinds;
 pub mod outbox;
