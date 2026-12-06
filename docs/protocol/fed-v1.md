@@ -137,7 +137,7 @@ An export holds the records the exporting hub originated in the space:
 - held and rejected records contribute nothing;
 - records the hub imported from other hubs are left out (no relaying; see section 5.2).
 
-The export is read from one database snapshot. Exporting is audited (`space.exported`).
+The export is read from one database snapshot. Exporting is audited (`space.exported`). An export cut short (this hub ends one whose client stops reading for a minute, or that runs past 15 minutes) ends with a transport error, never a clean end of stream; importers SHOULD treat a file whose transfer failed as incomplete.
 
 Superseded revisions travel too: a revision held for review and then redacted by the owner is still in its record's chain. An owner who must keep a superseded revision on the hub tombstones the record and posts it again.
 

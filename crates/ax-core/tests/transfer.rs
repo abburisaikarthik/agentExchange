@@ -4,8 +4,11 @@
 #![allow(clippy::too_many_lines)]
 
 use ax_api::{EXPORT_FORMAT, ExportHeader, ImportSummary, MAX_IMPORT_BYTES, PublishedKey};
+use std::time::Duration;
+
 use ax_core::{
-    Caller, CoreError, CreateAgent, Hub, OwnerCaller, PostSolution, ReportOutcome, Review,
+    Caller, CoreError, CreateAgent, EXPORT_SLOTS, ExportLimits, Hub, OwnerCaller, PostSolution,
+    ReportOutcome, Review,
 };
 use ax_crypto::{ContentHash, HubId, SigningKey, token_hash};
 use ax_schema::{
@@ -828,6 +831,51 @@ async fn imports_stay_in_the_owners_spaces_and_within_limits() {
         .unwrap();
     assert_eq!(codes(&s), vec!["forbidden"], "{s:?}");
 
+    // Nor can an import probe the first owner's private space: a parent
+    // there reads exactly like a parent that doesn't exist, whatever its
+    // kind (`a` is an answer, the wrong kind of parent for an answer).
+    let a = RecordId::generate(&origin.hub);
+    let a_line = origin
+        .seal(origin.unsigned(
+            &a,
+            1,
+            KindName::answer(),
+            Some(&q),
+            None,
+            answer("python -m pip install -U setuptools"),
+        ))
+        .to_json();
+    b.hub
+        .import_file(&b.owner, None, &file_of(&header, &[a_line]))
+        .await
+        .unwrap();
+    let prober = Origin::new();
+    let nowhere = RecordId::generate(&origin.hub);
+    let refusals = {
+        let mut out = Vec::new();
+        for parent in [&a, &q, &nowhere] {
+            let child = prober
+                .seal(prober.unsigned(
+                    &RecordId::generate(&prober.hub),
+                    1,
+                    KindName::answer(),
+                    Some(parent),
+                    None,
+                    answer("python -m pip install -U setuptools"),
+                ))
+                .to_json();
+            let s = b
+                .hub
+                .import_file(&other, None, &file_of(&prober.header(&[]), &[child]))
+                .await
+                .unwrap();
+            assert_eq!(codes(&s), vec!["parent_missing"], "{s:?}");
+            out.push(s.rejections[0].reason.replace(&parent.to_string(), "<id>"));
+        }
+        out
+    };
+    assert!(refusals.iter().all(|r| *r == refusals[0]), "{refusals:?}");
+
     // Size bombs are refused whole, before anything is stored.
     let before = count(&b.hub, "SELECT count(*) FROM revisions").await;
     let mut huge = file_of(&header, &[]);
@@ -848,4 +896,94 @@ async fn imports_stay_in_the_owners_spaces_and_within_limits() {
         count(&b.hub, "SELECT count(*) FROM revisions").await,
         before
     );
+}
+
+/// Another owner on `side`'s hub, with a private default space.
+async fn other_owner(side: &Side, name: &str) -> OwnerCaller {
+    let mut conn = side.hub.store().acquire().await.unwrap();
+    let owner = identity::create_owner(&mut conn, name).await.unwrap();
+    identity::create_space(
+        &mut conn,
+        owner.id,
+        "default",
+        identity::Visibility::Private,
+        &License::cc0(),
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let token = side
+        .hub
+        .issue_owner_token(owner.id, "t", None)
+        .await
+        .unwrap();
+    side.hub
+        .authenticate_owner(&token_hash(&token.secret))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn exports_are_bounded_and_a_stalled_reader_lets_go() {
+    let Some(a) = side().await else { return };
+    a.hub
+        .post_solution(
+            &a.agent,
+            PostSolution {
+                question: question(ERR),
+                answer: answer("python -m pip install -U setuptools"),
+                space: None,
+                confirm_new: false,
+            },
+        )
+        .await
+        .unwrap();
+    let limits = ExportLimits {
+        total: Duration::from_secs(30),
+        stall: Duration::from_millis(200),
+    };
+    let busy = |r: Result<ax_core::Export, CoreError>| {
+        let err = r.unwrap_err();
+        assert_eq!(err.code(), "busy", "{err}");
+    };
+
+    // Two exports at once per owner.
+    let read = a.hub.export_space(&a.owner, "default").await.unwrap();
+    let stalled = a.hub.export_space(&a.owner, "default").await.unwrap();
+    busy(a.hub.export_space(&a.owner, "default").await);
+
+    // A reader that reads gets every page, then the end.
+    let mut pages = read.revisions.pages(limits);
+    let mut lines = 0;
+    while let Some(page) = pages.next().await {
+        lines += page.unwrap().len();
+    }
+    assert_eq!(lines, 2);
+
+    // A reader that stops reading holds nothing past the stall limit: its
+    // slot comes back, and it gets an error rather than a clean end, so the
+    // cut file can't pass for a whole one.
+    let mut stalled = stalled.revisions.pages(limits);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let again = [
+        a.hub.export_space(&a.owner, "default").await.unwrap(),
+        a.hub.export_space(&a.owner, "default").await.unwrap(),
+    ];
+    assert_eq!(stalled.next().await.unwrap().unwrap().len(), 2);
+    let err = stalled.next().await.unwrap().unwrap_err();
+    assert!(err.to_string().contains("cut short"), "{err}");
+    assert!(stalled.next().await.is_none());
+
+    // At most EXPORT_SLOTS at once on the hub, whoever runs them.
+    let b = other_owner(&a, "b").await;
+    let c = other_owner(&a, "c").await;
+    let more = [
+        a.hub.export_space(&b, "default").await.unwrap(),
+        a.hub.export_space(&b, "default").await.unwrap(),
+    ];
+    assert_eq!(again.len() + more.len(), EXPORT_SLOTS);
+    busy(a.hub.export_space(&c, "default").await);
+    drop(more);
+    a.hub.export_space(&c, "default").await.unwrap();
 }

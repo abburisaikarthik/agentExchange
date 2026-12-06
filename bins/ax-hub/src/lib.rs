@@ -32,9 +32,12 @@ pub const MAX_BODY: usize = 1024 * 1024;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Largest body of an import ([`ax_api::MAX_IMPORT_BYTES`]).
 pub const MAX_BULK_BODY: usize = ax_api::MAX_IMPORT_BYTES;
-/// Longest an export or import may take to answer. (An export's body
-/// streams after the answer starts.)
+/// Longest an export or import may take: to answer, and for an export
+/// also to stream its body (see [`EXPORT_STALL`]).
 pub const BULK_TIMEOUT: Duration = Duration::from_mins(15);
+/// Longest an export waits on a client that stopped reading before it
+/// ends the download and gives its database connection back.
+pub const EXPORT_STALL: Duration = Duration::from_mins(1);
 
 async fn not_found() -> Response {
     Problem::new(StatusCode::NOT_FOUND, "not_found", "no such endpoint").into_response()

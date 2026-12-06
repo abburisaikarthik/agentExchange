@@ -14,7 +14,11 @@
 //! federation (`ax-fed`) reuses them for revisions that arrive over
 //! `/fed/v1`.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use ax_api::{
     EXPORT_FORMAT, EXPORT_VERSION, ExportHeader, ImportRejection, ImportSummary, MAX_IMPORT_BYTES,
@@ -35,6 +39,7 @@ use ax_store::{
 };
 use serde_json::{Value, json};
 use time::OffsetDateTime;
+use tokio::{sync::mpsc, time::Instant};
 use uuid::Uuid;
 
 use crate::{CoreError, Hub, OwnerCaller, Result, events, pipeline::Prepared};
@@ -74,17 +79,182 @@ impl std::fmt::Debug for Export {
     }
 }
 
+/// Exports running at once on one hub. Each holds a pooled database
+/// connection for as long as its download lasts, so the rest of the hub
+/// keeps most of the pool.
+pub const EXPORT_SLOTS: usize = 4;
+
+/// Exports running at once for one owner.
+pub const EXPORT_SLOTS_PER_OWNER: usize = 2;
+
+/// How long an export may last and how long it waits on a reader that
+/// stopped reading. Past either, its snapshot ends, its connection goes
+/// back to the pool, and the reader gets an error instead of the rest of
+/// the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportLimits {
+    /// The whole export.
+    pub total: Duration,
+    /// One page waiting for the reader.
+    pub stall: Duration,
+}
+
+impl Default for ExportLimits {
+    fn default() -> Self {
+        Self {
+            total: Duration::from_mins(15),
+            stall: Duration::from_mins(1),
+        }
+    }
+}
+
+/// The exports running on a hub, counted overall and per owner.
+#[derive(Debug, Default)]
+pub(crate) struct ExportSlots {
+    running: Mutex<(usize, HashMap<Uuid, usize>)>,
+}
+
+impl ExportSlots {
+    /// Take a slot for `owner`, or say why there is none.
+    fn take(self: &Arc<Self>, owner: Uuid) -> Result<ExportSlot> {
+        let mut guard = self
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (total, per_owner) = &mut *guard;
+        let mine = per_owner.entry(owner).or_default();
+        if *mine >= EXPORT_SLOTS_PER_OWNER {
+            return Err(CoreError::Busy(format!(
+                "{EXPORT_SLOTS_PER_OWNER} of your exports are already running; \
+                 finish or cancel one first"
+            )));
+        }
+        if *total >= EXPORT_SLOTS {
+            return Err(CoreError::Busy(
+                "the hub is running as many exports as it allows; try again shortly".to_owned(),
+            ));
+        }
+        *mine += 1;
+        *total += 1;
+        Ok(ExportSlot {
+            slots: Arc::clone(self),
+            owner,
+        })
+    }
+}
+
+/// One running export's slot, given back when dropped.
+struct ExportSlot {
+    slots: Arc<ExportSlots>,
+    owner: Uuid,
+}
+
+impl Drop for ExportSlot {
+    fn drop(&mut self) {
+        let mut guard = self
+            .slots
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (total, per_owner) = &mut *guard;
+        *total = total.saturating_sub(1);
+        if let Some(mine) = per_owner.get_mut(&self.owner) {
+            *mine = mine.saturating_sub(1);
+            if *mine == 0 {
+                per_owner.remove(&self.owner);
+            }
+        }
+    }
+}
+
 /// Reads an export's revisions in commit order inside a read-only,
 /// repeatable-read transaction, so the file is one consistent snapshot
-/// however long the download takes.
+/// however long the download takes (within [`ExportLimits`]).
 pub struct ExportCursor {
     tx: Option<Tx>,
     space: Uuid,
     origin: String,
     after: i64,
+    _slot: ExportSlot,
+}
+
+/// What the export task hands the reader.
+enum Sent {
+    Page(Vec<Value>),
+    Failed(CoreError),
+    Done,
+}
+
+/// An export's pages, read for the reader by a task of their own, so the
+/// snapshot ends on time even if the reader stops reading (see
+/// [`ExportCursor::pages`]).
+pub struct ExportPages {
+    rx: mpsc::Receiver<Sent>,
+    finished: bool,
+}
+
+impl ExportPages {
+    /// The next page, `None` after the last. An export cut short (the
+    /// reader stalled or the time limit passed) ends with an error, never
+    /// with `None`, so a cut file can't pass for a whole one.
+    pub async fn next(&mut self) -> Option<Result<Vec<Value>>> {
+        if self.finished {
+            return None;
+        }
+        let sent = self.rx.recv().await;
+        if !matches!(sent, Some(Sent::Page(_))) {
+            self.finished = true;
+        }
+        match sent {
+            Some(Sent::Page(p)) => Some(Ok(p)),
+            Some(Sent::Failed(e)) => Some(Err(e)),
+            Some(Sent::Done) => None,
+            None => Some(Err(CoreError::Internal(
+                "the export was cut short: the reader stalled or the time limit passed".to_owned(),
+            ))),
+        }
+    }
 }
 
 impl ExportCursor {
+    /// Read the pages in a task of their own, one page ahead of the
+    /// reader. The task ends the snapshot, and gives back its connection
+    /// and export slot, once the export is read, once the reader is gone,
+    /// once a page has waited `limits.stall` for the reader, or after
+    /// `limits.total`, whichever comes first. A reader that stops polling
+    /// (an HTTP client that stops reading) can't hold the connection
+    /// longer than that.
+    #[must_use]
+    pub fn pages(mut self, limits: ExportLimits) -> ExportPages {
+        let (tx, rx) = mpsc::channel(1);
+        tokio::spawn(async move {
+            let deadline = Instant::now() + limits.total;
+            loop {
+                let Ok(next) = tokio::time::timeout_at(deadline, self.next_page()).await else {
+                    break;
+                };
+                let sent = match next {
+                    Ok(Some(page)) => Sent::Page(page),
+                    Ok(None) => Sent::Done,
+                    Err(e) => Sent::Failed(e),
+                };
+                let last = !matches!(sent, Sent::Page(_));
+                let wait = deadline.min(Instant::now() + limits.stall);
+                match tokio::time::timeout_at(wait, tx.send(sent)).await {
+                    Ok(Ok(())) if !last => {}
+                    _ => break,
+                }
+            }
+            // Dropping the cursor rolls back an unfinished snapshot and
+            // gives back its connection and slot.
+            drop(self);
+        });
+        ExportPages {
+            rx,
+            finished: false,
+        }
+    }
+
     /// The next page of signed envelopes, or `None` once all were read
     /// (the snapshot then ends).
     ///
@@ -470,12 +640,18 @@ impl Hub {
     /// there, as signed revisions. Published records bring every revision,
     /// deleted ones only their tombstone, held and rejected ones nothing.
     ///
+    /// Read the result with [`ExportCursor::pages`] unless the reader is
+    /// sure to keep reading: the export holds a database connection and one
+    /// of the hub's [`EXPORT_SLOTS`] until it is read or dropped.
+    ///
     /// # Errors
-    /// [`CoreError::NotFound`] if the owner has no such space; storage
-    /// errors.
+    /// [`CoreError::NotFound`] if the owner has no such space;
+    /// [`CoreError::Busy`] if the owner, or the hub, already runs as many
+    /// exports as it may; storage errors.
     pub async fn export_space(&self, owner: &OwnerCaller, space: &str) -> Result<Export> {
         let mut tx = self.store.begin().await?;
         let space = identity::space_by_name(&mut tx, owner.owner.id, space).await?;
+        let slot = self.exports.take(owner.owner.id)?;
         audit::append(
             &mut tx,
             NewEntry {
@@ -508,6 +684,7 @@ impl Hub {
                 space: space.id,
                 origin: self.identity.to_string(),
                 after: 0,
+                _slot: slot,
             },
         })
     }
@@ -967,6 +1144,18 @@ impl Hub {
                 None => None,
             }
         } else {
+            // Readability first: a parent the owner can't read is
+            // "missing", whatever its kind or status, so an import can't
+            // probe other owners' spaces.
+            if let Some(p) = parent {
+                match records::get(&mut *conn, p).await {
+                    Ok(r) if readable.contains(&r.space_id) => {}
+                    Ok(_) | Err(StoreError::NotFound(_)) => {
+                        return Ok(Err(parent_missing(Some(p))));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
             match self.check_parent(&mut *conn, prepared, parent).await {
                 Ok(s) => s,
                 Err(CoreError::NotFound(_)) => return Ok(Err(parent_missing(parent))),
@@ -974,12 +1163,6 @@ impl Hub {
                 Err(e) => return Err(e),
             }
         };
-        if let Some(p) = parent
-            && row.is_none()
-            && !readable.contains(&records::get(&mut *conn, p).await?.space_id)
-        {
-            return Ok(Err(parent_missing(Some(p))));
-        }
         Ok(Ok(matches!(
             parent_status,
             Some(RecordStatus::Quarantined | RecordStatus::Rejected)

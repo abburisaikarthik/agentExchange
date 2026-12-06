@@ -27,6 +27,9 @@ pub enum CoreError {
     /// The input is past a size limit.
     #[error("too large: {0}")]
     TooLarge(String),
+    /// The hub is running as much of this work as it allows; try later.
+    #[error("busy: {0}")]
+    Busy(String),
     /// A storage failure.
     #[error(transparent)]
     Store(StoreError),
@@ -46,6 +49,7 @@ impl CoreError {
             Self::Forbidden(_) => "forbidden",
             Self::Conflict(_) => "conflict",
             Self::TooLarge(_) => "too_large",
+            Self::Busy(_) => "busy",
             Self::Store(_) | Self::Internal(_) => "internal",
         }
     }

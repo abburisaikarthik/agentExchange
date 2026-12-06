@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use ax_api::{EXPORT_MEDIA_TYPE, ImportSummary, ImportTarget};
-use ax_core::{ExportCursor, Hub};
+use ax_core::{ExportCursor, ExportLimits, Hub};
 use axum::{
     Json,
     body::{Body as HttpBody, Bytes},
@@ -17,6 +17,7 @@ use futures_util::stream;
 
 use super::{Id, Params};
 use crate::{
+    BULK_TIMEOUT, EXPORT_STALL,
     auth::OwnerAuth,
     problem::{ApiResult, Problem, code_for},
 };
@@ -45,12 +46,20 @@ fn line(value: &impl serde::Serialize) -> Result<Bytes, serde_json::Error> {
     Ok(Bytes::from(out))
 }
 
-/// Stream the cursor's pages as JSON lines.
+/// Stream the cursor's pages as JSON lines. The pages are read by a task
+/// of their own that ends the snapshot when the client stops reading or
+/// the time limit passes (the router's timeout covers only the handler,
+/// not the streamed body); the response then ends with an error instead of
+/// the rest of the file.
 fn lines(
     cursor: ExportCursor,
 ) -> impl futures_util::Stream<Item = Result<Bytes, ax_core::CoreError>> + Send + 'static {
-    stream::try_unfold(cursor, |mut cursor| async move {
-        let Some(page) = cursor.next_page().await? else {
+    let pages = cursor.pages(ExportLimits {
+        total: BULK_TIMEOUT,
+        stall: EXPORT_STALL,
+    });
+    stream::try_unfold(pages, |mut pages| async move {
+        let Some(page) = pages.next().await.transpose()? else {
             return Ok(None);
         };
         let mut chunk = Vec::new();
@@ -59,20 +68,24 @@ fn lines(
                 .map_err(|e| ax_core::CoreError::Internal(e.to_string()))?;
             chunk.push(b'\n');
         }
-        Ok(Some((Bytes::from(chunk), cursor)))
+        Ok(Some((Bytes::from(chunk), pages)))
     })
 }
 
 /// Export one of the owner's spaces: a header line, then every signed
 /// revision of the records this hub created there, in commit order.
 /// Deleted records contribute only their tombstone; held and rejected
-/// records nothing. The file is one consistent snapshot.
+/// records nothing. The file is one consistent snapshot. A client that
+/// stops reading for a minute, or a download past 15 minutes, is cut off
+/// with an error so the snapshot and its connection are let go.
 #[utoipa::path(
     get, path = "/v1/owner/spaces/{name}/export", tag = "owner",
     params(("name" = String, Path, description = "Space name")),
     responses(
         (status = 200, description = "The export file: an `ExportHeader` line, then one signed revision envelope per line.",
          content_type = "application/x-ndjson", body = String),
+        (status = 503, description = "`busy`: the owner (2) or the hub (4) already runs as many exports as allowed.",
+         body = ax_api::Problem, content_type = "application/problem+json"),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
     security(("owner_token" = []))

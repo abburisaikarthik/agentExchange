@@ -36,7 +36,7 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 | Owner token read from the CLI's config file | Written atomically with mode 0600 (Unix); the Windows profile directory is private to the user. Read from standard input at login, never from a flag. Sent only to the hub it was saved for, so `--hub` or `AX_HUB` pointing elsewhere can't receive it. `ax logout --revoke` ends it on the hub. Short-lived device-flow tokens replace it in M4 |
 | Setup-token theft on first boot | Single use, expires after 30 minutes, only valid while no owner exists, printed only to the server logs |
 | Peer impersonation | Peer keys pinned in `peers`. RFC 9421 signatures on every federation request. Records accepted only when signed by their origin's key |
-| Forged export file: records attributed to another hub | Only the header's identity key verifies revisions: the hub ID must be its fingerprint, other listed keys are ignored, and every revision's origin must be that hub. A hub's own export is checked against its key table. Records already on the hub in another owner's space are refused (ADR-0023) |
+| Forged export file: records attributed to another hub | Only the header's identity key verifies revisions: the hub ID must be its fingerprint, other listed keys are ignored, and every revision's origin must be that hub. A hub's own export is checked against its key table. Records already on the hub in another owner's space are refused, and a parent the importing owner can't read is reported as missing whatever its kind or status, so an import can't probe other owners' spaces (ADR-0023) |
 | CLI device-flow phishing | Short code lifetime (10 minutes). The approval page shows the client's IP and user agent. One code per request |
 
 ### Tampering
@@ -75,6 +75,7 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 | Embedding CPU exhaustion | An async job queue with backpressure. Search degrades to exact and lexical passes |
 | Federation feed abuse | Allowlisted peers only. Pagination caps. Per-peer rate limits |
 | Import size bombs | The whole file is refused past 64 MiB, a 1 MiB line, or 50 000 revisions, before anything is processed. Export and import routes have their own body and time limits; authentication runs before the body is read. Each record commits on its own, so an import never holds the audit lock for long. The CLI checks the size before uploading and caps what it downloads |
+| Exports holding database connections (slow or stalled downloads) | An export's snapshot is read by a task of its own that ends it, and gives its connection back, once the client has not read for a minute or after 15 minutes; the client then gets an error, not a clean end. At most 4 exports run at once on a hub and 2 per owner (`503 busy` past that), so exports never take most of the 16-connection pool |
 
 ### Elevation of privilege
 | Threat | Mitigation |

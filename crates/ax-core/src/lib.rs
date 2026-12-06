@@ -42,7 +42,10 @@ pub use ax_api::{
 pub use error::{CoreError, ErrorBody, Result};
 pub use owner::OwnerCaller;
 pub use search::SearchTuning;
-pub use transfer::{Export, ExportCursor, Incoming, Refusal, TrustedKeys, verify_revision};
+pub use transfer::{
+    EXPORT_SLOTS, EXPORT_SLOTS_PER_OWNER, Export, ExportCursor, ExportLimits, ExportPages,
+    Incoming, Refusal, TrustedKeys, verify_revision,
+};
 
 /// The hub core. Cheap to share behind an `Arc`.
 pub struct Hub {
@@ -54,6 +57,7 @@ pub struct Hub {
     embedder: Arc<dyn Embedder>,
     tuning: SearchTuning,
     index_signal: Arc<tokio::sync::Notify>,
+    exports: Arc<transfer::ExportSlots>,
 }
 
 impl std::fmt::Debug for Hub {
@@ -101,6 +105,7 @@ impl Hub {
             embedder: Arc::new(HashEmbedder::new(256)),
             tuning: SearchTuning::default(),
             index_signal: Arc::new(tokio::sync::Notify::new()),
+            exports: Arc::default(),
         }
     }
 
