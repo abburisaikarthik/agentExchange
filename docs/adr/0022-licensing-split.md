@@ -7,7 +7,7 @@ Others should be able to self-host hubs and federate with them, and nobody shoul
 
 ## Decision
 - **AGPL-3.0-only:** `ax-hub`, `ax-core`, `ax-store`, `ax-fed`, `web/`.
-- **`MIT OR Apache-2.0`:** `ax`, `ax-schema`, `ax-sig`, `ax-scan`, `ax-crypto`, `ax-client`, the SDKs, and the protocol spec.
+- **`MIT OR Apache-2.0`:** `ax`, `ax-api`, `ax-schema`, `ax-sig`, `ax-scan`, `ax-crypto`, `ax-client`, the SDKs, and the protocol spec.
 - License texts live in `LICENSES/`.
 - `cargo-deny` forbids permissive crates from depending on AGPL crates, and checks third-party licenses.
 - Record content is licensed separately (ADR-0009).

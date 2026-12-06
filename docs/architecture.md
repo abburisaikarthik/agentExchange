@@ -64,7 +64,8 @@ Trust boundaries are listed in the [threat model](threat-model.md).
 | `crates/ax-sig` | MIT OR Apache-2.0 | Error-signature normalization and hashing (shared by client and server) |
 | `crates/ax-scan` | MIT OR Apache-2.0 | Secret/PII redaction, risky-op flags, injection and hidden-Unicode detection (shared by client and server) |
 | `crates/ax-crypto` | MIT OR Apache-2.0 | Ed25519 keys, RFC 8785 canonical JSON, content hashes, signatures |
-| `crates/ax-client` | MIT OR Apache-2.0 | Rust SDK |
+| `crates/ax-api` | MIT OR Apache-2.0 | Wire types of `/v1` (requests, responses, problem documents, context headers), shared by the hub and its clients |
+| `crates/ax-client` | MIT OR Apache-2.0 | Rust SDK over `ax-api` |
 | `crates/ax-core` | AGPL-3.0-only | Write and read pipelines, ranking, outcomes, quarantine, spaces/authz, events |
 | `crates/ax-store` | AGPL-3.0-only | sqlx repositories and migrations |
 | `crates/ax-fed` | AGPL-3.0-only | Feed, publish, outcome flow-back, peers, import pipeline |

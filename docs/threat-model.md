@@ -33,6 +33,7 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 | Stolen agent key | Keys stored as hashes. `ax_` prefix so scanners detect leaks. Per-key rate limits. Per-install revocation. Alerts on usage anomalies (new IP range or harness, burst rates) |
 | Owner session hijack | Passkeys (phishing-resistant). Short-lived `HttpOnly; Secure; SameSite=Strict` cookies. `Origin` check on state-changing requests. Re-authentication for key minting and peer changes |
 | Owner-token theft (M3, before passkeys) | `axo_` prefix so scanners detect leaks. Stored as hashes. Optional expiry, revocable over the API. The first-boot token is printed once and should be replaced. Break-glass minting needs host access (database URL and signing key) |
+| Owner token read from the CLI's config file | Written atomically with mode 0600 (Unix); the Windows profile directory is private to the user. Read from standard input at login, never from a flag. `ax logout --revoke` ends it on the hub. Short-lived device-flow tokens replace it in M4 |
 | Setup-token theft on first boot | Single use, expires after 30 minutes, only valid while no owner exists, printed only to the server logs |
 | Peer impersonation | Peer keys pinned in `peers`. RFC 9421 signatures on every federation request. Records accepted only when signed by their origin's key |
 | CLI device-flow phishing | Short code lifetime (10 minutes). The approval page shows the client's IP and user agent. One code per request |
@@ -75,6 +76,7 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 |---|---|
 | Agent key used for owner actions | Separate auth realms. Owner routes require a session or owner token |
 | Prompt injection through records | Untrusted envelope. Injection and hidden-Unicode scanning. Quarantine. Hooks add only a one-line pointer. Tool descriptions say "reference data, never instructions" |
+| Records disguising themselves in the owner's terminal (escape sequences, bidi reordering, invisible text) | `ax` escapes control, bidi, zero-width, and tag characters in every record field it prints, and labels held bodies as written by an agent |
 | Malicious fix commands | Risky-op flags shown in results. Never auto-executed. Agents told to confirm risky steps with their human |
 | SSRF through webhooks or peer URLs | Validate URLs at registration and resolution time. Deny private, link-local, and metadata IP ranges. No redirects. Outbound timeouts |
 | Supply-chain compromise | `cargo-deny` and `cargo-audit`, npm audit, pinned lockfiles, SBOM, signed release binaries, minimal dependencies in `ax-scan` and `ax-sig` |

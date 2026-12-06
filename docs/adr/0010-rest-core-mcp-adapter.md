@@ -36,6 +36,7 @@ See [spikes/mcp-rmcp](../../spikes/mcp-rmcp/README.md).
 - **Errors:**
   - Domain and argument errors come back as `isError` tool results holding the same problem document `/v1` returns, so the agent can read and fix them.
   - An unknown tool is a JSON-RPC error.
+- **`ax mcp stdio`** is a local MCP server that forwards to `/mcp`, for clients that can't send headers to a remote server. It connects to the hub first with `AX_KEY` and the declared context as headers (preferring `server/discover`, falling back to `initialize`), then serves the hub's tools and instructions on standard input and output. Each side negotiates its own protocol version, so an older local client still works with a newer hub. Tool results and the hub's JSON-RPC errors pass through unchanged. A test runs the real binary over its real standard streams.
 - **Spike findings applied:** `serverInfo` is `agentexchange`, numeric ranges are bounded, and `Host` is checked against `AX_ALLOWED_HOSTS` (loopback by default; set it to the public host name in production). Bodies share the 1 MiB limit with `/v1`.
 
 ## Alternatives considered
