@@ -498,9 +498,11 @@ impl Hub {
         self.webhooks.signal.notify_one();
     }
 
-    /// Create a webhook. Its secret is in the result and nowhere else.
+    /// Create a webhook. Its secret is in the result and nowhere else, so a
+    /// browser session must have re-authenticated in the last 5 minutes.
     ///
     /// # Errors
+    /// [`crate::AuthError::ReauthRequired`] for a stale session;
     /// [`CoreError::BadRequest`] for a refused URL, unknown event types,
     /// or a bad description; [`CoreError::Conflict`] past
     /// [`MAX_WEBHOOKS`]; storage errors.
@@ -509,6 +511,8 @@ impl Hub {
         owner: &OwnerCaller,
         req: CreateWebhook,
     ) -> Result<WebhookWithSecret> {
+        // It shows a signing secret: a browser session must be fresh.
+        owner.require_fresh()?;
         let url = parse_target(&req.url, self.webhooks.targets)?;
         let events = check_events(&req.events)?;
         check_description(&req.description)?;
@@ -661,15 +665,18 @@ impl Hub {
 
     /// Give a webhook a new secret, shown in the result only. The old one
     /// keeps signing alongside it for
-    /// [`WebhookTiming::rotation_grace`], so receivers can switch over.
+    /// [`WebhookTiming::rotation_grace`], so receivers can switch over. A
+    /// browser session must have re-authenticated in the last 5 minutes.
     ///
     /// # Errors
+    /// [`crate::AuthError::ReauthRequired`] for a stale session;
     /// [`CoreError::NotFound`] if the owner has no such webhook.
     pub async fn rotate_webhook_secret(
         &self,
         owner: &OwnerCaller,
         id: Uuid,
     ) -> Result<WebhookWithSecret> {
+        owner.require_fresh()?;
         let grace = OffsetDateTime::now_utc() + td(self.webhooks.timing.rotation_grace);
         let mut tx = self.store.begin().await?;
         let w = webhooks::rotate_secret(&mut tx, owner.owner.id, id, grace).await?;

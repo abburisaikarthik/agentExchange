@@ -1,9 +1,15 @@
 //! The agentExchange hub server.
 //!
 //! - `ax-hub serve`: run the hub (migrations, bootstrap, the embedding
-//!   and webhook workers, and `/v1`).
-//! - `ax-hub owner token`: mint an owner token on the hub host, for the
-//!   CLI or for recovery.
+//!   and webhook workers, `/v1`, and the web UI). While no owner exists it
+//!   logs a one-time setup token for `/setup`.
+//! - `ax-hub owner token`: mint an owner token on the hub host, for
+//!   automation or recovery.
+//! - `ax-hub owner recover`: a one-time token to register a new passkey
+//!   for the owner at `/setup`, when every passkey and recovery code is
+//!   lost (or on a hub set up before passkeys).
+//! - `ax-hub openapi`: print the OpenAPI document (for the web UI's
+//!   generated client).
 
 use std::{
     io::{IsTerminal as _, Write as _},
@@ -36,12 +42,14 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Run the hub.
-    Serve(Serve),
+    Serve(Box<Serve>),
     /// Owner administration on the hub host.
     Owner {
         #[command(subcommand)]
         command: OwnerCommand,
     },
+    /// Print the `/v1` OpenAPI document.
+    Openapi,
 }
 
 #[derive(Debug, Subcommand)]
@@ -57,6 +65,17 @@ enum OwnerCommand {
         /// Lifetime in hours; no expiry if omitted.
         #[arg(long)]
         hours: Option<u32>,
+    },
+    /// Print a one-time enrollment link (30 minutes) that registers a new
+    /// passkey for the owner and replaces the recovery codes. Signs out
+    /// every browser. For an owner who lost every passkey and recovery
+    /// code, or a hub set up before passkeys.
+    Recover {
+        #[command(flatten)]
+        common: Common,
+        /// The hub's public URL, for the printed link.
+        #[arg(long, env = "AX_PUBLIC_URL")]
+        public_url: Option<String>,
     },
 }
 
@@ -84,9 +103,20 @@ struct Serve {
     /// Model cache directory (defaults to the per-user cache).
     #[arg(long, env = "AX_MODEL_CACHE")]
     model_cache: Option<PathBuf>,
-    /// Display name of the owner created on first boot.
-    #[arg(long, env = "AX_OWNER_NAME", default_value = "owner")]
-    owner_name: String,
+    /// The URL browsers reach the hub at (an origin, no path): its host is
+    /// the passkey relying-party ID, and state-changing browser requests
+    /// must come from it. Defaults to `http://localhost:<port of --bind>`.
+    #[arg(long, env = "AX_PUBLIC_URL")]
+    public_url: Option<String>,
+    /// The built web UI (`web/dist`). Without it the hub serves the API
+    /// only.
+    #[arg(long, env = "AX_WEB_DIR")]
+    web_dir: Option<PathBuf>,
+    /// A header that a trusted reverse proxy sets to the client's address
+    /// (e.g. `X-Forwarded-For`; its rightmost value is used). Without it
+    /// the TCP peer is the client. Set it only behind such a proxy.
+    #[arg(long, env = "AX_CLIENT_IP_HEADER")]
+    client_ip_header: Option<axum::http::HeaderName>,
     /// Sustained requests per minute per agent key or owner token.
     #[arg(long, env = "AX_RATE_PER_MINUTE", default_value = "600")]
     rate_per_minute: NonZeroU32,
@@ -131,7 +161,7 @@ async fn main() -> Result<(), BoxError> {
         .with_ansi(std::io::stderr().is_terminal())
         .init();
     match Cli::parse().command {
-        Command::Serve(args) => serve(args).await,
+        Command::Serve(args) => serve(*args).await,
         Command::Owner {
             command:
                 OwnerCommand::Token {
@@ -140,6 +170,14 @@ async fn main() -> Result<(), BoxError> {
                     hours,
                 },
         } => owner_token(common, &label, hours).await,
+        Command::Owner {
+            command: OwnerCommand::Recover { common, public_url },
+        } => owner_recover(common, public_url.as_deref()).await,
+        Command::Openapi => {
+            let doc = <ax_hub::api::ApiDoc as utoipa::OpenApi>::openapi();
+            println!("{}", doc.to_pretty_json()?);
+            Ok(())
+        }
     }
 }
 
@@ -211,6 +249,13 @@ async fn load_embedder(name: &str, cache: Option<PathBuf>) -> Result<Arc<dyn Emb
 }
 
 async fn serve(args: Serve) -> Result<(), BoxError> {
+    let public_url = args
+        .public_url
+        .clone()
+        .unwrap_or_else(|| format!("http://localhost:{}", args.bind.port()));
+    if let Some(dir) = &args.web_dir {
+        ax_hub::web::WebUi::new(dir)?;
+    }
     let (store, key) = open(&args.common).await?;
     let embedder = load_embedder(&args.embedder, args.model_cache).await?;
     let webhook_key = load_or_create_secret(&args.webhook_key_file, "the webhook key")?;
@@ -223,20 +268,21 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
     let mut hub = Hub::new(store, key)
         .with_embedder(embedder)
         .with_webhook_key(*webhook_key)
-        .with_webhook_targets(targets);
+        .with_webhook_targets(targets)
+        .with_public_url(&public_url)?;
     hub.bootstrap().await?;
-    let (owner, created) = hub.ensure_owner(&args.owner_name).await?;
-    if created {
-        let token = hub.issue_owner_token(owner.id, "first-boot", None).await?;
-        // Shown once, like the setup token of ADR-0014. Revoke it once the
-        // owner has minted their own.
-        eprintln!(
-            "\nFirst boot: created owner {:?}.\nOwner token (shown once, store it now):\n\n    {}\n",
-            owner.display_name, token.secret
+    if let Some(token) = hub.issue_setup_token().await? {
+        // ADR-0025: only in the server's logs, single use, 30 minutes, and
+        // only while no owner exists. Restart the hub for a new one.
+        tracing::warn!(
+            setup_url = %hub.auth_settings().page("/setup"),
+            setup_token = %token.as_str(),
+            "no owner yet: open the setup page and enter this one-time setup token \
+             (valid 30 minutes; restart the hub for a new one)"
         );
     }
     let hub = Arc::new(hub);
-    tracing::info!(hub_id = %hub.hub_id(), "hub ready");
+    tracing::info!(hub_id = %hub.hub_id(), public_url = %public_url, "hub ready");
 
     let shutdown = CancellationToken::new();
     let indexer = {
@@ -259,8 +305,12 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
         },
         allowed_hosts: args.allowed_hosts,
         bulk: ax_hub::BulkLimits::default(),
+        client_ip_header: args.client_ip_header,
+        web_dir: args.web_dir,
+        ..ax_hub::Options::default()
     };
-    axum::serve(listener, ax_hub::app_with(hub, options))
+    let app = ax_hub::app_with(hub, options).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             wait_for_signal().await;
             stop.cancel();
@@ -290,6 +340,24 @@ async fn wait_for_signal() {
         () = term => {}
     }
     tracing::info!("shutting down");
+}
+
+async fn owner_recover(common: Common, public_url: Option<&str>) -> Result<(), BoxError> {
+    let (store, key) = open(&common).await?;
+    let mut hub = Hub::new(store, key);
+    if let Some(url) = public_url {
+        hub = hub.with_public_url(url)?;
+    }
+    let (owner, _) = hub.ensure_owner("owner").await?;
+    let token = hub.issue_recovery_enrollment(owner.id).await?;
+    eprintln!(
+        "Open {} and enter this one-time token (valid 30 minutes). It registers a new \
+         passkey, replaces the recovery codes, and signs out every browser.",
+        hub.auth_settings().page("/setup")
+    );
+    // The token alone on stdout.
+    println!("{}", token.as_str());
+    Ok(())
 }
 
 async fn owner_token(common: Common, label: &str, hours: Option<u32>) -> Result<(), BoxError> {

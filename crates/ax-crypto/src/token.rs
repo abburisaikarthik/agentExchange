@@ -1,6 +1,8 @@
-//! Bearer tokens (ADR-0013): agent API keys (`ax_…`) and owner tokens
-//! (`axo_…`). Each is 256 random bits in lowercase base32 behind a fixed
-//! prefix, so secret scanners can spot a leaked one. The hub stores only a
+//! Bearer tokens (ADR-0013, ADR-0025): agent API keys (`ax_…`), owner
+//! tokens (`axo_…`), and the owner's sign-in secrets: refresh tokens
+//! (`axr_…`), device codes (`axd_…`), setup tokens (`axs_…`), and browser
+//! sessions (`axw_…`). Each is 256 random bits in lowercase base32 behind a
+//! fixed prefix, so secret scanners can spot a leaked one. The hub stores only a
 //! BLAKE3 hash; the tokens are high-entropy, so a slow hash adds nothing.
 
 use std::fmt;
@@ -23,6 +25,17 @@ pub enum TokenKind {
     Agent,
     /// An owner: review, keys, settings.
     Owner,
+    /// Renews a device grant's owner token (`POST /v1/auth/token/refresh`).
+    /// Never accepted as a bearer token.
+    Refresh,
+    /// The secret half of a device-flow code, held by the CLI while it
+    /// waits for approval.
+    Device,
+    /// A one-time setup or recovery enrollment token, from the hub's logs
+    /// or `ax-hub owner recover`.
+    Setup,
+    /// A browser session, carried in a cookie.
+    Session,
 }
 
 impl TokenKind {
@@ -32,8 +45,22 @@ impl TokenKind {
         match self {
             Self::Agent => "ax_",
             Self::Owner => "axo_",
+            Self::Refresh => "axr_",
+            Self::Device => "axd_",
+            Self::Setup => "axs_",
+            Self::Session => "axw_",
         }
     }
+
+    /// Every kind.
+    pub const ALL: [Self; 6] = [
+        Self::Agent,
+        Self::Owner,
+        Self::Refresh,
+        Self::Device,
+        Self::Setup,
+        Self::Session,
+    ];
 }
 
 /// A freshly minted token. The secret is shown once and never stored.
@@ -91,9 +118,9 @@ impl Token {
 /// The kind of a well-formed token, or `None` if `token` is not one.
 #[must_use]
 pub fn parse_token(token: &str) -> Option<TokenKind> {
-    // `axo_` must be tried first: `ax_` is not a prefix of it, but keep the
-    // order explicit anyway.
-    let (kind, body) = [TokenKind::Owner, TokenKind::Agent]
+    // No prefix is a prefix of another (`ax_` isn't one of `axo_`), so
+    // the order doesn't matter.
+    let (kind, body) = TokenKind::ALL
         .into_iter()
         .find_map(|k| token.strip_prefix(k.prefix()).map(|b| (k, b)))?;
     let ok = body.len() == BODY_LEN
@@ -122,7 +149,7 @@ mod tests {
 
     #[test]
     fn tokens_round_trip() {
-        for kind in [TokenKind::Agent, TokenKind::Owner] {
+        for kind in TokenKind::ALL {
             let t = Token::generate(kind).unwrap();
             assert!(t.expose().starts_with(kind.prefix()));
             assert_eq!(parse_token(t.expose()), Some(kind));
@@ -150,6 +177,8 @@ mod tests {
             format!("ax_{}1", &body[1..]),
             format!("axx_{body}"),
             format!("Bearer ax_{body}"),
+            format!("axq_{body}"),
+            format!("axw{body}"),
         ] {
             assert_eq!(parse_token(&bad), None, "{bad}");
         }

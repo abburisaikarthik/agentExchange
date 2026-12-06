@@ -9,6 +9,7 @@
 //! hub's OpenAPI document.
 
 pub mod agent;
+pub mod auth;
 pub mod context;
 pub mod hub;
 pub mod owner;
@@ -21,6 +22,13 @@ pub use agent::{
     MeTooResult, MyQuestion, MyQuestions, OpenQuestionView, OpenQuestions, Pass, PendingReport,
     PendingReports, PostAnswer, PostSolution, PostSolutionResult, Posted, QuestionRef,
     RecordStatus, RecordView, ReportOutcome, SearchHit, SearchMode, SearchRequest, SearchResponse,
+};
+pub use auth::{
+    AssertionFinish, AuthStatus, CeremonyStart, CreateOwnerToken, DEVICE_CODE_LIFETIME_SECS,
+    DEVICE_POLL_INTERVAL_SECS, DeviceAuthorization, DeviceCodeView, DeviceRequest,
+    DeviceTokenRequest, DeviceTokens, GrantView, OwnerInfo, PasskeyFinish, PasskeyView,
+    Reauthenticated, RecoveryCodeStatus, RecoveryCodes, RecoveryLogin, RefreshRequest, SessionView,
+    SetupFinish, SetupStart, SignedIn, WhoAmI, format_user_code, normalize_user_code,
 };
 pub use context::{
     ContextError, HARNESS_HEADER, MAX_CONTEXT_LEN, MODEL_HEADER, PROJECT_HEADER, RequestContext,

@@ -30,6 +30,9 @@ pub enum CoreError {
     /// The hub is running as much of this work as it allows; try later.
     #[error("busy: {0}")]
     Busy(String),
+    /// Sign-in, re-authentication, or a device-flow step was refused.
+    #[error("{0}")]
+    Auth(AuthError),
     /// A storage failure.
     #[error(transparent)]
     Store(StoreError),
@@ -50,6 +53,7 @@ impl CoreError {
             Self::Conflict(_) => "conflict",
             Self::TooLarge(_) => "too_large",
             Self::Busy(_) => "busy",
+            Self::Auth(e) => e.code(),
             Self::Store(_) | Self::Internal(_) => "internal",
         }
     }
@@ -61,6 +65,61 @@ impl CoreError {
             Self::Invalid(issues) => issues,
             _ => &[],
         }
+    }
+}
+
+/// Why an owner sign-in step was refused (ADR-0025). The device-flow
+/// codes are RFC 8628's.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum AuthError {
+    /// A credential (passkey assertion, recovery code, setup token, session)
+    /// was not accepted.
+    #[error("{0}")]
+    Unauthorized(String),
+    /// The browser session must re-authenticate with a passkey first.
+    #[error("this needs a passkey check from the last 5 minutes; re-authenticate and retry")]
+    ReauthRequired,
+    /// The device code is not approved yet.
+    #[error("the code is waiting for approval")]
+    AuthorizationPending,
+    /// The CLI polled too fast.
+    #[error("polling too fast; wait {0} seconds between polls")]
+    SlowDown(u32),
+    /// The owner denied the device code.
+    #[error("the owner denied this sign-in")]
+    AccessDenied,
+    /// The device code expired.
+    #[error("the code expired; run `ax login` again")]
+    ExpiredToken,
+    /// The device code or refresh token is unknown, used, or ended.
+    #[error("{0}")]
+    InvalidGrant(String),
+    /// Another process just refreshed this grant; reread the saved tokens.
+    #[error("this refresh token was just replaced by another refresh; use the newer tokens")]
+    RefreshRaced,
+}
+
+impl AuthError {
+    /// Stable error code.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Unauthorized(_) => "unauthorized",
+            Self::ReauthRequired => "reauth_required",
+            Self::AuthorizationPending => "authorization_pending",
+            Self::SlowDown(_) => "slow_down",
+            Self::AccessDenied => "access_denied",
+            Self::ExpiredToken => "expired_token",
+            Self::InvalidGrant(_) => "invalid_grant",
+            Self::RefreshRaced => "refresh_raced",
+        }
+    }
+}
+
+impl From<AuthError> for CoreError {
+    fn from(e: AuthError) -> Self {
+        Self::Auth(e)
     }
 }
 

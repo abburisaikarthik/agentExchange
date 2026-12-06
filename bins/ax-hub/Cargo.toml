@@ -41,6 +41,9 @@ ax.workspace = true
 ax-client.workspace = true
 ax-store = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
+# A software passkey for the sign-in tests.
+p256.workspace = true
+sha2.workspace = true
 # The rmcp client, to test /mcp against a conforming implementation.
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest", "reqwest"] }
 tokio = { workspace = true, features = ["net"] }

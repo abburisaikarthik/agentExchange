@@ -19,7 +19,7 @@ use crate::{auth::OwnerAuth, problem::ApiResult};
         (status = 200, body = Vec<WebhookView>),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn list(
     State(hub): State<Arc<Hub>>,
@@ -39,7 +39,7 @@ pub async fn list(
          body = ax_api::Problem, content_type = "application/problem+json"),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn create(
     State(hub): State<Arc<Hub>>,
@@ -60,7 +60,7 @@ pub async fn create(
         (status = 200, body = WebhookView),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn get(
     State(hub): State<Arc<Hub>>,
@@ -80,7 +80,7 @@ pub async fn get(
         (status = 200, body = WebhookView),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn update(
     State(hub): State<Arc<Hub>>,
@@ -99,7 +99,7 @@ pub async fn update(
         (status = 204),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn delete(
     State(hub): State<Arc<Hub>>,
@@ -119,7 +119,7 @@ pub async fn delete(
         (status = 200, body = WebhookWithSecret),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn rotate_secret(
     State(hub): State<Arc<Hub>>,
@@ -140,7 +140,7 @@ pub async fn rotate_secret(
          body = ax_api::Problem, content_type = "application/problem+json"),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn test(
     State(hub): State<Arc<Hub>>,
@@ -161,7 +161,7 @@ pub async fn test(
         (status = 200, body = Vec<DeliveryView>),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn deliveries(
     State(hub): State<Arc<Hub>>,
@@ -185,7 +185,7 @@ pub async fn deliveries(
          body = ax_api::Problem, content_type = "application/problem+json"),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn retry(
     State(hub): State<Arc<Hub>>,
