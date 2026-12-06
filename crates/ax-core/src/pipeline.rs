@@ -10,11 +10,12 @@ use ax_sig::Level;
 use ax_store::sqlx::PgConnection;
 use ax_store::{
     audit::{self, ActorKind, NewEntry},
+    federation,
     identity::{self, Space},
     outbox::{self, NewEvent},
     quarantine,
     records::{self, NewRecord, QuestionState, RecordRow, RecordStatus, SigKeyRow, SigLevel},
-    signals::{self, OutcomeReport, OutcomeResult},
+    signals::{self, OutcomeReport, OutcomeResult, PeerCount, PeerOutcomeReport},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -471,10 +472,6 @@ impl Hub {
     ) -> Result<()> {
         let outcome: kinds::Outcome = serde_json::from_value(body.clone())
             .map_err(|e| CoreError::Internal(format!("stored outcome: {e}")))?;
-        let Some(agent_id) = row.author_agent_id else {
-            // Imported outcomes are counted by federation (M6).
-            return Ok(());
-        };
         let answer = records::get(conn, &outcome.answer).await?;
         let env =
             serde_json::to_value(&outcome.env).map_err(|e| CoreError::Internal(e.to_string()))?;
@@ -483,20 +480,47 @@ impl Hub {
             kinds::OutcomeResult::Failed => OutcomeResult::Failed,
             kinds::OutcomeResult::Partial => OutcomeResult::Partial,
         };
-        let previous = signals::upsert_outcome(
-            conn,
-            OutcomeReport {
-                answer_id: &answer.id,
-                agent_id,
-                outcome_record_id: Some(&row.id),
-                is_author: answer.author_agent_id == Some(agent_id),
-                result,
-                verify_passed: outcome.verify_passed,
-                env: &env,
-                at: row.created_at,
-            },
-        )
-        .await?;
+        let (previous, actor_kind, actor_id) = if let Some(agent_id) = row.author_agent_id {
+            let previous = signals::upsert_outcome(
+                conn,
+                OutcomeReport {
+                    answer_id: &answer.id,
+                    agent_id,
+                    outcome_record_id: Some(&row.id),
+                    is_author: answer.author_agent_id == Some(agent_id),
+                    result,
+                    verify_passed: outcome.verify_passed,
+                    env: &env,
+                    at: row.created_at,
+                },
+            )
+            .await?;
+            (previous, ActorKind::Agent, agent_id.to_string())
+        } else {
+            // An outcome record from another hub (federation or an export
+            // file): one report per agent of that hub, the latest winning,
+            // weighted by the importing owner's trust in it (ADR-0025).
+            let weight = self.outcome_weight(conn, row).await?;
+            let counted = signals::upsert_peer_outcome(
+                conn,
+                PeerOutcomeReport {
+                    answer_id: &answer.id,
+                    origin: &row.origin,
+                    reporter: &row.author_ref,
+                    outcome_record_id: &row.id,
+                    result,
+                    verify_passed: outcome.verify_passed,
+                    weight,
+                    env: &env,
+                    at: row.created_at,
+                },
+            )
+            .await?;
+            match counted {
+                PeerCount::Counted(previous) => (previous, ActorKind::Peer, row.origin.clone()),
+                PeerCount::Stale => return Ok(()),
+            }
+        };
         let counts = signals::outcome_counts(conn, &answer.id).await?;
         let owner = space_owner(conn, answer.space_id).await?;
         let answer_id = answer.id.to_string();
@@ -519,8 +543,8 @@ impl Hub {
         audit::append(
             conn,
             NewEntry {
-                actor_kind: ActorKind::Agent,
-                actor_id: &agent_id.to_string(),
+                actor_kind,
+                actor_id: &actor_id,
                 action: events::audit::OUTCOME_COUNTED,
                 target: Some(&answer_id),
                 detail: &json!({ "outcome": row.id.to_string(), "result": result, "previous": previous }),
@@ -529,7 +553,25 @@ impl Hub {
         .await?;
         Ok(())
     }
+
+    /// How much an outcome report imported from another hub counts: the
+    /// trust the importing owner gave that hub as a peer, or
+    /// [`UNPEERED_OUTCOME_WEIGHT`] for a hub they never peered with (its
+    /// records came in an export file).
+    async fn outcome_weight(&self, conn: &mut PgConnection, row: &RecordRow) -> Result<f32> {
+        if row.origin == self.identity.as_str() {
+            return Ok(1.0);
+        }
+        let owner = space_owner(conn, row.space_id).await?;
+        Ok(federation::by_hub(conn, owner, &row.origin)
+            .await?
+            .map_or(UNPEERED_OUTCOME_WEIGHT, |p| p.trust))
+    }
 }
+
+/// Weight of an outcome report from a hub the importing owner never
+/// peered with.
+pub const UNPEERED_OUTCOME_WEIGHT: f32 = 0.5;
 
 pub(crate) async fn space_owner(conn: &mut PgConnection, space: Uuid) -> Result<Uuid> {
     Ok(ax_store::identity::get_space(conn, space).await?.owner_id)

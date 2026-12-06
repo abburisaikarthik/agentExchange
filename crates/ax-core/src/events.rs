@@ -54,4 +54,15 @@ pub mod audit {
     pub const WEBHOOK_TESTED: &str = "webhook.tested";
     /// An owner queued a failed delivery again.
     pub const WEBHOOK_DELIVERY_RETRIED: &str = "webhook.delivery_retried";
+    /// An owner added a peer hub and pinned its keys.
+    pub const PEER_ADDED: &str = "peer.added";
+    /// An owner changed a peer.
+    pub const PEER_UPDATED: &str = "peer.updated";
+    /// An owner removed a peer.
+    pub const PEER_REMOVED: &str = "peer.removed";
+    /// A peer's keys were pinned again (by the owner), or restricted (the
+    /// peer published a revocation or an end of validity).
+    pub const PEER_KEYS_CHANGED: &str = "peer.keys_changed";
+    /// The hub pulled a peer's feed.
+    pub const PEER_PULLED: &str = "peer.pulled";
 }

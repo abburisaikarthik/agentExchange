@@ -72,6 +72,22 @@ impl Hub {
         Ok(Some(OwnerCaller { owner, spaces }))
     }
 
+    /// An owner by ID, with their spaces: for work the hub does on an
+    /// owner's behalf (pulling from their peers).
+    ///
+    /// # Errors
+    /// [`CoreError::NotFound`] for an unknown owner; storage errors.
+    pub async fn owner_caller(&self, owner_id: Uuid) -> Result<OwnerCaller> {
+        let mut conn = self.store.acquire().await?;
+        let owner = identity::get_owner(&mut conn, owner_id).await?;
+        let spaces = identity::spaces_of(&mut conn, owner.id)
+            .await?
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        Ok(OwnerCaller { owner, spaces })
+    }
+
     /// The hub's first owner, created with a private `default` space if
     /// there is none yet (single-owner hubs, ADR-0003). The flag is true
     /// when this call created it.

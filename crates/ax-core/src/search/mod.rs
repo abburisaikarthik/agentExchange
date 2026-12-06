@@ -65,7 +65,8 @@ pub struct SearchTuning {
     /// Minimum cosine similarity for a non-exact hook pointer (calibrated
     /// per model; 0.90 is granite's, from the eval's hook table).
     pub hook_similarity: f32,
-    /// Minimum `worked` reports for a non-exact hook pointer.
+    /// Minimum `worked` reports for a non-exact hook pointer, weighted
+    /// (a report imported from a peer counts its trust, ADR-0025).
     pub hook_min_worked: i64,
 }
 
@@ -121,10 +122,13 @@ struct Candidate {
 /// Wilson lower bound of the success rate, counting `partial` as half.
 #[allow(clippy::cast_precision_loss)]
 fn evidence_score(worked: i64, failed: i64, partial: i64) -> f64 {
-    wilson_lower(
-        worked as f64 + 0.5 * partial as f64,
-        (worked + failed + partial) as f64,
-    )
+    weighted_score(worked as f64, failed as f64, partial as f64)
+}
+
+/// [`evidence_score`] over weighted counts: reports from other hubs count
+/// by the importing owner's trust in them (ADR-0025).
+fn weighted_score(worked: f64, failed: f64, partial: f64) -> f64 {
+    wilson_lower(worked + 0.5 * partial, worked + failed + partial)
 }
 
 fn wilson_lower(successes: f64, n: f64) -> f64 {
@@ -141,13 +145,13 @@ fn wilson_lower(successes: f64, n: f64) -> f64 {
 
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 fn rank_factor(f: &DocFacts, now: OffsetDateTime) -> f32 {
-    let quality = 0.75 + 0.5 * evidence_score(f.worked, f.failed, f.partial);
+    let quality = 0.75 + 0.5 * weighted_score(f.worked_weight, f.failed_weight, f.partial_weight);
     let age_days = (now - f.created_at).whole_days().max(0) as f64;
     let recency = 0.9 + 0.1 * 0.5_f64.powf(age_days / 365.0);
     // Non-live content ranks below live-confirmed content until agents
     // confirm it in real use (decision 8).
     let source = match f.source.as_str() {
-        _ if f.worked >= 2 => 1.0,
+        _ if f.worked_weight >= 2.0 => 1.0,
         "live" => 1.0,
         "drill" => 0.95,
         "public" => 0.9,
@@ -525,13 +529,15 @@ impl Hub {
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
         if req.mode == SearchMode::Hook {
+            #[allow(clippy::cast_precision_loss)] // a small count
+            let min_worked = t.hook_min_worked as f64;
             let pick = scored
                 .iter()
                 .position(|(_, _, c, _)| c.passes.contains(&Pass::Signature))
                 .or_else(|| {
                     scored.first().and_then(|(_, _, c, f)| {
                         (c.similarity.unwrap_or(0.0) >= t.hook_similarity
-                            && f.worked >= t.hook_min_worked)
+                            && f.worked_weight >= min_worked)
                             .then_some(0)
                     })
                 });
