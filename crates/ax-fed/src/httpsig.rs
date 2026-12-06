@@ -1,7 +1,9 @@
 //! RFC 9421 HTTP Message Signatures, the profile `fed/v1` section 4 uses:
 //! Ed25519 over `@method`, `@target-uri`, `content-digest` (RFC 9530,
-//! SHA-256) when there is a body, with `created`, `keyid`, and `alg`
-//! parameters.
+//! SHA-256) when there is a body, with `created`, `keyid`, `alg`, and
+//! `tag` parameters. `tag` is the sender's hub ID: the receiver accepts the
+//! key only as that hub's, so a key several hubs list (a rotated key that
+//! another hub copied into its well-known document) is never ambiguous.
 //!
 //! The signer writes `Signature-Input: sig1=(...)`, `Signature: sig1=:…:`,
 //! and `Content-Digest`. The verifier parses them strictly, rebuilds the
@@ -76,16 +78,16 @@ fn covered(has_body: bool) -> &'static [&'static str] {
     }
 }
 
-fn params(components: &[&str], created: i64, keyid: &str) -> String {
+fn params(components: &[&str], created: i64, keyid: &str, hub: &str) -> String {
     let list: Vec<String> = components.iter().map(|c| format!("\"{c}\"")).collect();
     format!(
-        "({});created={created};keyid=\"{keyid}\";alg=\"{ALG}\"",
+        "({});created={created};keyid=\"{keyid}\";alg=\"{ALG}\";tag=\"{hub}\"",
         list.join(" ")
     )
 }
 
-/// Sign a request. `sign` signs the signature base with the key `keyid`
-/// names.
+/// Sign a request as hub `hub`. `sign` signs the signature base with the
+/// key `keyid` names.
 ///
 /// # Errors
 /// Whatever `sign` returns.
@@ -95,11 +97,12 @@ pub fn sign<E>(
     body: Option<&[u8]>,
     created: i64,
     keyid: &str,
+    hub: &str,
     sign: impl FnOnce(&[u8]) -> Result<[u8; 64], E>,
 ) -> Result<SignatureHeaders, E> {
     let digest = body.map(content_digest);
     let components = covered(digest.is_some());
-    let params = params(components, created, keyid);
+    let params = params(components, created, keyid, hub);
     let mut values = vec![("@method", method), ("@target-uri", target_uri)];
     if let Some(d) = &digest {
         values.push(("content-digest", d.as_str()));
@@ -136,6 +139,8 @@ pub struct Received<'a> {
 pub struct Parsed {
     /// The signing key's ID.
     pub keyid: String,
+    /// The hub the sender says it is (the `tag` parameter, signed).
+    pub hub: String,
     /// When the sender signed (Unix seconds).
     pub created: i64,
     /// The signature base to verify.
@@ -187,6 +192,7 @@ struct Params {
     expires: Option<i64>,
     keyid: Option<String>,
     alg: Option<String>,
+    tag: Option<String>,
 }
 
 /// Parse `("a" "b");k=v;...` strictly.
@@ -212,6 +218,7 @@ fn parse_inner_list(s: &str) -> Result<Params, SigError> {
         expires: None,
         keyid: None,
         alg: None,
+        tag: None,
     };
     while let Some(r) = rest.strip_prefix(';') {
         let (name, value) = r.split_once('=').ok_or_else(|| err("bad parameter"))?;
@@ -230,8 +237,9 @@ fn parse_inner_list(s: &str) -> Result<Params, SigError> {
             ("expires", ParamValue::Int(n)) if p.expires.is_none() => p.expires = Some(n),
             ("keyid", ParamValue::Str(v)) if p.keyid.is_none() => p.keyid = Some(v),
             ("alg", ParamValue::Str(v)) if p.alg.is_none() => p.alg = Some(v),
-            ("nonce" | "tag", ParamValue::Str(_)) => {}
-            ("created" | "expires" | "keyid" | "alg", _) => return Err(dup()),
+            ("tag", ParamValue::Str(v)) if p.tag.is_none() => p.tag = Some(v),
+            ("nonce", ParamValue::Str(_)) => {}
+            ("created" | "expires" | "keyid" | "alg" | "tag", _) => return Err(dup()),
             _ => return Err(err(format!("unsupported parameter {name}"))),
         }
         rest = after;
@@ -300,6 +308,9 @@ pub fn parse(r: &Received<'_>, now: i64) -> Result<Parsed, SigError> {
         return Err(err(format!("unsupported algorithm {alg:?}")));
     }
     let keyid = p.keyid.ok_or_else(|| err("the signature has no keyid"))?;
+    let hub = p
+        .tag
+        .ok_or_else(|| err("the signature has no tag (the sender's hub ID)"))?;
     let created = p
         .created
         .ok_or_else(|| err("the signature has no created time"))?;
@@ -324,6 +335,7 @@ pub fn parse(r: &Received<'_>, now: i64) -> Result<Parsed, SigError> {
     }
     Ok(Parsed {
         keyid,
+        hub,
         created,
         base: signature_base(&values, list),
         signature,
@@ -385,7 +397,11 @@ mod tests {
         at: i64,
     ) -> SignatureHeaders {
         let keyid = key.key_id().to_string();
-        sign(method, uri, body, at, &keyid, |b| key.sign_http_message(b)).unwrap()
+        let hub = key.public_key().hub_id().to_string();
+        sign(method, uri, body, at, &keyid, &hub, |b| {
+            key.sign_http_message(b)
+        })
+        .unwrap()
     }
 
     fn check(
@@ -408,6 +424,7 @@ mod tests {
             now,
         )?;
         assert_eq!(p.keyid, key.key_id().to_string());
+        assert_eq!(p.hub, key.public_key().hub_id().to_string());
         key.public_key()
             .verify_http_message(p.base.as_bytes(), &p.signature)
             .map_err(|e| err(e.to_string()))
@@ -421,6 +438,11 @@ mod tests {
         assert!(
             h.signature_input
                 .starts_with("sig1=(\"@method\" \"@target-uri\");created=1000;keyid=\"k_")
+        );
+        assert!(
+            h.signature_input.contains(";tag=\"h_"),
+            "{}",
+            h.signature_input
         );
         check(&key, &h, "GET", uri, None, 1000).unwrap();
         check(&key, &h, "GET", uri, None, 1300).unwrap();
@@ -500,6 +522,20 @@ mod tests {
             ),
             (
                 format!("{};created=11", good.signature_input),
+                good.signature.clone(),
+                "repeated",
+            ),
+            (
+                good.signature_input
+                    .split(";tag=")
+                    .next()
+                    .unwrap()
+                    .to_owned(),
+                good.signature.clone(),
+                "no tag",
+            ),
+            (
+                format!("{};tag=\"h_x\"", good.signature_input),
                 good.signature.clone(),
                 "repeated",
             ),

@@ -74,13 +74,13 @@ Verifiers MUST recompute `content_hash` and verify `sig` against the origin's ke
 ## 4. Authenticating requests between hubs
 Every `/fed/v1` request MUST be signed with HTTP Message Signatures (RFC 9421) using one of the sender's keys, as one signature labelled `sig1`:
 ```
-Signature-Input: sig1=("@method" "@target-uri");created=1765015200;keyid="k_…";alg="ed25519"
+Signature-Input: sig1=("@method" "@target-uri");created=1765015200;keyid="k_…";alg="ed25519";tag="h_…"
 Signature: sig1=:<base64 Ed25519 signature over the signature base>:
 ```
 - Covered components are exactly `"@method"` and `"@target-uri"`, followed by `"content-digest"` (RFC 9530, `sha-256`) when the request has a body; the receiver MUST check the digest against the body.
-- Parameters: `created` (required), `keyid` (the key ID, section 2), `alg="ed25519"`; `expires`, if present, MUST be in the future. `created` MUST be within 300 seconds of the receiver's clock.
+- Parameters: `created` (required), `keyid` (the key ID, section 2), `alg="ed25519"`, and `tag` (required): the sender's hub ID; `expires`, if present, MUST be in the future. `created` MUST be within 300 seconds of the receiver's clock.
 - `@target-uri` is the full URI the sender addressed. The receiver rebuilds it from its own public base URL and the request's path and query, so a signature made for one hub fails at another.
-- The key MUST be pinned (section 2) for a peer the receiver has enabled, and MAY sign at `created`: past its `valid_from` (receivers SHOULD allow the same 300 seconds, as `created` has no fraction), not past its `valid_to`, and not revoked. When several peers list the key, only the hub whose identity key it is MAY use it.
+- The key MUST be pinned (section 2) for the hub `tag` names, as a peer the receiver has enabled, and MAY sign at `created`: past its `valid_from` (receivers SHOULD allow the same 300 seconds, as `created` has no fraction), not past its `valid_to`, and not revoked. A hub can list another hub's key without holding it; because the hub is named inside the signed parameters, such a key never stands for two hubs at once.
 
 Receivers MUST reject anything else with `401` and `WWW-Authenticate: Signature`, and SHOULD give each peer hub its own request budget.
 

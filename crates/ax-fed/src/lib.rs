@@ -133,10 +133,11 @@ impl From<StoreError> for AuthError {
 }
 
 /// A peer whose request verified: every enabled peer entry (one per owner
-/// who added the hub) that pinned the key it signed with.
+/// who added the hub) for the hub the request names that pinned the key it
+/// signed with.
 #[derive(Debug, Clone)]
 pub struct PeerCaller {
-    /// The peer's hub ID (of the first entry, by creation).
+    /// The peer's hub ID, as the signature's `tag` names it.
     pub hub_id: String,
     /// The key it signed with.
     pub key_id: String,
@@ -801,8 +802,10 @@ impl Federation {
     // Serving peers.
 
     /// Check a request from a peer: its RFC 9421 signature, by a key that
-    /// an enabled peer entry pinned and that was valid when the request
-    /// was signed.
+    /// an enabled peer entry for the hub the signature names (`tag`) pinned
+    /// and that was valid when the request was signed. A hub can list
+    /// another hub's key without holding it; naming the hub in the signed
+    /// parameters keeps such a key from ever standing for two hubs.
     ///
     /// # Errors
     /// [`AuthError::Unauthorized`] for an unsigned or badly signed request,
@@ -815,7 +818,8 @@ impl Federation {
         let parsed = httpsig::parse(r, now).map_err(|e| AuthError::Unauthorized(e.0))?;
         let unknown = || {
             AuthError::Unauthorized(
-                "the request is not signed by a key this hub pinned for an enabled peer".into(),
+                "the request is not signed by a key this hub pinned for the hub it names,                  as an enabled peer"
+                    .into(),
             )
         };
         if parsed.keyid.parse::<KeyId>().is_err() {
@@ -830,7 +834,7 @@ impl Federation {
             federation::by_key(&mut conn, &parsed.keyid).await?
         }
         .into_iter()
-        .filter(|(_, k)| may_sign_request(k, created, now))
+        .filter(|(p, k)| p.hub_id == parsed.hub && may_sign_request(k, created, now))
         .collect();
         let Some((_, key)) = entries.first() else {
             return Err(unknown());
@@ -838,32 +842,9 @@ impl Federation {
         key.public_key
             .verify_http_message(parsed.base.as_bytes(), &parsed.signature)
             .map_err(|_| AuthError::Unauthorized("the signature does not verify".into()))?;
-        // A hub can list another hub's key without holding it. If peers of
-        // several hubs pinned this key, the request is from the hub whose
-        // identity key it is; anything else is ambiguous.
-        let own = key.public_key.hub_id();
-        let several = entries
-            .iter()
-            .map(|(p, _)| p.hub_id.as_str())
-            .collect::<BTreeSet<_>>()
-            .len()
-            > 1;
-        let entries: Vec<Peer> = if several {
-            entries
-                .into_iter()
-                .filter(|(p, _)| p.hub_id == own.as_str())
-                .map(|(p, _)| p)
-                .collect()
-        } else {
-            entries.into_iter().map(|(p, _)| p).collect()
-        };
-        if entries.is_empty() {
-            return Err(AuthError::Unauthorized(
-                "the signing key is listed by several peers; sign with the identity key".into(),
-            ));
-        }
+        let entries: Vec<Peer> = entries.into_iter().map(|(p, _)| p).collect();
         Ok(PeerCaller {
-            hub_id: entries[0].hub_id.clone(),
+            hub_id: parsed.hub,
             key_id: parsed.keyid,
             entries,
         })
@@ -947,7 +928,8 @@ impl Federation {
             .map_err(|e| e.to_string())?;
         let keyid = self.hub.signing_key_id().to_string();
         let created = OffsetDateTime::now_utc().unix_timestamp();
-        let h = httpsig::sign("GET", url.as_str(), None, created, &keyid, |base| {
+        let hub = self.hub.hub_id().to_string();
+        let h = httpsig::sign("GET", url.as_str(), None, created, &keyid, &hub, |base| {
             self.hub.sign_http_message(base).map(|(_, sig)| sig)
         })
         .map_err(|e| e.to_string())?;

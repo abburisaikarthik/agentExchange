@@ -145,6 +145,14 @@ impl Fed {
     /// GET the feed of `of` (in process, as host `hub.test`), signed by this
     /// hub's key `created` seconds from now.
     async fn feed_of(&self, of: &Fed, query: &str, skew: i64) -> Reply {
+        signed_feed(of, &self.key, &self.hub_id(), query, skew).await
+    }
+}
+
+/// GET the feed of `of` (in process, as host `hub.test`), signed by `key`
+/// as hub `hub`, `skew` seconds from now.
+async fn signed_feed(of: &Fed, key: &SigningKey, hub: &str, query: &str, skew: i64) -> Reply {
+    {
         let path = format!("/fed/v1/feed{query}");
         let created = time::OffsetDateTime::now_utc().unix_timestamp() + skew;
         let h = httpsig::sign(
@@ -152,8 +160,9 @@ impl Fed {
             &format!("http://hub.test{path}"),
             None,
             created,
-            &self.key.key_id().to_string(),
-            |base| self.key.sign_http_message(base),
+            &key.key_id().to_string(),
+            hub,
+            |base| key.sign_http_message(base),
         )
         .unwrap();
         of.w.call_with(
@@ -170,6 +179,8 @@ impl Fed {
         .await
     }
 }
+
+impl Fed {}
 
 async fn count(db: &TestDb, sql: &str) -> i64 {
     let mut conn = db.store().acquire().await.unwrap();
@@ -409,6 +420,7 @@ async fn the_feed_pages_with_cursors_and_checks_signatures() {
             None,
             created,
             &b.key.key_id().to_string(),
+            &b.hub_id(),
             |base| b.key.sign_http_message(base),
         )
         .unwrap();
@@ -806,4 +818,73 @@ async fn the_worker_pulls_due_peers_page_by_page() {
     tokio::time::timeout(Duration::from_secs(5), worker.run(async {}))
         .await
         .unwrap();
+}
+
+/// A well-known document for hub `identity` listing `keys` (the identity
+/// key first).
+fn identity_document(identity: &SigningKey, keys: &[&SigningKey]) -> Value {
+    let published = |k: &SigningKey| {
+        json!({
+            "key_id": k.key_id().to_string(),
+            "alg": "ed25519",
+            "public_key": k.public_key().to_string(),
+            "valid_from": "2026-01-01T00:00:00.000Z",
+            "valid_to": null,
+            "revoked": false,
+            "revoked_at": null,
+        })
+    };
+    let mut listed = vec![published(identity)];
+    listed.extend(keys.iter().map(|k| published(k)));
+    json!({
+        "hub_id": identity.public_key().hub_id().to_string(),
+        "protocols": ["fed/v1"],
+        "keys": listed,
+        "endpoints": { "api": "/v1", "openapi": "/v1/openapi.json", "feed": "/fed/v1/feed" },
+    })
+}
+
+#[tokio::test]
+async fn a_rotated_key_another_hub_lists_still_works_for_its_own_hub() {
+    let Some(a) = fed_world().await else { return };
+    a.space("pub", "public").await;
+    let poster = a.agent_in("poster", "pub").await;
+    a.solve(&poster, ERR, answer()).await;
+
+    // V rotated to K2. X copies K2 into its own document, beside its
+    // identity key, and gets itself added as a peer too.
+    let (v, x, k2) = (
+        SigningKey::generate().unwrap(),
+        SigningKey::generate().unwrap(),
+        SigningKey::generate().unwrap(),
+    );
+    let (hub_v, hub_x) = (
+        v.public_key().hub_id().to_string(),
+        x.public_key().hub_id().to_string(),
+    );
+    for (identity, hub) in [(&v, &hub_v), (&x, &hub_x)] {
+        let url = fake_peer(identity_document(identity, &[&k2]), Vec::new()).await;
+        let r = a.add_peer(json!({ "url": url, "hub_id": hub })).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    }
+
+    // V's requests signed with K2 name V, and are served.
+    let r = signed_feed(&a, &k2, &hub_v, "", 0).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["items"].as_array().unwrap().len(), 2);
+    // Naming a hub that didn't list the key, or none of A's peers, fails.
+    let r = signed_feed(&a, &k2, &a.hub_id(), "", 0).await;
+    assert_problem(&r, StatusCode::UNAUTHORIZED, "unauthorized");
+    let stranger = SigningKey::generate()
+        .unwrap()
+        .public_key()
+        .hub_id()
+        .to_string();
+    let r = signed_feed(&a, &k2, &stranger, "", 0).await;
+    assert_problem(&r, StatusCode::UNAUTHORIZED, "unauthorized");
+    // X can't sign with K2, and its own key is refused when it names V.
+    let r = signed_feed(&a, &x, &hub_v, "", 0).await;
+    assert_problem(&r, StatusCode::UNAUTHORIZED, "unauthorized");
+    let r = signed_feed(&a, &x, &hub_x, "", 0).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
 }
