@@ -3,7 +3,7 @@
 
 use ax_api::{AgentView, CreateAgent, CreateSpace, HeldRecord, IssuedSecret, KeyView, SpaceView};
 use ax_crypto::{Token, TokenKind};
-use ax_schema::License;
+use ax_schema::{License, RecordId};
 use ax_store::{
     StoreError,
     audit::{self, ActorKind, NewEntry},
@@ -390,23 +390,45 @@ impl Hub {
         let pending = quarantine::pending(&mut conn, &owner.spaces, limit).await?;
         let mut out = Vec::with_capacity(pending.len());
         for p in pending {
-            let rev = records::revision(&mut conn, &p.record_id, p.rev).await?;
-            out.push(HeldRecord {
-                body: rev.envelope.get("body").cloned().unwrap_or(Value::Null),
-                id: p.record_id,
-                rev: p.rev,
-                kind: p.kind,
-                space: spaces
-                    .iter()
-                    .find(|s| s.id == p.space_id)
-                    .map(|s| s.name.clone())
-                    .unwrap_or_default(),
-                held_at: rfc3339(p.created_at),
-                findings: p.findings,
-            });
+            out.push(held_view(&mut conn, &spaces, p).await?);
         }
         Ok(out)
     }
+
+    /// One held record in the owner's spaces, wherever it is in the queue.
+    ///
+    /// # Errors
+    /// `not_found` if it is not waiting for this owner's review.
+    pub async fn held_record(&self, owner: &OwnerCaller, id: &RecordId) -> Result<HeldRecord> {
+        let mut conn = self.store.acquire().await?;
+        let pending = quarantine::pending_one(&mut conn, &owner.spaces, id)
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("{id} is not waiting for review")))?;
+        let spaces = identity::spaces_of(&mut conn, owner.owner.id).await?;
+        held_view(&mut conn, &spaces, pending).await
+    }
+}
+
+/// The owner's view of a pending entry: the held body and its findings.
+async fn held_view(
+    conn: &mut ax_store::sqlx::PgConnection,
+    spaces: &[Space],
+    p: quarantine::Pending,
+) -> Result<HeldRecord> {
+    let rev = records::revision(conn, &p.record_id, p.rev).await?;
+    Ok(HeldRecord {
+        body: rev.envelope.get("body").cloned().unwrap_or(Value::Null),
+        id: p.record_id,
+        rev: p.rev,
+        kind: p.kind,
+        space: spaces
+            .iter()
+            .find(|s| s.id == p.space_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_default(),
+        held_at: rfc3339(p.created_at),
+        findings: p.findings,
+    })
 }
 
 /// Mint a token for `holder` (an agent or an owner) and store its hash.

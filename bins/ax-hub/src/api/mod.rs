@@ -181,6 +181,7 @@ impl Modify for Security {
         owner::list_tokens,
         owner::revoke_token,
         owner::review_queue,
+        owner::held_record,
         owner::review,
         well_known,
         healthz,
@@ -221,7 +222,10 @@ pub fn routes() -> Router<Arc<Hub>> {
         .route("/v1/owner/tokens", get(owner::list_tokens))
         .route("/v1/owner/tokens/{id}", delete(owner::revoke_token))
         .route("/v1/owner/review", get(owner::review_queue))
-        .route("/v1/owner/review/{id}", post(owner::review))
+        .route(
+            "/v1/owner/review/{id}",
+            get(owner::held_record).post(owner::review),
+        )
         .route("/v1/openapi.json", get(openapi))
         .route("/.well-known/agentexchange", get(well_known))
         .route("/healthz", get(healthz))

@@ -187,9 +187,26 @@ async fn the_rust_client_speaks_the_whole_api() {
         .await
         .unwrap();
     assert_eq!(held.answer.status, RecordStatus::Quarantined);
+    let later = poster
+        .post_solution(&PostSolution {
+            question: question("E: Unable to locate package libfoo-dev"),
+            answer: risky_answer(),
+            space: None,
+            confirm_new: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(later.answer.status, RecordStatus::Quarantined);
     let queue = owner.review_queue(None).await.unwrap();
-    assert_eq!(queue.len(), 1);
+    assert_eq!(queue.len(), 2);
     assert_eq!(queue[0].id, held.answer.id);
+    // A held record past the first page is still reachable by its ID.
+    let first_page = owner.review_queue(Some(1)).await.unwrap();
+    assert_eq!(first_page.len(), 1);
+    assert_eq!(first_page[0].id, held.answer.id);
+    let one = owner.held_record(&later.answer.id).await.unwrap();
+    assert_eq!(one.id, later.answer.id);
+    assert_eq!(one, queue[1]);
     let reviewed = owner
         .review(
             &held.answer.id,
@@ -212,6 +229,9 @@ async fn the_rust_client_speaks_the_whole_api() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), Some("conflict"));
+    // A reviewed record is no longer held.
+    let err = owner.held_record(&held.answer.id).await.unwrap_err();
+    assert_eq!(err.code(), Some("not_found"));
 
     // Problems carry the schema issues.
     let err = poster
@@ -264,19 +284,37 @@ struct Run {
 
 /// Run `ax` in process with a private config file.
 async fn ax(config: &Path, hub: &str, stdin: &str, args: &[&str]) -> Run {
+    ax_env(config, hub, None, stdin, args).await
+}
+
+/// [`ax`] with `AX_OWNER_TOKEN` set to `owner_token` (no other variables).
+async fn ax_env(
+    config: &Path,
+    hub: &str,
+    owner_token: Option<&str>,
+    stdin: &str,
+    args: &[&str],
+) -> Run {
+    let owner_token = owner_token.map(str::to_owned);
+    let env = move |name: &str| {
+        (name == ax::commands::OWNER_TOKEN_ENV)
+            .then(|| owner_token.clone())
+            .flatten()
+    };
     let config = config.to_str().unwrap();
     let mut words = vec!["ax", "--config", config, "--hub", hub];
     words.extend(args);
     let cli = ax::Cli::try_parse_from(words).unwrap();
     let mut input = stdin.as_bytes();
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let result = ax::run(
+    let result = ax::run_with_env(
         cli,
         &mut ax::Io {
             stdin: &mut input,
             out: &mut out,
             err: &mut err,
         },
+        &env,
     )
     .await;
     let (error, hint) = match &result {
@@ -449,12 +487,64 @@ async fn the_cli_manages_agents_keys_tokens_and_review() {
     let err = agent.search(&SearchRequest::new(ERR)).await.unwrap_err();
     assert_eq!(err.code(), Some("unauthorized"));
 
-    // Tokens: the CLI's own is marked; logging out with --revoke ends it.
+    // Tokens: the CLI's own is marked.
     let run = ax_ok(&config, &hub, "", &["tokens", "list"]).await;
     assert!(run.out.contains("(this CLI)"), "{}", run.out);
-    let run = ax_ok(&config, &hub, "", &["logout", "--revoke"]).await;
-    assert!(run.err.contains("Revoked token"), "{}", run.err);
+
+    // AX_OWNER_TOKEN overrides the saved token, and logging out with
+    // --revoke ends the one in use as well as the saved one.
+    let (me, _) = w.hub.ensure_owner("me").await.unwrap();
+    let from_env = w
+        .hub
+        .issue_owner_token(me.id, "ci", None)
+        .await
+        .unwrap()
+        .secret;
+    let run = ax_env(&config, &hub, Some(&from_env), "", &["logout"]).await;
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert!(
+        run.err.contains("AX_OWNER_TOKEN is still set"),
+        "{}",
+        run.err
+    );
+    assert!(run.err.contains("pass --revoke"), "{}", run.err);
     assert_eq!(Config::load(&config).unwrap().owner_token, None);
+    let env_client = Client::new(&hub).unwrap().with_token(&from_env).unwrap();
+    env_client.owner_tokens().await.unwrap();
+    // Nothing saved now: logging out again with --revoke still ends the
+    // token in use.
+    let run = ax_env(&config, &hub, Some(&from_env), "", &["logout", "--revoke"]).await;
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert!(run.err.contains("Revoked token"), "{}", run.err);
+    assert_eq!(
+        env_client.owner_tokens().await.unwrap_err().code(),
+        Some("unauthorized")
+    );
+    // The saved token still works; log in with it again.
+    let run = ax_ok(
+        &config,
+        &hub,
+        &format!("{}\n", w.owner),
+        &["login", "--with-token"],
+    )
+    .await;
+    assert!(run.err.contains("Logged in"), "{}", run.err);
+    // With a different token in the environment, --revoke ends both.
+    let other = w
+        .hub
+        .issue_owner_token(me.id, "ci-2", None)
+        .await
+        .unwrap()
+        .secret;
+    let run = ax_env(&config, &hub, Some(&other), "", &["logout", "--revoke"]).await;
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert_eq!(run.err.matches("Revoked token").count(), 2, "{}", run.err);
+    assert_eq!(Config::load(&config).unwrap().owner_token, None);
+    let other_client = Client::new(&hub).unwrap().with_token(&other).unwrap();
+    assert_eq!(
+        other_client.owner_tokens().await.unwrap_err().code(),
+        Some("unauthorized")
+    );
     let run = ax(&config, &hub, "", &["agents", "list"]).await;
     assert!(run.error.unwrap().contains("not logged in"));
     // A revoked token is refused, with a hint.

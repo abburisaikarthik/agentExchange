@@ -5,9 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ax_api::{
-    AgentView, CreateAgent, CreateSpace, HeldRecord, KeyView, RequestContext, Review, ReviewRequest,
-};
+use ax_api::{AgentView, CreateAgent, CreateSpace, KeyView, RequestContext, Review, ReviewRequest};
 use ax_client::Client;
 use ax_schema::RecordId;
 use serde::Serialize;
@@ -45,6 +43,7 @@ struct Ctx {
     config_path: PathBuf,
     config: Config,
     owner_token: Option<String>,
+    agent_key: Option<String>,
     json: bool,
 }
 
@@ -68,20 +67,32 @@ impl Ctx {
 /// # Errors
 /// Anything the command reports; the message is meant for the user.
 pub async fn run(cli: Cli, io: &mut Io<'_>) -> Result<(), BoxError> {
+    run_with_env(cli, io, &|name| std::env::var(name).ok()).await
+}
+
+/// [`run`], reading environment variables (`AX_OWNER_TOKEN`, `AX_KEY`)
+/// through `env` instead of the process environment.
+///
+/// # Errors
+/// Anything the command reports; the message is meant for the user.
+pub async fn run_with_env(
+    cli: Cli,
+    io: &mut Io<'_>,
+    env: &(dyn Fn(&str) -> Option<String> + Sync),
+) -> Result<(), BoxError> {
+    let env = |name| env(name).filter(|v: &String| !v.trim().is_empty());
     let config_path = match cli.config {
         Some(path) => path,
         None => Config::default_path()?,
     };
     let config = Config::load(&config_path)?;
-    let owner_token = std::env::var(OWNER_TOKEN_ENV)
-        .ok()
-        .filter(|t| !t.trim().is_empty())
-        .or_else(|| config.owner_token.clone());
+    let owner_token = env(OWNER_TOKEN_ENV).or_else(|| config.owner_token.clone());
     let ctx = Ctx {
         hub: cli.hub.or_else(|| config.hub.clone()),
         config_path,
         config,
         owner_token,
+        agent_key: env(AGENT_KEY_ENV),
         json: cli.json,
     };
     match cli.command {
@@ -149,22 +160,51 @@ fn current_token<'a>(tokens: &'a [KeyView], token: Option<&str>) -> Option<&'a K
     tokens.iter().find(|t| token.starts_with(&t.prefix))
 }
 
+/// Revoke this owner token on the hub; returns its display prefix.
+async fn revoke_owner_token(hub: &str, token: &str) -> Result<String, BoxError> {
+    let client = Client::new(hub)?.with_token(token)?;
+    let tokens = client.owner_tokens().await?;
+    let current = current_token(&tokens, Some(token))
+        .ok_or("the hub does not list this token; not revoked, still logged in")?;
+    client.revoke_owner_token(current.id).await?;
+    Ok(current.prefix.clone())
+}
+
+/// Forget the saved token. With `--revoke`, first end every token this
+/// touches on the hub: the one in use (`AX_OWNER_TOKEN` overrides the saved
+/// one) and the saved one.
 async fn logout(mut ctx: Ctx, revoke: bool, io: &mut Io<'_>) -> Result<(), BoxError> {
-    let Some(token) = ctx.config.owner_token.clone() else {
+    let saved = ctx.config.owner_token.clone();
+    let from_env = ctx.owner_token.is_some() && ctx.owner_token != saved;
+    let Some(active) = ctx.owner_token.clone() else {
         writeln!(io.err, "Not logged in.")?;
         return Ok(());
     };
     if revoke {
-        let client = Client::new(ctx.hub()?)?.with_token(&token)?;
-        let tokens = client.owner_tokens().await?;
-        let current = current_token(&tokens, Some(&token))
-            .ok_or("the hub does not list this token; not revoked, still logged in")?;
-        client.revoke_owner_token(current.id).await?;
-        writeln!(io.err, "Revoked token {} on the hub.", current.prefix)?;
+        let hub = ctx.hub()?.to_owned();
+        let mut tokens = vec![active];
+        tokens.extend(saved.clone().filter(|s| !tokens.contains(s)));
+        for token in &tokens {
+            let prefix = revoke_owner_token(&hub, token).await?;
+            writeln!(io.err, "Revoked token {prefix} on the hub.")?;
+        }
     }
-    ctx.config.owner_token = None;
-    ctx.config.save(&ctx.config_path)?;
-    writeln!(io.err, "Logged out.")?;
+    if saved.is_some() {
+        ctx.config.owner_token = None;
+        ctx.config.save(&ctx.config_path)?;
+        writeln!(io.err, "Logged out.")?;
+    }
+    if from_env {
+        writeln!(
+            io.err,
+            "{OWNER_TOKEN_ENV} is still set in this environment; unset it{}.",
+            if revoke {
+                ""
+            } else {
+                " (it still works: pass --revoke to end it on the hub)"
+            }
+        )?;
+    }
     Ok(())
 }
 
@@ -469,15 +509,6 @@ fn finding_lines(findings: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-async fn held(client: &Client, id: &RecordId) -> Result<HeldRecord, BoxError> {
-    client
-        .review_queue(Some(200))
-        .await?
-        .into_iter()
-        .find(|h| &h.id == id)
-        .ok_or_else(|| format!("{id} is not waiting for review (see `ax review list`)").into())
-}
-
 fn read_body(path: &Path, stdin: &mut dyn BufRead) -> Result<Value, BoxError> {
     let text = if path.as_os_str() == "-" {
         let mut text = String::new();
@@ -515,7 +546,7 @@ async fn review(ctx: &Ctx, command: ReviewCommand, io: &mut Io<'_>) -> Result<()
             return Ok(());
         }
         ReviewCommand::Show { id, body_only } => {
-            let record = held(&client, &record_id(&id)?).await?;
+            let record = client.held_record(&record_id(&id)?).await?;
             if body_only {
                 return print_json(io.out, &record.body);
             }
@@ -566,9 +597,9 @@ async fn review(ctx: &Ctx, command: ReviewCommand, io: &mut Io<'_>) -> Result<()
 }
 
 async fn mcp_stdio(ctx: &Ctx, args: Stdio) -> Result<(), BoxError> {
-    let key = std::env::var(AGENT_KEY_ENV)
-        .ok()
-        .filter(|k| !k.trim().is_empty())
+    let key = ctx
+        .agent_key
+        .clone()
         .ok_or("set AX_KEY to the agent's key (ax_…); issue one with `ax keys issue <agent>`")?;
     if key.trim().starts_with("axo_") {
         return Err("AX_KEY holds an owner token; the MCP tools need an agent key (ax_…)".into());

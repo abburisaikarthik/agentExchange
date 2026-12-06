@@ -466,6 +466,16 @@ impl Client {
         self.get_json(url).await
     }
 
+    /// One held record, wherever it is in the queue.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents (`not_found` if it is not
+    /// waiting for this owner's review).
+    pub async fn held_record(&self, id: &RecordId) -> Result<HeldRecord> {
+        self.get_json(self.url(&["v1", "owner", "review", &id.to_string()]))
+            .await
+    }
+
     /// Approve, redact, or reject a held record.
     ///
     /// # Errors

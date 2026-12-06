@@ -107,16 +107,42 @@ pub async fn decide(
 /// # Errors
 /// Database errors.
 pub async fn pending(conn: &mut PgConnection, spaces: &[Uuid], limit: i64) -> Result<Vec<Pending>> {
+    select_pending(conn, spaces, None, limit).await
+}
+
+/// The pending entry for one record in these spaces, if it is held.
+///
+/// # Errors
+/// Database errors.
+pub async fn pending_one(
+    conn: &mut PgConnection,
+    spaces: &[Uuid],
+    id: &RecordId,
+) -> Result<Option<Pending>> {
+    Ok(select_pending(conn, spaces, Some(id), 1)
+        .await?
+        .into_iter()
+        .next())
+}
+
+async fn select_pending(
+    conn: &mut PgConnection,
+    spaces: &[Uuid],
+    id: Option<&RecordId>,
+    limit: i64,
+) -> Result<Vec<Pending>> {
     let rows = sqlx::query(
         "SELECT q.record_id, q.rev, r.kind, r.space_id, q.created_at, v.findings
          FROM quarantine q
          JOIN records r ON r.id = q.record_id
          JOIN revisions v ON v.record_id = q.record_id AND v.rev = q.rev
          WHERE q.decision IS NULL AND r.space_id = ANY($1)
+           AND ($2::text IS NULL OR q.record_id = $2)
          ORDER BY q.created_at, q.record_id
-         LIMIT $2",
+         LIMIT $3",
     )
     .bind(spaces)
+    .bind(id.map(ToString::to_string))
     .bind(limit)
     .fetch_all(conn)
     .await?;

@@ -206,6 +206,24 @@ pub async fn review_queue(
     ))
 }
 
+/// One held record, wherever it is in the queue.
+#[utoipa::path(
+    get, path = "/v1/owner/review/{id}", tag = "owner",
+    params(("id" = String, Path, description = "Record ID (`ax:<ulid>@<hub>`)")),
+    responses(
+        (status = 200, body = HeldRecord),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
+    ),
+    security(("owner_token" = []))
+)]
+pub async fn held_record(
+    State(hub): State<Arc<Hub>>,
+    OwnerAuth(owner): OwnerAuth,
+    Id(id): Id<String>,
+) -> ApiResult<Json<HeldRecord>> {
+    Ok(Json(hub.held_record(&owner, &record_id(&id)?).await?))
+}
+
 /// Approve, redact, or reject a held record.
 #[utoipa::path(
     post, path = "/v1/owner/review/{id}", tag = "owner",

@@ -11,7 +11,7 @@ pub mod mcp;
 pub mod output;
 
 pub use cli::Cli;
-pub use commands::{Io, hint, run};
+pub use commands::{Io, hint, run, run_with_env};
 
 /// Errors reported to the user.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
