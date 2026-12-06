@@ -82,7 +82,7 @@ pub async fn run_with_env(
     io: &mut Io<'_>,
     env: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Result<(), BoxError> {
-    let env = |name| env(name).filter(|v: &String| !v.trim().is_empty());
+    let env = |name| env(name).and_then(|v: String| non_empty(&v));
     let config_path = match cli.config {
         Some(path) => path,
         None => Config::default_path()?,
@@ -90,7 +90,7 @@ pub async fn run_with_env(
     let config = Config::load(&config_path)?;
     let env_owner_token = env(OWNER_TOKEN_ENV);
     let owner_token_from_env = env_owner_token.is_some();
-    let owner_token = env_owner_token.or_else(|| config.owner_token.clone());
+    let owner_token = env_owner_token.or_else(|| config.owner_token.as_deref().and_then(non_empty));
     let ctx = Ctx {
         hub: cli.hub.or_else(|| config.hub.clone()),
         config_path,
@@ -159,9 +159,15 @@ async fn login(mut ctx: Ctx, args: &Login, io: &mut Io<'_>) -> Result<(), BoxErr
     Ok(())
 }
 
+/// A credential as sent: trimmed, or `None` if blank.
+fn non_empty(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
 /// The listed token this token is, by its display prefix.
 fn current_token<'a>(tokens: &'a [KeyView], token: Option<&str>) -> Option<&'a KeyView> {
-    let token = token?;
+    let token = token?.trim();
     tokens.iter().find(|t| token.starts_with(&t.prefix))
 }
 
@@ -179,7 +185,7 @@ async fn revoke_owner_token(hub: &str, token: &str) -> Result<String, BoxError> 
 /// touches on the hub: the one in use (`AX_OWNER_TOKEN` overrides the saved
 /// one) and the saved one.
 async fn logout(mut ctx: Ctx, revoke: bool, io: &mut Io<'_>) -> Result<(), BoxError> {
-    let saved = ctx.config.owner_token.clone();
+    let saved = ctx.config.owner_token.as_deref().and_then(non_empty);
     let from_env = ctx.owner_token_from_env;
     let Some(active) = ctx.owner_token.clone() else {
         if ctx.json {
@@ -240,18 +246,27 @@ async fn status(ctx: &Ctx, io: &mut Io<'_>) -> Result<(), BoxError> {
     let client = Client::new(hub)?;
     let known = client.well_known().await?;
     let health = client.health().await.err().map(|e| e.to_string());
+    // `logged_in` only when the hub accepts the token; `state` says why not.
     let owner = match ctx.owner() {
-        Err(_) => json!({ "logged_in": false }),
+        Err(_) => json!({ "logged_in": false, "state": "not_logged_in" }),
         Ok(owner) => match owner.owner_tokens().await {
             Ok(tokens) => {
                 let current = current_token(&tokens, ctx.owner_token.as_deref());
                 json!({
                     "logged_in": true,
+                    "state": "logged_in",
                     "token": current.map(|t| &t.prefix),
                     "expires_at": current.and_then(|t| t.expires_at.as_ref()),
                 })
             }
-            Err(e) => json!({ "logged_in": true, "error": e.to_string() }),
+            Err(e) => {
+                let refused = matches!(e.code(), Some("unauthorized" | "forbidden"));
+                json!({
+                    "logged_in": false,
+                    "state": if refused { "token_refused" } else { "unverified" },
+                    "error": e.to_string(),
+                })
+            }
         },
     };
     if ctx.json {
@@ -272,10 +287,13 @@ async fn status(ctx: &Ctx, io: &mut Io<'_>) -> Result<(), BoxError> {
         None => writeln!(io.out, "health   ok")?,
         Some(e) => writeln!(io.out, "health   failing: {}", clean(&e))?,
     }
-    let owner_line = if owner["logged_in"] == false {
+    let error = clean(owner["error"].as_str().unwrap_or_default()).into_owned();
+    let owner_line = if owner["state"] == "not_logged_in" {
         "not logged in (ax login --with-token)".to_owned()
-    } else if let Some(e) = owner["error"].as_str() {
-        format!("token refused: {}", clean(e))
+    } else if owner["state"] == "token_refused" {
+        format!("token refused: {error} (ax login --with-token)")
+    } else if owner["state"] == "unverified" {
+        format!("could not check the token: {error}")
     } else {
         let expiry = owner["expires_at"].as_str().unwrap_or("never");
         format!(

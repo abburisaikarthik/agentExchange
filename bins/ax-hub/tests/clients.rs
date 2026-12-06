@@ -375,6 +375,8 @@ async fn the_cli_manages_agents_keys_tokens_and_review() {
     let status: Value = serde_json::from_str(&run.out).unwrap();
     assert_eq!(status["hub_id"], w.hub.hub_id().to_string());
     assert_eq!(status["healthy"], true);
+    assert_eq!(status["owner"]["logged_in"], true);
+    assert_eq!(status["owner"]["state"], "logged_in");
 
     // Agents and keys.
     let run = ax_ok(
@@ -545,14 +547,16 @@ async fn the_cli_manages_agents_keys_tokens_and_review() {
         run.err
     );
     ax_ok(&config, &hub, &login, &["login", "--with-token"]).await;
-    // With a different token in the environment, --revoke ends both.
+    // With a different token in the environment, --revoke ends both
+    // (surrounding whitespace in the variable is ignored, as when sent).
     let other = w
         .hub
         .issue_owner_token(me.id, "ci-2", None)
         .await
         .unwrap()
         .secret;
-    let run = ax_env(&config, &hub, Some(&other), "", &["logout", "--revoke"]).await;
+    let padded = format!("  {other}\n");
+    let run = ax_env(&config, &hub, Some(&padded), "", &["logout", "--revoke"]).await;
     assert!(run.error.is_none(), "{:?}", run.error);
     assert_eq!(run.err.matches("Revoked token").count(), 2, "{}", run.err);
     assert_eq!(Config::load(&config).unwrap().owner_token, None);
@@ -572,6 +576,13 @@ async fn the_cli_manages_agents_keys_tokens_and_review() {
     .unwrap();
     let run = ax(&config, &hub, "", &["agents", "list"]).await;
     assert_eq!(run.hint.map(|h| h.contains("ax login")), Some(true));
+    // ... and status doesn't call it logged in.
+    let run = ax_ok(&config, &hub, "", &["--json", "status"]).await;
+    let status: Value = serde_json::from_str(&run.out).unwrap();
+    assert_eq!(status["owner"]["logged_in"], false);
+    assert_eq!(status["owner"]["state"], "token_refused");
+    let run = ax_ok(&config, &hub, "", &["status"]).await;
+    assert!(run.out.contains("token refused"), "{}", run.out);
 }
 
 /// Connect an MCP client to a bridge serving on an in-memory pipe.
