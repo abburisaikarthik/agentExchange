@@ -1,6 +1,6 @@
 //! The agentExchange hub server: `/v1` REST + OpenAPI and `/mcp` over
-//! `ax-core` (ADR-0010), and `/fed/v1` for peer hubs over `ax-fed`
-//! (ADR-0025).
+//! `ax-core` (ADR-0010), owner sign-in (ADR-0025), the owner web UI
+//! (ADR-0026), and `/fed/v1` for peer hubs over `ax-fed` (ADR-0027).
 //!
 //! [`app`] builds the router with its middleware, so tests drive the same
 //! stack the binary serves.
@@ -10,23 +10,22 @@ pub mod auth;
 pub mod fed;
 pub mod mcp;
 pub mod problem;
+pub mod web;
 
-use std::{sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use ax_core::{Hub, OutboundTargets};
 use ax_fed::{Federation, PullTiming, Url};
 use axum::{
     Extension, Router,
-    extract::DefaultBodyLimit,
-    http::StatusCode,
+    extract::{DefaultBodyLimit, Request},
+    http::{HeaderName, StatusCode},
     middleware,
-    response::{IntoResponse, Response},
 };
 use tower::Layer as _;
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer, trace::TraceLayer};
 
 pub use crate::auth::RateLimit;
-use crate::problem::Problem;
 
 /// Largest request body (records are small; error text is trimmed by
 /// clients).
@@ -68,10 +67,6 @@ impl Default for BulkLimits {
             min_download_rate: 128 * 1024,
         }
     }
-}
-
-async fn not_found() -> Response {
-    Problem::new(StatusCode::NOT_FOUND, "not_found", "no such endpoint").into_response()
 }
 
 /// Federation settings.
@@ -119,16 +114,30 @@ pub struct Options {
     pub bulk: BulkLimits,
     /// Federation.
     pub federation: FedOptions,
+    /// Request budget per client address on the unauthenticated sign-in
+    /// endpoints (ADR-0025).
+    pub sign_in_rate: RateLimit,
+    /// A header a trusted proxy sets to the client's address (its rightmost
+    /// value is used); the TCP peer if `None`.
+    pub client_ip_header: Option<HeaderName>,
+    /// The built web UI, if installed.
+    pub web_dir: Option<PathBuf>,
 }
 
 impl Default for Options {
-    /// Default limits; loopback hosts only.
+    /// Default limits; loopback hosts only; no web UI.
     fn default() -> Self {
         Self {
             rate: RateLimit::default(),
             allowed_hosts: ["localhost", "127.0.0.1", "::1"].map(String::from).to_vec(),
             bulk: BulkLimits::default(),
             federation: FedOptions::default(),
+            sign_in_rate: RateLimit {
+                per_minute: std::num::NonZeroU32::new(60).expect("non-zero"),
+                burst: std::num::NonZeroU32::new(20).expect("non-zero"),
+            },
+            client_ip_header: None,
+            web_dir: None,
         }
     }
 }
@@ -141,7 +150,9 @@ pub fn app(hub: Arc<Hub>) -> Router {
 /// The hub's HTTP application.
 ///
 /// # Panics
-/// If the HTTP client for peers can't be built (no TLS backend).
+/// If `options.web_dir` has no `index.html` (check it with
+/// [`web::WebUi::new`] first), or the HTTP client for peers can't be built
+/// (no TLS backend).
 pub fn app_with(hub: Arc<Hub>, options: Options) -> Router {
     let fed = Federation::new(
         Arc::clone(&hub),
@@ -153,12 +164,19 @@ pub fn app_with(hub: Arc<Hub>, options: Options) -> Router {
 }
 
 /// The hub's HTTP application over `fed` (shared with the pull worker).
+///
+/// # Panics
+/// If `options.web_dir` has no `index.html`.
 pub fn app_with_federation(hub: Arc<Hub>, fed: Arc<Federation>, options: Options) -> Router {
     let fed_state = fed::FedState::new(
         Arc::clone(&fed),
         options.federation.public_url,
         options.federation.rate,
     );
+    let ui = options
+        .web_dir
+        .as_deref()
+        .map(|dir| web::WebUi::new(dir).unwrap_or_else(|e| panic!("web UI directory: {e}")));
     let mcp = middleware::from_fn(mcp::require_agent)
         .layer(mcp::service(Arc::clone(&hub), options.allowed_hosts));
     let bulk = api::bulk_routes()
@@ -169,7 +187,12 @@ pub fn app_with_federation(hub: Arc<Hub>, fed: Arc<Federation>, options: Options
             StatusCode::SERVICE_UNAVAILABLE,
             BULK_TIMEOUT,
         ));
+    let sign_in = api::sign_in_routes().route_layer(middleware::from_fn_with_state(
+        auth::AuthLimiter::new(options.sign_in_rate),
+        auth::limit_sign_in,
+    ));
     api::routes()
+        .merge(sign_in)
         .layer(Extension(fed))
         .layer(Extension(fed_state))
         .nest_service("/mcp", mcp)
@@ -179,16 +202,18 @@ pub fn app_with_federation(hub: Arc<Hub>, fed: Arc<Federation>, options: Options
             REQUEST_TIMEOUT,
         ))
         .merge(bulk)
-        .fallback(not_found)
+        .fallback(move |req: Request| web::fallback(ui.clone(), req))
         // Authentication runs before any body is read, so an unknown token
         // can't make the hub buffer an import.
         .layer(middleware::from_fn_with_state(
             auth::AuthState::new(Arc::clone(&hub), options.rate),
             auth::authenticate,
         ))
+        .layer(Extension(auth::ClientIpSource(options.client_ip_header)))
         // Outside the limit and timeout layers, so their bare errors leave
         // as problem documents too.
         .layer(middleware::map_response(problem::normalize))
+        .layer(middleware::from_fn(web::security_headers))
         .layer(TraceLayer::new_for_http())
         .with_state(hub)
 }

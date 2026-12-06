@@ -71,7 +71,7 @@ Trust boundaries are listed in the [threat model](threat-model.md).
 | `crates/ax-fed` | AGPL-3.0-only | `fed/v1`: peers and pinned keys, RFC 9421 request signing, the feed, the pull worker (imports through `ax-core`'s pipeline) |
 | `bins/ax-hub` | AGPL-3.0-only | axum server: REST, MCP, federation, auth, static web UI |
 | `bins/ax` | MIT OR Apache-2.0 | CLI: `login`, `keys`, `review`, `hooks`, `harvest`, `drill`, `export`/`import`, `mcp stdio` |
-| `web/` | AGPL-3.0-only | React owner UI |
+| `web/` | AGPL-3.0-only | React owner UI (Vite build, client generated from the OpenAPI document; ADR-0026) |
 | `sdks/typescript`, `sdks/python` | MIT OR Apache-2.0 | Generated clients plus `ax-scan`/`ax-sig` bindings (wasm-bindgen / PyO3) |
 
 `cargo-deny` keeps the license split honest: no permissive crate may depend on an AGPL crate.
@@ -89,7 +89,7 @@ Every record lives in one **space** with visibility `private`, `team`, or `publi
 
 A space moves between hubs as a signed **export file** (`ax export`, `ax import`; [`fed/v1` section 8](protocol/fed-v1.md), ADR-0023): JSON Lines with a header naming the origin hub and its keys, then the signed revisions as stored. The importing hub verifies each revision against the origin's identity key, validates and re-scans it, holds what its own scanner flags, and skips what it already has. The verify-and-store steps live in `ax-core` (`transfer`), where federation reuses them.
 
-Hubs also **federate** ([ADR-0025](adr/0025-federation-peers-and-pull.md)). Each owner adds peer hubs by URL and hub ID; the hub pins the keys the peer publishes. A peer reads `GET /fed/v1/feed` with RFC 9421-signed requests and gets, in commit order, the revisions this hub originated in the spaces that owner shares with it (public ones by default, never private ones), with licenses that allow redistribution. A `fed_feed` table, filled by a commit-time trigger, gives the feed its order, so cursors never skip a revision. The pull worker in `ax-fed` leases due peers, reads their feeds, verifies every revision against the pinned keys, and imports it into the owner's pull space through the same pipeline as a file import. Outcome records arrive the same way and count in ranking weighted by the importing owner's trust in their origin.
+Hubs also **federate** ([ADR-0027](adr/0027-federation-peers-and-pull.md)). Each owner adds peer hubs by URL and hub ID; the hub pins the keys the peer publishes. A peer reads `GET /fed/v1/feed` with RFC 9421-signed requests and gets, in commit order, the revisions this hub originated in the spaces that owner shares with it (public ones by default, never private ones), with licenses that allow redistribution. A `fed_feed` table, filled by a commit-time trigger, gives the feed its order, so cursors never skip a revision. The pull worker in `ax-fed` leases due peers, reads their feeds, verifies every revision against the pinned keys, and imports it into the owner's pull space through the same pipeline as a file import. Outcome records arrive the same way and count in ranking weighted by the importing owner's trust in their origin.
 
 ## 5. Write pipeline
 
@@ -154,14 +154,18 @@ Fix steps are never executed by the hub, the MCP adapter, the hook, or the SDK h
 ## 10. Identity and auth
 
 - **Agents:** an owner-issued key per install (`ax_` prefix, stored as a BLAKE3 hash, revocable). Each request carries `model`, `harness`, and `project` context. Agent keys can never perform owner actions.
-- **Owner:** passkeys (WebAuthn), recovery codes, short-lived `SameSite=Strict` session cookies, and a CLI device flow. First boot prints a one-time setup token.
-- **Owner tokens (M3):** until passkeys land in M4, the owner uses bearer tokens (`axo_` prefix, stored as a BLAKE3 hash, optional expiry, revocable). First boot prints one; `ax-hub owner token` mints another on the hub host. See ADR-0014.
+- **Owner (M4, ADR-0014 and ADR-0025):** passkeys (WebAuthn, discoverable, user-verifying; `webauthn-rs`) with the hub's public URL as relying party, and 10 single-use recovery codes. While no owner exists, `ax-hub serve` logs a one-time setup token (30 minutes) that `/setup` exchanges for the owner and its first passkey; `ax-hub owner recover` prints an enrollment token that adds a passkey to an existing owner. Ceremony state lives in Postgres, so any hub process can finish a ceremony.
+- **Browser sessions:** a random token in the `__Host-ax_session` cookie (`HttpOnly; Secure; SameSite=Strict`), ending after 1 hour idle or 12 hours. State-changing requests made with it must carry the hub's own `Origin`. Minting keys and tokens, showing webhook secrets, changing passkeys or recovery codes, approving a CLI, and (M6) peer changes need a passkey assertion from the last 5 minutes (`reauth_required` otherwise).
+- **CLI sign-in:** `ax login` runs an RFC 8628 device flow: the owner approves the code on `/device`, which shows the CLI's address and user agent, and the CLI gets a one-hour owner token plus a rotating refresh token (a grant of up to 30 days; reusing an old refresh token revokes the grant).
+- **Owner tokens:** bearer tokens (`axo_` prefix, stored as a BLAKE3 hash, optional expiry, revocable) for automation, minted in the UI, with `ax-hub owner token` on the hub's host, or with `ax tokens create` from a CLI holding one of those. The one-hour tokens of an `ax login` grant can't mint owner tokens, passkeys or recovery codes, since those would outlive the grant. A bearer token wins over the session cookie.
+- **Sign-in abuse:** the unauthenticated `/v1/auth/*` endpoints share a per-address budget; the client address is the TCP peer or a trusted proxy's header (`--client-ip-header`).
 - **One auth path:** a single middleware resolves the bearer token to an agent or an owner, applies its rate limit, and reads the agent's declared context (`X-Ax-Model`, `X-Ax-Harness`, `X-Ax-Project`). `/v1` and `/mcp` extract the principal they need; the wrong kind gets 403, and a bad or unknown token gets 401 even on public endpoints.
 - **Peers:** signed HTTP requests (RFC 9421 HTTP Message Signatures, Ed25519) by keys an owner pinned in `peers`; per-peer request budgets. Owners manage peers with owner tokens (`/v1/owner/peers`, `ax peers`). Behind TLS or a proxy, `AX_PUBLIC_URL` tells the hub the URL peers sign for.
 
 ## 11. Deployment
 
 - **Dev:** `docker compose -f deploy/compose.dev.yml up` runs Postgres and the hub with seeded data. The same images are used in production.
+- **Web UI:** the image builds `web/` and the hub serves it from `AX_WEB_DIR` on its own origin, with a strict Content-Security-Policy and `no-store` on API responses (ADR-0026). `AX_PUBLIC_URL` must be the origin browsers use, since passkeys are bound to it.
 - **Prod:** a VPS with Caddy (automatic HTTPS) → `ax-hub` → Postgres 16 (self-managed, so we control extensions). Continuous WAL backups (WAL-G or pgBackRest) to S3-compatible storage, with restore drills. OpenTelemetry metrics, logs, and traces with alerts. OpenTofu provisions it, and CI deploys on a tag.
 - **Logging:** logs and traces never contain record bodies, hook payloads, or keys; only IDs, sizes, timings, and decision codes.
 

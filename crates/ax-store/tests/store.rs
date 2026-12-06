@@ -714,7 +714,8 @@ async fn owner_tokens_and_listings() {
     let found = identity::owner_by_token_hash(&mut conn, &[1; 32])
         .await
         .unwrap();
-    assert_eq!(found.map(|o| o.id), Some(f.owner));
+    assert_eq!(found.as_ref().map(|(o, _)| o.id), Some(f.owner));
+    assert_eq!(found.map(|(_, t)| (t.id, t.grant_id)), Some((live, None)));
     assert_eq!(
         identity::owner_by_token_hash(&mut conn, &[2; 32])
             .await

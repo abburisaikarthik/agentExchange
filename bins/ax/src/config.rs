@@ -1,4 +1,5 @@
-//! The CLI's saved settings: the hub URL and the owner token.
+//! The CLI's saved settings: the hub URL and the owner's credentials (an
+//! owner token, and for a device sign-in its refresh token).
 //!
 //! The file is TOML, written atomically and readable only by its owner on
 //! Unix (the user profile is private on Windows). Agent keys never go here:
@@ -45,6 +46,14 @@ pub struct Config {
     /// Owner token (`axo_…`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_token: Option<String>,
+    /// When the owner token expires (Unix seconds), for device sign-ins:
+    /// the CLI refreshes it shortly before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_token_expires: Option<u64>,
+    /// The device grant's refresh token (`axr_…`); it changes on every
+    /// refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
 }
 
 impl std::fmt::Debug for Config {
@@ -52,6 +61,11 @@ impl std::fmt::Debug for Config {
         f.debug_struct("Config")
             .field("hub", &self.hub)
             .field("owner_token", &self.owner_token.as_ref().map(|_| "<set>"))
+            .field("owner_token_expires", &self.owner_token_expires)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "<set>"),
+            )
             .finish()
     }
 }
@@ -141,10 +155,12 @@ mod tests {
         let config = Config {
             hub: Some("https://hub.example".into()),
             owner_token: Some("axo_secret".into()),
+            owner_token_expires: Some(1_800_000_000),
+            refresh_token: Some("axr_secret".into()),
         };
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), config);
-        assert!(!format!("{config:?}").contains("axo_secret"));
+        assert!(!format!("{config:?}").contains("_secret"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -173,8 +189,8 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
         Config {
-            hub: None,
             owner_token: Some("axo_secret".into()),
+            ..Config::default()
         }
         .save(&path)
         .unwrap();

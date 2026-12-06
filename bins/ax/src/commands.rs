@@ -3,13 +3,14 @@
 use std::{
     io::{BufRead, Read as _, Write},
     path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use ax_api::{
-    AgentView, CreateAgent, CreatePeer, CreateSpace, CreateWebhook, DeliveryState, DeliveryView,
-    ExportHeader, ImportSummary, KeyView, MAX_IMPORT_BYTES, MAX_IMPORT_LINE, PeerView, PullSummary,
-    RequestContext, Review, ReviewRequest, UpdatePeer, UpdateWebhook, WebhookView,
-    WebhookWithSecret, webhook::event,
+    AgentView, CreateAgent, CreateOwnerToken, CreatePeer, CreateSpace, CreateWebhook,
+    DeliveryState, DeliveryView, DeviceRequest, DeviceTokens, ExportHeader, ImportSummary, KeyView,
+    MAX_IMPORT_BYTES, MAX_IMPORT_LINE, PeerView, PullSummary, RequestContext, Review,
+    ReviewRequest, UpdatePeer, UpdateWebhook, WebhookView, WebhookWithSecret, webhook::event,
 };
 use ax_client::Client;
 use ax_schema::RecordId;
@@ -54,6 +55,9 @@ struct Ctx {
     /// The hub the saved token belongs to, when it isn't the hub in effect
     /// (so the saved token isn't used).
     saved_for_other_hub: Option<String>,
+    /// `owner_token` is the saved one (it fits the hub, and no variable
+    /// overrides it).
+    uses_saved: bool,
     agent_key: Option<String>,
     json: bool,
 }
@@ -71,12 +75,12 @@ impl Ctx {
             return Err(match &self.saved_for_other_hub {
                 Some(saved) => format!(
                     "not logged in to {hub}: the saved owner token is for {saved}; run \
-                     `ax login --with-token --hub {hub}` or set AX_OWNER_TOKEN"
+                     `ax login --hub {hub}` or set AX_OWNER_TOKEN"
                 )
                 .into(),
-                None => "not logged in: run `ax login --with-token` or set AX_OWNER_TOKEN \
-                         to an owner token"
-                    .into(),
+                None => {
+                    "not logged in: run `ax login` or set AX_OWNER_TOKEN to an owner token".into()
+                }
             });
         };
         Ok(Client::new(hub)?.with_token(token)?)
@@ -118,17 +122,25 @@ pub async fn run_with_env(
         .zip(config.hub.as_deref())
         .is_some_and(|(hub, saved)| same_hub(hub, saved));
     let saved_for_other_hub = (saved_token.is_some() && !saved_fits).then(|| saved_hub.to_owned());
+    let uses_saved = !owner_token_from_env && saved_fits && saved_token.is_some();
     let owner_token = env_owner_token.or_else(|| saved_token.filter(|_| saved_fits));
-    let ctx = Ctx {
+    let mut ctx = Ctx {
         hub,
         config_path,
         config,
         owner_token,
         owner_token_from_env,
         saved_for_other_hub,
+        uses_saved,
         agent_key: env(AGENT_KEY_ENV),
         json: cli.json,
     };
+    if !matches!(
+        cli.command,
+        Command::Login(_) | Command::Logout { .. } | Command::Mcp { .. }
+    ) {
+        refresh_if_due(&mut ctx, io).await?;
+    }
     match cli.command {
         Command::Login(login) => self::login(ctx, &login, io).await,
         Command::Logout { revoke } => logout(ctx, revoke, io).await,
@@ -155,15 +167,10 @@ fn print_json(out: &mut dyn Write, value: &impl Serialize) -> Result<(), BoxErro
 }
 
 async fn login(mut ctx: Ctx, args: &Login, io: &mut Io<'_>) -> Result<(), BoxError> {
-    if !args.with_token {
-        return Err(
-            "pass --with-token and an owner token on standard input, e.g. \
-                    `ax-hub owner token | ax login --with-token --hub https://…` \
-                    (browser sign-in arrives with the web UI)"
-                .into(),
-        );
-    }
     let hub = ctx.hub()?.to_owned();
+    if !args.with_token {
+        return device_login(ctx, args, &hub, io).await;
+    }
     let mut line = String::new();
     io.stdin.read_line(&mut line)?;
     let token = line.trim();
@@ -175,10 +182,13 @@ async fn login(mut ctx: Ctx, args: &Login, io: &mut Io<'_>) -> Result<(), BoxErr
         );
     }
     let client = Client::new(&hub)?.with_token(token)?;
-    client.owner_tokens().await?;
+    client.whoami().await?;
     let known = client.well_known().await?;
     ctx.config.hub = Some(hub.clone());
     ctx.config.owner_token = Some(token.to_owned());
+    // A pasted token is not a device sign-in: nothing to refresh.
+    ctx.config.owner_token_expires = None;
+    ctx.config.refresh_token = None;
     ctx.config.save(&ctx.config_path)?;
     if ctx.json {
         return print_json(io.out, &json!({ "hub": hub, "hub_id": known.hub_id }));
@@ -189,6 +199,160 @@ async fn login(mut ctx: Ctx, args: &Login, io: &mut Io<'_>) -> Result<(), BoxErr
         clean(&known.hub_id),
         ctx.config_path.display()
     )?;
+    Ok(())
+}
+
+/// What the hub's approval page calls this CLI by default.
+fn default_label() -> String {
+    format!("ax CLI ({})", std::env::consts::OS)
+}
+
+/// Seconds since the Unix epoch.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Save a device grant's tokens for `hub`.
+fn save_device_tokens(ctx: &mut Ctx, hub: &str, tokens: &DeviceTokens) -> Result<(), BoxError> {
+    ctx.config.hub = Some(hub.to_owned());
+    ctx.config.owner_token = Some(tokens.access_token.clone());
+    ctx.config.owner_token_expires = Some(unix_now() + u64::from(tokens.expires_in));
+    ctx.config.refresh_token = Some(tokens.refresh_token.clone());
+    ctx.config.save(&ctx.config_path)?;
+    Ok(())
+}
+
+/// `ax login`: the device flow (ADR-0025). The owner approves the code in
+/// the hub's web UI; the CLI polls for a short-lived owner token and a
+/// refresh token.
+async fn device_login(
+    mut ctx: Ctx,
+    args: &Login,
+    hub: &str,
+    io: &mut Io<'_>,
+) -> Result<(), BoxError> {
+    // No token: a stale saved one would be refused before the hub reads
+    // the request.
+    let client = Client::new(hub)?;
+    let label = args
+        .label
+        .as_deref()
+        .and_then(non_empty)
+        .unwrap_or_else(default_label);
+    let auth = client
+        .device_start(&DeviceRequest { label: Some(label) })
+        .await?;
+    writeln!(
+        io.err,
+        "To sign in, open this page in a browser signed in to the hub and approve the code \
+         {}:\n\n    {}\n\nCheck that the page shows the same code. Waiting…",
+        clean(&auth.user_code),
+        clean(&auth.verification_uri_complete),
+    )?;
+    io.err.flush()?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(auth.expires_in.into());
+    let mut interval = Duration::from_secs(auth.interval.max(1).into());
+    let tokens = loop {
+        tokio::time::sleep(interval).await;
+        match client.device_token(&auth.device_code).await {
+            Ok(tokens) => break tokens,
+            Err(e) => match e.code() {
+                Some("authorization_pending") => {}
+                Some("slow_down") => interval += Duration::from_secs(5),
+                Some("access_denied") => {
+                    return Err("the sign-in was denied on the hub".into());
+                }
+                Some("expired_token") => {
+                    return Err(
+                        "the code expired before it was approved; run `ax login` again".into(),
+                    );
+                }
+                _ => return Err(e.into()),
+            },
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("the code expired before it was approved; run `ax login` again".into());
+        }
+    };
+    save_device_tokens(&mut ctx, hub, &tokens)?;
+    let known = client.well_known().await?;
+    if ctx.json {
+        return print_json(
+            io.out,
+            &json!({
+                "hub": hub,
+                "hub_id": known.hub_id,
+                "grant_id": tokens.grant_id,
+                "grant_expires_at": tokens.grant_expires_at,
+            }),
+        );
+    }
+    writeln!(
+        io.err,
+        "Logged in to {hub} (hub {}) until {}. Saved to {}.",
+        clean(&known.hub_id),
+        clean(&tokens.grant_expires_at),
+        ctx.config_path.display()
+    )?;
+    Ok(())
+}
+
+/// Renew the saved device sign-in's owner token when it expires within a
+/// minute. A refresh another `ax` process won by a hair is picked up from
+/// the config file; any other failure leaves the token as it is, so the
+/// command reports it (or `status` explains it).
+async fn refresh_if_due(ctx: &mut Ctx, io: &mut Io<'_>) -> Result<(), BoxError> {
+    if !ctx.uses_saved {
+        return Ok(());
+    }
+    let (Some(refresh), Some(expires)) = (
+        ctx.config.refresh_token.clone(),
+        ctx.config.owner_token_expires,
+    ) else {
+        return Ok(());
+    };
+    if expires > unix_now() + 60 {
+        return Ok(());
+    }
+    let hub = ctx.hub()?.to_owned();
+    match Client::new(&hub)?.refresh(&refresh).await {
+        Ok(tokens) => {
+            save_device_tokens(ctx, &hub, &tokens)?;
+            ctx.owner_token = Some(tokens.access_token);
+        }
+        Err(e) if e.code() == Some("refresh_raced") => {
+            // Another process refreshed first; its tokens land in the
+            // config file once it saves them.
+            for _ in 0..20 {
+                let fresh = crate::config::Config::load(&ctx.config_path)?;
+                if fresh.refresh_token.is_some() && fresh.refresh_token != Some(refresh.clone()) {
+                    ctx.owner_token.clone_from(&fresh.owner_token);
+                    ctx.config = fresh;
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            writeln!(
+                io.err,
+                "warning: another ax process renewed the sign-in but its tokens were not saved"
+            )?;
+        }
+        Err(e) if e.code() == Some("invalid_grant") => {
+            writeln!(
+                io.err,
+                "warning: the sign-in has ended (it expired or was revoked); run `ax login`"
+            )?;
+        }
+        Err(e) => {
+            writeln!(
+                io.err,
+                "warning: could not renew the sign-in: {}",
+                clean(&e.to_string())
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -212,21 +376,33 @@ fn current_token<'a>(tokens: &'a [KeyView], token: Option<&str>) -> Option<&'a K
     tokens.iter().find(|t| token.starts_with(&t.prefix))
 }
 
-/// Revoke this owner token on the hub; returns its display prefix.
+/// Revoke this owner token on the hub; returns its display prefix. A
+/// device sign-in's token ends its whole grant.
 async fn revoke_owner_token(hub: &str, token: &str) -> Result<String, BoxError> {
     let client = Client::new(hub)?.with_token(token)?;
-    let tokens = client.owner_tokens().await?;
-    let current = current_token(&tokens, Some(token))
+    let me = client.whoami().await?;
+    let id = me
+        .token_id
         .ok_or("the hub does not list this token; not revoked, still logged in")?;
-    client.revoke_owner_token(current.id).await?;
-    Ok(current.prefix.clone())
+    client.revoke_owner_token(id).await?;
+    Ok(me
+        .prefix
+        .unwrap_or_else(|| ax_crypto::display_prefix(token)))
 }
 
-/// Forget the saved token. With `--revoke`, first end every token this
-/// touches on the hub: the one in use (`AX_OWNER_TOKEN` overrides the saved
-/// one) and the saved one.
+/// End the saved device sign-in by its refresh token; returns the access
+/// token's display prefix.
+async fn revoke_device_sign_in(hub: &str, token: &str, refresh: &str) -> Result<String, BoxError> {
+    Client::new(hub)?.revoke_refresh(refresh).await?;
+    Ok(ax_crypto::display_prefix(token))
+}
+
+/// Forget the saved credentials. With `--revoke`, first end every one this
+/// touches on the hub: the token in use (`AX_OWNER_TOKEN` overrides the
+/// saved one) and the saved sign-in.
 async fn logout(mut ctx: Ctx, revoke: bool, io: &mut Io<'_>) -> Result<(), BoxError> {
     let saved = ctx.config.owner_token.as_deref().and_then(non_empty);
+    let saved_refresh = ctx.config.refresh_token.as_deref().and_then(non_empty);
     let from_env = ctx.owner_token_from_env;
     let env_token = ctx.owner_token.clone().filter(|_| from_env);
     if env_token.is_none() && saved.is_none() {
@@ -243,9 +419,9 @@ async fn logout(mut ctx: Ctx, revoke: bool, io: &mut Io<'_>) -> Result<(), BoxEr
     if revoke {
         // The token in use is ended on the hub in effect; the saved one on
         // the hub it was saved for.
-        let mut targets = Vec::new();
+        let mut targets: Vec<(String, String, Option<String>)> = Vec::new();
         if let Some(token) = env_token {
-            targets.push((ctx.hub()?.to_owned(), token));
+            targets.push((ctx.hub()?.to_owned(), token, None));
         }
         if let Some(token) = saved.clone() {
             let hub = ctx
@@ -253,15 +429,20 @@ async fn logout(mut ctx: Ctx, revoke: bool, io: &mut Io<'_>) -> Result<(), BoxEr
                 .hub
                 .clone()
                 .ok_or("the saved token has no hub; not revoked, still logged in")?;
-            if !targets
-                .iter()
-                .any(|(h, t)| *t == token && same_hub(h, &hub))
+            if let Some(same) = targets
+                .iter_mut()
+                .find(|(h, t, _)| *t == token && same_hub(h, &hub))
             {
-                targets.push((hub, token));
+                same.2.clone_from(&saved_refresh);
+            } else {
+                targets.push((hub, token, saved_refresh.clone()));
             }
         }
-        for (hub, token) in &targets {
-            let prefix = revoke_owner_token(hub, token).await?;
+        for (hub, token, refresh) in &targets {
+            let prefix = match refresh {
+                Some(refresh) => revoke_device_sign_in(hub, token, refresh).await?,
+                None => revoke_owner_token(hub, token).await?,
+            };
             if !ctx.json {
                 writeln!(io.err, "Revoked token {} on {hub}.", clean(&prefix))?;
             }
@@ -270,6 +451,8 @@ async fn logout(mut ctx: Ctx, revoke: bool, io: &mut Io<'_>) -> Result<(), BoxEr
     }
     if saved.is_some() {
         ctx.config.owner_token = None;
+        ctx.config.owner_token_expires = None;
+        ctx.config.refresh_token = None;
         ctx.config.save(&ctx.config_path)?;
     }
     if ctx.json {
@@ -311,16 +494,15 @@ async fn status(ctx: &Ctx, io: &mut Io<'_>) -> Result<(), BoxError> {
             "state": "not_logged_in",
             "detail": e.to_string(),
         }),
-        Ok(owner) => match owner.owner_tokens().await {
-            Ok(tokens) => {
-                let current = current_token(&tokens, ctx.owner_token.as_deref());
-                json!({
-                    "logged_in": true,
-                    "state": "logged_in",
-                    "token": current.map(|t| &t.prefix),
-                    "expires_at": current.and_then(|t| t.expires_at.as_ref()),
-                })
-            }
+        Ok(owner) => match owner.whoami().await {
+            Ok(me) => json!({
+                "logged_in": true,
+                "state": "logged_in",
+                "via": me.via,
+                "token": me.prefix,
+                "expires_at": me.expires_at,
+                "grant_id": me.grant_id,
+            }),
             Err(e) => {
                 let refused = matches!(e.code(), Some("unauthorized" | "forbidden"));
                 json!({
@@ -353,13 +535,18 @@ async fn status(ctx: &Ctx, io: &mut Io<'_>) -> Result<(), BoxError> {
     let owner_line = if owner["state"] == "not_logged_in" {
         clean(owner["detail"].as_str().unwrap_or("not logged in")).into_owned()
     } else if owner["state"] == "token_refused" {
-        format!("token refused: {error} (ax login --with-token)")
+        format!("token refused: {error} (run `ax login`)")
     } else if owner["state"] == "unverified" {
         format!("could not check the token: {error}")
     } else {
         let expiry = owner["expires_at"].as_str().unwrap_or("never");
+        let how = if owner["via"] == "device" {
+            ", renewed by `ax login`'s sign-in"
+        } else {
+            ""
+        };
         format!(
-            "logged in with {}… (expires {})",
+            "logged in with {}… (expires {}{how})",
             clean(owner["token"].as_str().unwrap_or("a token")),
             clean(expiry)
         )
@@ -543,12 +730,59 @@ async fn tokens(ctx: &Ctx, command: TokensCommand, io: &mut Io<'_>) -> Result<()
             }
             table.write(io.out)?;
         }
+        TokensCommand::Create { label, hours } => {
+            let issued = client
+                .create_owner_token(&CreateOwnerToken { label, hours })
+                .await?;
+            if ctx.json {
+                return print_json(io.out, &issued);
+            }
+            writeln!(io.out, "{}", clean(&issued.secret))?;
+            writeln!(
+                io.err,
+                "Created owner token {} (id {}). It is shown once: store it now.",
+                clean(&issued.prefix),
+                issued.id
+            )?;
+        }
         TokensCommand::Revoke { token } => {
             client.revoke_owner_token(token).await?;
             if ctx.json {
                 return print_json(io.out, &json!({ "revoked": token }));
             }
             writeln!(io.err, "Revoked token {token}.")?;
+        }
+        TokensCommand::Logins => {
+            let grants = client.grants().await?;
+            if ctx.json {
+                return print_json(io.out, &grants);
+            }
+            let mut table = Table::new(&[
+                "ID",
+                "LABEL",
+                "ADDRESS",
+                "SIGNED IN",
+                "LAST RENEWED",
+                "ENDS",
+            ]);
+            for g in &grants {
+                table.row([
+                    g.id.to_string(),
+                    g.label.clone(),
+                    g.client_ip.clone().unwrap_or_default(),
+                    g.created_at.clone(),
+                    g.refreshed_at.clone().unwrap_or_else(|| "never".into()),
+                    g.expires_at.clone(),
+                ]);
+            }
+            table.write(io.out)?;
+        }
+        TokensCommand::EndLogin { login } => {
+            client.revoke_grant(login).await?;
+            if ctx.json {
+                return print_json(io.out, &json!({ "revoked": login }));
+            }
+            writeln!(io.err, "Ended sign-in {login}.")?;
         }
     }
     Ok(())
@@ -1400,7 +1634,7 @@ async fn mcp_stdio(ctx: &Ctx, args: Stdio) -> Result<(), BoxError> {
 pub fn hint(err: &BoxError) -> Option<&'static str> {
     let code = err.downcast_ref::<ax_client::Error>()?.code()?;
     match code {
-        "unauthorized" => Some("the token was refused: log in again with `ax login --with-token`"),
+        "unauthorized" => Some("the token was refused: log in again with `ax login`"),
         "forbidden" => Some(
             "this needs the other kind of credential: owner commands take an owner token (axo_…), \
              agents an agent key (ax_…)",

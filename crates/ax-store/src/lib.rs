@@ -11,6 +11,7 @@ pub mod federation;
 pub mod identity;
 pub mod kinds;
 pub mod outbox;
+pub mod owner_auth;
 pub mod quarantine;
 pub mod records;
 pub mod search;

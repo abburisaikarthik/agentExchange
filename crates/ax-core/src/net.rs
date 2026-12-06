@@ -1,4 +1,4 @@
-//! The outbound address guard (ADR-0024, ADR-0025): webhooks and peer
+//! The outbound address guard (ADR-0024, ADR-0027): webhooks and peer
 //! hubs are URLs someone else chose, so every request the hub makes to one
 //! goes only to public unicast addresses.
 //!

@@ -54,6 +54,36 @@ pub mod audit {
     pub const WEBHOOK_TESTED: &str = "webhook.tested";
     /// An owner queued a failed delivery again.
     pub const WEBHOOK_DELIVERY_RETRIED: &str = "webhook.delivery_retried";
+    /// The hub logged a first-boot setup token.
+    pub const SETUP_TOKEN_ISSUED: &str = "owner.setup_token_issued";
+    /// The hub operator issued a recovery enrollment token.
+    pub const RECOVERY_ENROLLMENT_ISSUED: &str = "owner.recovery_enrollment_issued";
+    /// First-boot setup created the owner.
+    pub const OWNER_CREATED: &str = "owner.created";
+    /// Recovery enrollment registered a passkey for an existing owner.
+    pub const OWNER_RECOVERED: &str = "owner.recovered";
+    /// A passkey was registered.
+    pub const PASSKEY_REGISTERED: &str = "passkey.registered";
+    /// A passkey was removed.
+    pub const PASSKEY_REMOVED: &str = "passkey.removed";
+    /// A browser signed in.
+    pub const SIGNED_IN: &str = "session.signed_in";
+    /// A browser signed out.
+    pub const SIGNED_OUT: &str = "session.signed_out";
+    /// An owner ended a browser session.
+    pub const SESSION_REVOKED: &str = "session.revoked";
+    /// A session re-authenticated with a passkey.
+    pub const REAUTHENTICATED: &str = "session.reauthenticated";
+    /// An owner generated new recovery codes.
+    pub const RECOVERY_CODES_REGENERATED: &str = "recovery_codes.regenerated";
+    /// An owner approved a device code.
+    pub const DEVICE_APPROVED: &str = "device.approved";
+    /// An owner denied a device code.
+    pub const DEVICE_DENIED: &str = "device.denied";
+    /// A device grant was revoked.
+    pub const GRANT_REVOKED: &str = "grant.revoked";
+    /// A replaced refresh token was used again: the grant was revoked.
+    pub const GRANT_REUSE_DETECTED: &str = "grant.reuse_detected";
     /// An owner added a peer hub and pinned its keys.
     pub const PEER_ADDED: &str = "peer.added";
     /// An owner changed a peer.

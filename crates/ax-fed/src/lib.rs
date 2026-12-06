@@ -1,4 +1,4 @@
-//! Federation protocol `fed/v1` (ADR-0018, ADR-0025): peers, the feed,
+//! Federation protocol `fed/v1` (ADR-0018, ADR-0027): peers, the feed,
 //! signed requests between hubs, and pulling.
 //!
 //! - **Peers** are per owner. Adding one pins the keys its
@@ -573,8 +573,11 @@ impl Federation {
     /// [`CoreError::BadRequest`] for a refused URL, a bad setting, or a
     /// hub there that isn't `hub_id`; [`CoreError::NotFound`] for an
     /// unknown space; [`CoreError::Conflict`] if the owner already peers
-    /// with the hub or has [`MAX_PEERS`] peers.
+    /// with the hub or has [`MAX_PEERS`] peers; `reauth_required` for a
+    /// browser session whose passkey check is stale.
     pub async fn create_peer(&self, owner: &OwnerCaller, req: CreatePeer) -> Result<PeerView> {
+        // From a browser, peer changes need a recent passkey check (ADR-0025).
+        owner.require_fresh()?;
         let hub: HubId = req
             .hub_id
             .trim()
@@ -668,6 +671,8 @@ impl Federation {
         id: Uuid,
         req: UpdatePeer,
     ) -> Result<PeerView> {
+        // From a browser, peer changes need a recent passkey check (ADR-0025).
+        owner.require_fresh()?;
         if let Some(d) = &req.description {
             check_description(d)?;
         }
@@ -760,6 +765,8 @@ impl Federation {
     /// # Errors
     /// [`CoreError::NotFound`] for an unknown peer.
     pub async fn delete_peer(&self, owner: &OwnerCaller, id: Uuid) -> Result<()> {
+        // From a browser, peer changes need a recent passkey check (ADR-0025).
+        owner.require_fresh()?;
         let mut tx = self.hub.store().begin().await?;
         let p = federation::get(&mut tx, owner.owner.id, id).await?;
         federation::delete(&mut tx, owner.owner.id, id).await?;
@@ -784,6 +791,8 @@ impl Federation {
     /// [`CoreError::BadRequest`] if the document can't be read or names
     /// another hub; [`CoreError::NotFound`] for an unknown peer.
     pub async fn refresh_keys(&self, owner: &OwnerCaller, id: Uuid) -> Result<PeerView> {
+        // From a browser, peer changes need a recent passkey check (ADR-0025).
+        owner.require_fresh()?;
         let p = {
             let mut conn = self.hub.store().acquire().await?;
             federation::get(&mut conn, owner.owner.id, id).await?

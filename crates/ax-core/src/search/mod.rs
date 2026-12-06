@@ -66,7 +66,7 @@ pub struct SearchTuning {
     /// per model; 0.90 is granite's, from the eval's hook table).
     pub hook_similarity: f32,
     /// Minimum `worked` reports for a non-exact hook pointer, weighted
-    /// (a report imported from a peer counts its trust, ADR-0025).
+    /// (a report imported from a peer counts its trust, ADR-0027).
     pub hook_min_worked: i64,
 }
 
@@ -126,7 +126,7 @@ fn evidence_score(worked: i64, failed: i64, partial: i64) -> f64 {
 }
 
 /// [`evidence_score`] over weighted counts: reports from other hubs count
-/// by the importing owner's trust in them (ADR-0025).
+/// by the importing owner's trust in them (ADR-0027).
 fn weighted_score(worked: f64, failed: f64, partial: f64) -> f64 {
     wilson_lower(worked + 0.5 * partial, worked + failed + partial)
 }

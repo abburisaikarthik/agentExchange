@@ -1,9 +1,15 @@
 //! The agentExchange hub server.
 //!
 //! - `ax-hub serve`: run the hub (migrations, bootstrap, the embedding,
-//!   webhook, and federation workers, `/v1`, and `/fed/v1`).
-//! - `ax-hub owner token`: mint an owner token on the hub host, for the
-//!   CLI or for recovery.
+//!   webhook, and federation workers, `/v1`, `/fed/v1`, and the web UI).
+//!   While no owner exists it logs a one-time setup token for `/setup`.
+//! - `ax-hub owner token`: mint an owner token on the hub host, for
+//!   automation or recovery.
+//! - `ax-hub owner recover`: a one-time token to register a new passkey
+//!   for the owner at `/setup`, when every passkey and recovery code is
+//!   lost (or on a hub set up before passkeys).
+//! - `ax-hub openapi`: print the OpenAPI document (for the web UI's
+//!   generated client).
 
 use std::{
     io::{IsTerminal as _, Write as _},
@@ -43,6 +49,8 @@ enum Command {
         #[command(subcommand)]
         command: OwnerCommand,
     },
+    /// Print the `/v1` OpenAPI document.
+    Openapi,
 }
 
 #[derive(Debug, Subcommand)]
@@ -58,6 +66,17 @@ enum OwnerCommand {
         /// Lifetime in hours; no expiry if omitted.
         #[arg(long)]
         hours: Option<u32>,
+    },
+    /// Print a one-time enrollment link (30 minutes) that registers a new
+    /// passkey for the owner and replaces the recovery codes. Signs out
+    /// every browser. For an owner who lost every passkey and recovery
+    /// code, or a hub set up before passkeys.
+    Recover {
+        #[command(flatten)]
+        common: Common,
+        /// The hub's public URL, for the printed link.
+        #[arg(long, env = "AX_PUBLIC_URL")]
+        public_url: Option<String>,
     },
 }
 
@@ -85,9 +104,23 @@ struct Serve {
     /// Model cache directory (defaults to the per-user cache).
     #[arg(long, env = "AX_MODEL_CACHE")]
     model_cache: Option<PathBuf>,
-    /// Display name of the owner created on first boot.
-    #[arg(long, env = "AX_OWNER_NAME", default_value = "owner")]
-    owner_name: String,
+    /// The URL browsers and peer hubs reach the hub at (an origin, no
+    /// path): its host is the passkey relying-party ID, state-changing
+    /// browser requests must come from it, and peers sign their requests to
+    /// it. Defaults to `http://localhost:<port of --bind>` for browsers;
+    /// without it, peers must reach the hub at `http://<Host>`. Set it
+    /// behind TLS or a proxy.
+    #[arg(long, env = "AX_PUBLIC_URL")]
+    public_url: Option<String>,
+    /// The built web UI (`web/dist`). Without it the hub serves the API
+    /// only.
+    #[arg(long, env = "AX_WEB_DIR")]
+    web_dir: Option<PathBuf>,
+    /// A header that a trusted reverse proxy sets to the client's address
+    /// (e.g. `X-Forwarded-For`; its rightmost value is used). Without it
+    /// the TCP peer is the client. Set it only behind such a proxy.
+    #[arg(long, env = "AX_CLIENT_IP_HEADER")]
+    client_ip_header: Option<axum::http::HeaderName>,
     /// Sustained requests per minute per agent key or owner token.
     #[arg(long, env = "AX_RATE_PER_MINUTE", default_value = "600")]
     rate_per_minute: NonZeroU32,
@@ -116,11 +149,6 @@ struct Serve {
     /// development and tests only. Other private addresses stay refused.
     #[arg(long, env = "AX_WEBHOOK_ALLOW_LOOPBACK", action = ArgAction::SetTrue, value_parser = BoolishValueParser::new())]
     webhook_allow_loopback: bool,
-    /// The hub's public base URL (like `https://hub.example`), which peer
-    /// hubs sign their requests to. Set it when the hub is behind TLS or a
-    /// proxy; without it, peers must reach the hub at `http://<Host>`.
-    #[arg(long, env = "AX_PUBLIC_URL")]
-    public_url: Option<Url>,
     /// Let peer URLs use plain http:// and loopback addresses, for
     /// development and tests only. Other private addresses stay refused.
     #[arg(long, env = "AX_PEER_ALLOW_LOOPBACK", action = ArgAction::SetTrue, value_parser = BoolishValueParser::new())]
@@ -159,6 +187,14 @@ async fn main() -> Result<(), BoxError> {
                     hours,
                 },
         } => owner_token(common, &label, hours).await,
+        Command::Owner {
+            command: OwnerCommand::Recover { common, public_url },
+        } => owner_recover(common, public_url.as_deref()).await,
+        Command::Openapi => {
+            let doc = <ax_hub::api::ApiDoc as utoipa::OpenApi>::openapi();
+            println!("{}", doc.to_pretty_json()?);
+            Ok(())
+        }
     }
 }
 
@@ -229,7 +265,45 @@ async fn load_embedder(name: &str, cache: Option<PathBuf>) -> Result<Arc<dyn Emb
     Ok(Arc::new(embedder))
 }
 
+/// Federation settings from the command line (ADR-0027).
+fn federation_options(args: &Serve) -> Result<ax_hub::FedOptions, BoxError> {
+    // Peers sign their requests to the public URL; without one, to
+    // `http://<Host>`.
+    let public_url = args
+        .public_url
+        .as_deref()
+        .map(Url::parse)
+        .transpose()
+        .map_err(|e| format!("--public-url: {e}"))?;
+    let targets = if args.peer_allow_loopback {
+        tracing::warn!("peers may use http:// and loopback addresses: for development only");
+        OutboundTargets::AllowLoopback
+    } else {
+        OutboundTargets::Public
+    };
+    Ok(ax_hub::FedOptions {
+        public_url,
+        rate: ax_hub::RateLimit {
+            per_minute: args.peer_rate_per_minute,
+            burst: args.peer_rate_burst,
+        },
+        targets,
+        timing: PullTiming {
+            interval: Duration::from_secs(args.pull_interval.max(1)),
+            ..PullTiming::default()
+        },
+    })
+}
+
 async fn serve(args: Serve) -> Result<(), BoxError> {
+    let public_url = args
+        .public_url
+        .clone()
+        .unwrap_or_else(|| format!("http://localhost:{}", args.bind.port()));
+    if let Some(dir) = &args.web_dir {
+        ax_hub::web::WebUi::new(dir)?;
+    }
+    let federation = federation_options(&args)?;
     let (store, key) = open(&args.common).await?;
     let embedder = load_embedder(&args.embedder, args.model_cache).await?;
     let webhook_key = load_or_create_secret(&args.webhook_key_file, "the webhook key")?;
@@ -239,38 +313,24 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
     } else {
         WebhookTargets::Public
     };
-    if let Some(u) = &args.public_url
-        && (!matches!(u.scheme(), "http" | "https") || u.host().is_none())
-    {
-        return Err(format!("--public-url {u}: give an http(s) base URL").into());
-    }
-    let peer_targets = if args.peer_allow_loopback {
-        tracing::warn!("peers may use http:// and loopback addresses: for development only");
-        OutboundTargets::AllowLoopback
-    } else {
-        OutboundTargets::Public
-    };
-    let timing = PullTiming {
-        interval: Duration::from_secs(args.pull_interval.max(1)),
-        ..PullTiming::default()
-    };
     let mut hub = Hub::new(store, key)
         .with_embedder(embedder)
         .with_webhook_key(*webhook_key)
-        .with_webhook_targets(targets);
+        .with_webhook_targets(targets)
+        .with_public_url(&public_url)?;
     hub.bootstrap().await?;
-    let (owner, created) = hub.ensure_owner(&args.owner_name).await?;
-    if created {
-        let token = hub.issue_owner_token(owner.id, "first-boot", None).await?;
-        // Shown once, like the setup token of ADR-0014. Revoke it once the
-        // owner has minted their own.
-        eprintln!(
-            "\nFirst boot: created owner {:?}.\nOwner token (shown once, store it now):\n\n    {}\n",
-            owner.display_name, token.secret
+    if let Some(token) = hub.issue_setup_token().await? {
+        // ADR-0025: only in the server's logs, single use, 30 minutes, and
+        // only while no owner exists. Restart the hub for a new one.
+        tracing::warn!(
+            setup_url = %hub.auth_settings().page("/setup"),
+            setup_token = %token.as_str(),
+            "no owner yet: open the setup page and enter this one-time setup token \
+             (valid 30 minutes; restart the hub for a new one)"
         );
     }
     let hub = Arc::new(hub);
-    tracing::info!(hub_id = %hub.hub_id(), "hub ready");
+    tracing::info!(hub_id = %hub.hub_id(), public_url = %public_url, "hub ready");
 
     let shutdown = CancellationToken::new();
     let indexer = {
@@ -283,7 +343,11 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
         let stop = shutdown.clone();
         tokio::spawn(async move { hub.run_webhooks(stop.cancelled()).await })
     };
-    let fed = Arc::new(Federation::new(Arc::clone(&hub), peer_targets, timing)?);
+    let fed = Arc::new(Federation::new(
+        Arc::clone(&hub),
+        federation.targets,
+        federation.timing,
+    )?);
     let puller = {
         let fed = Arc::clone(&fed);
         let stop = shutdown.clone();
@@ -299,17 +363,14 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
         },
         allowed_hosts: args.allowed_hosts,
         bulk: ax_hub::BulkLimits::default(),
-        federation: ax_hub::FedOptions {
-            public_url: args.public_url,
-            rate: ax_hub::RateLimit {
-                per_minute: args.peer_rate_per_minute,
-                burst: args.peer_rate_burst,
-            },
-            targets: peer_targets,
-            timing,
-        },
+        client_ip_header: args.client_ip_header,
+        web_dir: args.web_dir,
+        federation,
+        ..ax_hub::Options::default()
     };
-    axum::serve(listener, ax_hub::app_with_federation(hub, fed, options))
+    let app = ax_hub::app_with_federation(hub, fed, options)
+        .into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             wait_for_signal().await;
             stop.cancel();
@@ -342,6 +403,24 @@ async fn wait_for_signal() {
     tracing::info!("shutting down");
 }
 
+async fn owner_recover(common: Common, public_url: Option<&str>) -> Result<(), BoxError> {
+    let (store, key) = open(&common).await?;
+    let mut hub = Hub::new(store, key);
+    if let Some(url) = public_url {
+        hub = hub.with_public_url(url)?;
+    }
+    let (owner, _) = hub.ensure_owner("owner").await?;
+    let token = hub.issue_recovery_enrollment(owner.id).await?;
+    eprintln!(
+        "Open {} and enter this one-time token (valid 30 minutes). It registers a new \
+         passkey, replaces the recovery codes, and signs out every browser.",
+        hub.auth_settings().page("/setup")
+    );
+    // The token alone on stdout.
+    println!("{}", token.as_str());
+    Ok(())
+}
+
 async fn owner_token(common: Common, label: &str, hours: Option<u32>) -> Result<(), BoxError> {
     let (store, key) = open(&common).await?;
     let hub = Hub::new(store, key);
@@ -368,7 +447,7 @@ mod tests {
         .command
         {
             Command::Serve(s) => s,
-            Command::Owner { .. } => unreachable!(),
+            Command::Owner { .. } | Command::Openapi => unreachable!(),
         };
         assert!(!serve(&[]).peer_allow_loopback);
         let s = serve(&["--peer-allow-loopback", "--webhook-allow-loopback"]);

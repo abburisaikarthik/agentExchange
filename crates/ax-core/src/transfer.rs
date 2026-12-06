@@ -513,7 +513,7 @@ impl TrustedKeys {
         }
     }
 
-    /// A peer's keys as the owner pinned them (ADR-0025): every pinned key,
+    /// A peer's keys as the owner pinned them (ADR-0027): every pinned key,
     /// rotated ones included, within its validity window. Revisions from a
     /// pinned peer verify against these, whether they arrive over `/fed/v1`
     /// or in an export file.

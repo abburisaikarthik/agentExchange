@@ -499,7 +499,7 @@ impl Hub {
         } else {
             // An outcome record from another hub (federation or an export
             // file): one report per agent of that hub, the latest winning,
-            // weighted by the importing owner's trust in it (ADR-0025).
+            // weighted by the importing owner's trust in it (ADR-0027).
             let weight = self.outcome_weight(conn, row).await?;
             let counted = signals::upsert_peer_outcome(
                 conn,

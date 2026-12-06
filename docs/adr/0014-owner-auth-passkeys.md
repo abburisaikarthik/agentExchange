@@ -23,5 +23,8 @@ Passkeys, recovery codes, and the device flow arrive with the web UI in M4. Unti
 - Tokens take an optional expiry and are revocable over `/v1/owner/tokens`, including the one making the call.
 - **CLI:** `ax login --with-token` reads an owner token from standard input (so it stays out of shell history), checks it against the hub, and saves it with the hub URL in the user's config directory (mode 0600 on Unix). `ax logout --revoke` revokes it on the hub as well. The device flow will replace the pasted token as the default in M4, and `--with-token` stays for automation.
 
+## Implementation notes (M4, 2026-12-06)
+[ADR-0025](0025-owner-sessions-device-grants.md) records how M4 implements this decision: `webauthn-rs` with discoverable credentials and ceremony state in Postgres, the setup token logged by `ax-hub serve` and the enrollment token of `ax-hub owner recover` (the server-side recovery path), session lifetimes and the 5-minute re-authentication window, and device grants (a one-hour owner token plus a rotating refresh token, for up to 30 days). First boot no longer prints an owner token. [ADR-0026](0026-web-ui-build-and-serving.md) records how the web UI is built and served.
+
 - **GitHub OAuth:** the hub's security would depend on the GitHub account and GitHub's availability.
 - **Password + TOTP:** can be phished, and needs password storage and reset flows.

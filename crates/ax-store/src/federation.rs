@@ -1,5 +1,5 @@
 //! Federation peers, their pinned keys, the feed, and pull leases
-//! (ADR-0018, ADR-0025).
+//! (ADR-0018, ADR-0027).
 //!
 //! Owner-facing functions take the owner's ID and see only that owner's
 //! peers. The pull worker leases peers the way the webhook worker leases

@@ -1,4 +1,4 @@
-//! Peer hubs (ADR-0025), for owner tokens: which hubs may read the
+//! Peer hubs (ADR-0027), for owner tokens: which hubs may read the
 //! owner's feed, with which keys, and which are pulled into which space.
 
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use crate::{auth::OwnerAuth, problem::ApiResult};
 
 /// The owner's peers.
 #[utoipa::path(
-    get, path = "/v1/owner/peers", tag = "owner",
+    get, path = "/v1/owner/peers", tag = "owner", operation_id = "list_peers",
     responses(
         (status = 200, body = Vec<PeerView>),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
@@ -32,7 +32,7 @@ pub async fn list(
 /// and pins the keys it lists: from then on only those keys are accepted
 /// for the peer's requests and revisions.
 #[utoipa::path(
-    post, path = "/v1/owner/peers", tag = "owner",
+    post, path = "/v1/owner/peers", tag = "owner", operation_id = "create_peer",
     request_body = CreatePeer,
     responses(
         (status = 201, body = PeerView),
@@ -55,7 +55,7 @@ pub async fn create(
 
 /// One peer.
 #[utoipa::path(
-    get, path = "/v1/owner/peers/{id}", tag = "owner",
+    get, path = "/v1/owner/peers/{id}", tag = "owner", operation_id = "get_peer",
     params(("id" = Uuid, Path, description = "Peer ID")),
     responses(
         (status = 200, body = PeerView),
@@ -74,7 +74,7 @@ pub async fn get(
 /// Change a peer; absent fields stay. A new trust re-weights the outcome
 /// reports already imported from it.
 #[utoipa::path(
-    patch, path = "/v1/owner/peers/{id}", tag = "owner",
+    patch, path = "/v1/owner/peers/{id}", tag = "owner", operation_id = "update_peer",
     params(("id" = Uuid, Path, description = "Peer ID")),
     request_body = UpdatePeer,
     responses(
@@ -95,7 +95,7 @@ pub async fn update(
 /// Remove a peer. Its requests are refused from now on; what was
 /// imported from it stays.
 #[utoipa::path(
-    delete, path = "/v1/owner/peers/{id}", tag = "owner",
+    delete, path = "/v1/owner/peers/{id}", tag = "owner", operation_id = "delete_peer",
     params(("id" = Uuid, Path, description = "Peer ID")),
     responses(
         (status = 204),
@@ -117,7 +117,7 @@ pub async fn delete(
 /// the peer's owner first: whoever controls the peer's URL controls what
 /// gets pinned.
 #[utoipa::path(
-    post, path = "/v1/owner/peers/{id}/refresh-keys", tag = "owner",
+    post, path = "/v1/owner/peers/{id}/refresh-keys", tag = "owner", operation_id = "refresh_peer_keys",
     params(("id" = Uuid, Path, description = "Peer ID")),
     responses(
         (status = 200, body = PeerView),
@@ -137,7 +137,7 @@ pub async fn refresh_keys(
 /// reads the rest). Every revision is verified against the pinned keys and
 /// re-scanned; flagged ones are held for review.
 #[utoipa::path(
-    post, path = "/v1/owner/peers/{id}/pull", tag = "owner",
+    post, path = "/v1/owner/peers/{id}/pull", tag = "owner", operation_id = "pull_peer",
     params(("id" = Uuid, Path, description = "Peer ID")),
     responses(
         (status = 200, body = PullSummary),

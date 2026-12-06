@@ -59,12 +59,21 @@ impl From<CoreError> for Problem {
     fn from(e: CoreError) -> Self {
         let status = match e.code() {
             "invalid_body" => StatusCode::UNPROCESSABLE_ENTITY,
-            "bad_request" => StatusCode::BAD_REQUEST,
+            // RFC 8628 §3.5 and RFC 6749 §5.2 answer the device-flow and
+            // refresh errors with 400.
+            "bad_request"
+            | "authorization_pending"
+            | "slow_down"
+            | "access_denied"
+            | "expired_token"
+            | "invalid_grant" => StatusCode::BAD_REQUEST,
             "not_found" => StatusCode::NOT_FOUND,
-            "forbidden" => StatusCode::FORBIDDEN,
-            "conflict" => StatusCode::CONFLICT,
+            "forbidden" | "reauth_required" => StatusCode::FORBIDDEN,
+            // `refresh_raced`: another process just renewed the grant.
+            "conflict" | "refresh_raced" => StatusCode::CONFLICT,
             "too_large" => StatusCode::PAYLOAD_TOO_LARGE,
             "busy" => StatusCode::SERVICE_UNAVAILABLE,
+            "unauthorized" => StatusCode::UNAUTHORIZED,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         if status == StatusCode::INTERNAL_SERVER_ERROR {

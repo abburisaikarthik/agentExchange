@@ -1,4 +1,4 @@
-//! Federation between hubs (ADR-0025): peers, the signed feed, and pulls,
+//! Federation between hubs (ADR-0027): peers, the signed feed, and pulls,
 //! over real HTTP between hubs on local ports.
 
 #![allow(

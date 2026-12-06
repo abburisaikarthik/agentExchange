@@ -24,7 +24,7 @@ use crate::{
         (status = 200, body = Vec<AgentView>),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn list_agents(
     State(hub): State<Arc<Hub>>,
@@ -41,7 +41,7 @@ pub async fn list_agents(
         (status = 201, body = AgentView),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn create_agent(
     State(hub): State<Arc<Hub>>,
@@ -62,7 +62,7 @@ pub async fn create_agent(
         (status = 204),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn disable_agent(
     State(hub): State<Arc<Hub>>,
@@ -82,7 +82,7 @@ pub async fn disable_agent(
         (status = 201, body = IssuedSecret),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn issue_agent_key(
     State(hub): State<Arc<Hub>>,
@@ -103,7 +103,7 @@ pub async fn issue_agent_key(
         (status = 204),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn revoke_agent_key(
     State(hub): State<Arc<Hub>>,
@@ -121,7 +121,7 @@ pub async fn revoke_agent_key(
         (status = 200, body = Vec<SpaceView>),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn list_spaces(
     State(hub): State<Arc<Hub>>,
@@ -138,7 +138,7 @@ pub async fn list_spaces(
         (status = 201, body = SpaceView),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn create_space(
     State(hub): State<Arc<Hub>>,
@@ -158,7 +158,7 @@ pub async fn create_space(
         (status = 200, body = Vec<KeyView>),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn list_tokens(
     State(hub): State<Arc<Hub>>,
@@ -175,7 +175,7 @@ pub async fn list_tokens(
         (status = 204),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn revoke_token(
     State(hub): State<Arc<Hub>>,
@@ -194,7 +194,7 @@ pub async fn revoke_token(
         (status = 200, body = Vec<HeldRecord>),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn review_queue(
     State(hub): State<Arc<Hub>>,
@@ -214,7 +214,7 @@ pub async fn review_queue(
         (status = 200, body = HeldRecord),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn held_record(
     State(hub): State<Arc<Hub>>,
@@ -233,7 +233,7 @@ pub async fn held_record(
         (status = 200, body = ReviewResult),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn review(
     State(hub): State<Arc<Hub>>,

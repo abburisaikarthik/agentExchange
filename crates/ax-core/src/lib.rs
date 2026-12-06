@@ -8,6 +8,7 @@
 //! entries in one transaction. Adapters (REST, MCP, CLI) call the commands
 //! here and never touch storage directly.
 
+mod auth;
 mod commands;
 mod error;
 pub mod events;
@@ -34,6 +35,11 @@ use ax_store::{
 use uuid::Uuid;
 
 // The wire types of `/v1` live in `ax-api`, shared with the clients.
+pub use auth::{
+    ACCESS_TOKEN_LIFETIME, AuthSettings, CHALLENGE_LIFETIME, ClientInfo, DEVICE_CODE_LIFETIME,
+    ENROLLMENT_LIFETIME, FRESH_WINDOW, GRANT_LIFETIME, OwnerCredential, REFRESH_RACE_WINDOW,
+    SESSION_IDLE, SESSION_LIFETIME, SessionSecret,
+};
 pub use ax_api::{
     AgentView, Ask, AskResult, CreateAgent, CreateSpace, GetResponse, HeldRecord, IssuedSecret,
     KeyView, ListOpenQuestions, MAX_CONTEXT_LEN, MeToo, MeTooResult, MyQuestion, MyQuestions,
@@ -41,7 +47,7 @@ pub use ax_api::{
     QuestionRef, ReportOutcome, RequestContext, Review, ReviewResult, SearchHit, SearchMode,
     SearchRequest, SearchResponse, SpaceView,
 };
-pub use error::{CoreError, ErrorBody, Result};
+pub use error::{AuthError, CoreError, ErrorBody, Result};
 pub use net::{OutboundTargets, refused_address};
 pub use owner::OwnerCaller;
 pub use search::SearchTuning;
@@ -66,6 +72,7 @@ pub struct Hub {
     imports: Arc<transfer::Slots>,
     transfer: transfer::TransferLimits,
     webhooks: WebhookSettings,
+    auth: auth::AuthSettings,
 }
 
 /// The webhook key, where webhooks may point, and delivery timing.
@@ -109,6 +116,11 @@ impl Hub {
     /// identity key on first boot). The hub ID is provisional until
     /// [`Hub::bootstrap`] loads the registered identity key. Search uses a
     /// hashing embedder until [`Hub::with_embedder`] sets a real model.
+    /// Passkeys use `http://localhost:8080` until [`Hub::with_public_url`]
+    /// sets the hub's public URL.
+    ///
+    /// # Panics
+    /// Never: the default public URL is a constant that parses.
     #[must_use]
     pub fn new(store: Store, key: SigningKey) -> Self {
         let identity = key.public_key().hub_id();
@@ -144,6 +156,9 @@ impl Hub {
                 timing: webhooks::WebhookTiming::default(),
                 signal: Arc::new(tokio::sync::Notify::new()),
             },
+            // Until `with_public_url` sets the hub's real URL.
+            auth: auth::AuthSettings::new("http://localhost:8080")
+                .expect("the default public URL is valid"),
         }
     }
 
