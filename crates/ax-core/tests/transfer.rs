@@ -583,7 +583,13 @@ async fn bodies_the_importer_flags_are_held_whatever_the_exporter_thought() {
         .review(b.owner.owner.id, &leak, Review::Approve, None)
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("redact"), "{err}");
+    // The refusal says what's left (rejecting), not to redact, which is
+    // refused for another hub's record.
+    let msg = err.to_string();
+    assert!(
+        msg.contains("can't be redacted here") && msg.ends_with("reject it"),
+        "{err}"
+    );
     let err = b
         .hub
         .review(
@@ -597,6 +603,11 @@ async fn bodies_the_importer_flags_are_held_whatever_the_exporter_thought() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("can't be edited here"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("approve it as signed, or reject it"),
+        "{err}"
+    );
     b.hub
         .review(b.owner.owner.id, &leak, Review::Reject, None)
         .await
