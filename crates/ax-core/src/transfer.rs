@@ -27,7 +27,7 @@ use ax_api::{
 };
 use ax_crypto::{ContentHash, HubId, KeyId, PublicKey};
 use ax_scan::Verdict;
-use ax_schema::{Envelope, EnvelopeError, KindName, RecordId, Timestamp};
+use ax_schema::{Envelope, EnvelopeError, KindName, ParentRule, RecordId, Timestamp};
 use ax_store::{
     StoreError, Tx,
     audit::{self, ActorKind, NewEntry},
@@ -589,6 +589,15 @@ pub fn verify_revision(raw: &Value, keys: &TrustedKeys) -> std::result::Result<E
     Ok(envelope)
 }
 
+/// The spaces an import refers to: the one it writes to, the owner's own,
+/// and every space the owner can read (their own and public ones).
+#[derive(Debug)]
+struct Reach {
+    target: Uuid,
+    own: Vec<Uuid>,
+    readable: Vec<Uuid>,
+}
+
 /// Running totals of an import.
 #[derive(Debug)]
 struct Tally {
@@ -968,15 +977,17 @@ impl Hub {
         if !owner.spaces.contains(&space.id) {
             return Err(CoreError::NotFound(format!("space {}", space.name)));
         }
-        let readable = {
-            let mut conn = self.store.acquire().await?;
-            identity::readable_spaces(&mut conn, owner.owner.id).await?
+        let reach = Reach {
+            target: space.id,
+            own: owner.spaces.clone(),
+            readable: {
+                let mut conn = self.store.acquire().await?;
+                identity::readable_spaces(&mut conn, owner.owner.id).await?
+            },
         };
         let mut indexed = false;
         for g in group(incoming, tally) {
-            indexed |= self
-                .import_record(owner, space, &readable, g, tally)
-                .await?;
+            indexed |= self.import_record(owner, space, &reach, g, tally).await?;
         }
         if indexed {
             self.signal_indexer();
@@ -990,7 +1001,7 @@ impl Hub {
         &self,
         owner: &OwnerCaller,
         space: &Space,
-        readable: &[Uuid],
+        reach: &Reach,
         g: Group,
         tally: &mut Tally,
     ) -> Result<bool> {
@@ -1028,7 +1039,7 @@ impl Hub {
         }
         let was = existing.as_ref().map(|r| r.status);
         let Some((stored, head)) = self
-            .apply_revisions(&mut tx, space, readable, existing, &g, tally)
+            .apply_revisions(&mut tx, space, reach, existing, &g, tally)
             .await?
         else {
             return Ok(false);
@@ -1097,7 +1108,7 @@ impl Hub {
         &self,
         conn: &mut PgConnection,
         space: &Space,
-        readable: &[Uuid],
+        reach: &Reach,
         existing: Option<RecordRow>,
         g: &Group,
         tally: &mut Tally,
@@ -1132,7 +1143,7 @@ impl Hub {
                 continue;
             }
             match self
-                .store_revision(&mut *conn, space, readable, row.as_ref(), inc)
+                .store_revision(&mut *conn, space, reach, row.as_ref(), inc)
                 .await?
             {
                 Ok(Some(s)) => {
@@ -1232,7 +1243,7 @@ impl Hub {
         &self,
         conn: &mut PgConnection,
         space: &Space,
-        readable: &[Uuid],
+        reach: &Reach,
         row: Option<&RecordRow>,
         inc: &Incoming,
     ) -> Result<std::result::Result<Option<Stored>, Refusal>> {
@@ -1247,7 +1258,7 @@ impl Hub {
         };
         if prepared.status != RecordStatus::Deleted {
             match self
-                .held_by_parent(&mut *conn, readable, row, &prepared, inc)
+                .held_by_parent(&mut *conn, reach, row, &prepared, inc)
                 .await?
             {
                 Ok(true) => prepared.status = RecordStatus::Quarantined,
@@ -1341,7 +1352,8 @@ impl Hub {
     }
 
     /// Check a new record's parent (it must be here, readable by the owner,
-    /// and of the right kind), and say whether the revision must wait for
+    /// of the right kind, and for an answer in the space imported into),
+    /// and say whether the revision must wait for
     /// review because of it: a child of a held or rejected parent waits,
     /// and so does a new revision of a record that is held or that the
     /// owner rejected (so every later revision waits too, in this import
@@ -1349,7 +1361,7 @@ impl Hub {
     async fn held_by_parent(
         &self,
         conn: &mut PgConnection,
-        readable: &[Uuid],
+        reach: &Reach,
         row: Option<&RecordRow>,
         prepared: &Prepared,
         inc: &Incoming,
@@ -1365,12 +1377,33 @@ impl Hub {
             // "missing", whatever its kind or status, so an import can't
             // probe other owners' spaces.
             if let Some(p) = parent {
-                match records::get(&mut *conn, p).await {
-                    Ok(r) if readable.contains(&r.space_id) => {}
+                let at = match records::get(&mut *conn, p).await {
+                    Ok(r) if reach.readable.contains(&r.space_id) => r.space_id,
                     Ok(_) | Err(StoreError::NotFound(_)) => {
                         return Ok(Err(parent_missing(Some(p))));
                     }
                     Err(e) => return Err(e.into()),
+                };
+                // A thread's child (an answer) lives in its parent's space,
+                // which must be the owner's, as when it is posted here
+                // (`Hub::answer`); otherwise an import could attach
+                // answers to other owners' public questions. An outcome
+                // may name any answer the owner can read, as
+                // `Hub::report_outcome` allows.
+                if matches!(prepared.parent_rule, ParentRule::Envelope { .. }) && at != reach.target
+                {
+                    return Ok(Err(if reach.own.contains(&at) {
+                        Refusal::new(
+                            "invalid_body",
+                            format!(
+                                "parent {p} is in another of your spaces; a {} lives in its \
+                                 parent's space, so import it into that space",
+                                prepared.kind
+                            ),
+                        )
+                    } else {
+                        parent_missing(Some(p))
+                    }));
                 }
             }
             match self.check_parent(&mut *conn, prepared, parent, true).await {

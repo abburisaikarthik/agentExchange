@@ -1321,3 +1321,180 @@ async fn new_revisions_of_held_or_rejected_records_wait_for_review() {
     assert_eq!((s.imported, s.held), (1, 0), "{s:?}");
     assert_eq!(status_of(&b.hub, &h).await, RecordStatus::Published);
 }
+
+/// Another owner on `side`'s hub whose only space, `open`, is public.
+async fn public_owner(side: &Side, name: &str) -> OwnerCaller {
+    let mut conn = side.hub.store().acquire().await.unwrap();
+    let owner = identity::create_owner(&mut conn, name).await.unwrap();
+    identity::create_space(
+        &mut conn,
+        owner.id,
+        "open",
+        identity::Visibility::Public,
+        &License::cc0(),
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let token = side
+        .hub
+        .issue_owner_token(owner.id, "t", None)
+        .await
+        .unwrap();
+    side.hub
+        .authenticate_owner(&token_hash(&token.secret))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn answers_import_only_into_their_questions_space() {
+    let Some(b) = side().await else { return };
+    // Another owner's public space holds a question and an answer.
+    let o2 = public_owner(&b, "o2").await;
+    let theirs = Origin::new();
+    let q = RecordId::generate(&theirs.hub);
+    let a = RecordId::generate(&theirs.hub);
+    let lines: Vec<Value> = [
+        theirs.seal(theirs.unsigned(&q, 1, KindName::question(), None, None, question(ERR))),
+        theirs.seal(theirs.unsigned(
+            &a,
+            1,
+            KindName::answer(),
+            Some(&q),
+            None,
+            answer("python -m pip install -U setuptools"),
+        )),
+    ]
+    .iter()
+    .map(Envelope::to_json)
+    .collect();
+    let s = b
+        .hub
+        .import_file(&o2, Some("open"), &file_of(&theirs.header(&[]), &lines))
+        .await
+        .unwrap();
+    assert_eq!(s.imported, 2, "{s:?}");
+
+    // The first owner can read that space, but can't attach answers to
+    // its question by importing them into their own: refused exactly like
+    // a question that isn't there.
+    let mine = Origin::new();
+    let header = mine.header(&[]);
+    let hijack = mine
+        .seal(mine.unsigned(
+            &RecordId::generate(&mine.hub),
+            1,
+            KindName::answer(),
+            Some(&q),
+            None,
+            answer("true"),
+        ))
+        .to_json();
+    let s = b
+        .hub
+        .import_file(&b.owner, None, &file_of(&header, &[hijack]))
+        .await
+        .unwrap();
+    assert_eq!(codes(&s), vec!["parent_missing"], "{s:?}");
+    assert_eq!(
+        count(
+            &b.hub,
+            &format!("SELECT count(*) FROM records WHERE parent_id = '{q}'")
+        )
+        .await,
+        1,
+        "only the question's own answer"
+    );
+    assert_eq!(
+        count(
+            &b.hub,
+            "SELECT count(*) FROM events_outbox WHERE type = 'question.answered'"
+        )
+        .await,
+        1
+    );
+
+    // An outcome may name any answer its owner can read, as when it is
+    // reported here.
+    let outcome = mine
+        .seal(mine.unsigned(
+            &RecordId::generate(&mine.hub),
+            1,
+            KindName::outcome(),
+            Some(&a),
+            None,
+            json!({ "answer": a.to_string(), "result": "worked", "env": {} }),
+        ))
+        .to_json();
+    let s = b
+        .hub
+        .import_file(&b.owner, None, &file_of(&header, &[outcome]))
+        .await
+        .unwrap();
+    assert_eq!((s.imported, s.rejected), (1, 0), "{s:?}");
+
+    // A question in another of the owner's own spaces: the answer belongs
+    // there, and the refusal says so.
+    let mut conn = b.hub.store().acquire().await.unwrap();
+    identity::create_space(
+        &mut conn,
+        b.owner.owner.id,
+        "work",
+        identity::Visibility::Private,
+        &License::cc0(),
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let token = b
+        .hub
+        .issue_owner_token(b.owner.owner.id, "t2", None)
+        .await
+        .unwrap();
+    let me = b
+        .hub
+        .authenticate_owner(&token_hash(&token.secret))
+        .await
+        .unwrap()
+        .unwrap();
+    let wq = RecordId::generate(&mine.hub);
+    let wq_line = mine
+        .seal(mine.unsigned(&wq, 1, KindName::question(), None, None, question(ERR)))
+        .to_json();
+    b.hub
+        .import_file(&me, Some("work"), &file_of(&header, &[wq_line]))
+        .await
+        .unwrap();
+    let elsewhere = mine
+        .seal(mine.unsigned(
+            &RecordId::generate(&mine.hub),
+            1,
+            KindName::answer(),
+            Some(&wq),
+            None,
+            answer("true"),
+        ))
+        .to_json();
+    let s = b
+        .hub
+        .import_file(
+            &me,
+            Some("default"),
+            &file_of(&header, std::slice::from_ref(&elsewhere)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(codes(&s), vec!["invalid_body"], "{s:?}");
+    assert!(
+        s.rejections[0].reason.contains("another of your spaces"),
+        "{s:?}"
+    );
+    let s = b
+        .hub
+        .import_file(&me, Some("work"), &file_of(&header, &[elsewhere]))
+        .await
+        .unwrap();
+    assert_eq!((s.imported, s.rejected), (1, 0), "{s:?}");
+}
