@@ -126,6 +126,34 @@ class CreateOwnerToken(TypedDict):
     """What it is for (1 to 100 characters)."""
 
 
+class CreatePeer(TypedDict):
+    """Add a peer."""
+    description: NotRequired[str]
+    """A note for the owner (up to 200 characters)."""
+    hub_id: str
+    """The peer's hub ID (`h_…`), learned from its owner: the fingerprint
+    of its identity key, so the keys fetched from the URL are checked
+    against it.
+    """
+    pull_space: NotRequired[str | None]
+    """The owner's space to pull the peer's records into. Absent: don't
+    pull.
+    """
+    shared_spaces: NotRequired[list[str] | None]
+    """Names of the owner's spaces the peer may read (public or team,
+    never private). Absent: the owner's public spaces.
+    """
+    trust: NotRequired[float | None]
+    """How much the peer's outcome reports count in ranking, 0 to 1
+    (default 1).
+    """
+    url: str
+    """The peer's base URL: `https://`, resolving only to public
+    addresses. Its `/.well-known/agentexchange` is read to pin its
+    keys.
+    """
+
+
 class CreateSpace(TypedDict):
     """Create a space."""
     name: str
@@ -242,6 +270,8 @@ class Endpoints(TypedDict):
     """Where the hub's interfaces live."""
     api: str
     """REST API base."""
+    feed: NotRequired[str | None]
+    """The federation feed (`fed/v1`), for peers."""
     openapi: str
     """OpenAPI document."""
 
@@ -498,6 +528,32 @@ class PasskeyView(TypedDict):
     """Last sign-in with it."""
 
 
+class PeerView(TypedDict):
+    """A peer hub, as the owner configured it."""
+    created_at: str
+    """Creation time (RFC 3339)."""
+    description: NotRequired[str]
+    """The owner's note."""
+    enabled: bool
+    """Whether the peer may read the feed and is pulled from."""
+    hub_id: str
+    """The peer's hub ID."""
+    id: str
+    """Peer ID."""
+    keys: list["PublishedKey"]
+    """Its pinned keys."""
+    pull: "PullState"
+    """Pulling from it."""
+    shared_spaces: NotRequired[list[str] | None]
+    """Spaces it may read, by name; absent: the owner's public spaces."""
+    trust: float
+    """Weight of its outcome reports, 0 to 1."""
+    updated_at: str
+    """Last change (RFC 3339)."""
+    url: str
+    """Its base URL."""
+
+
 class PendingReport(TypedDict):
     """An answer the caller opened but hasn't reported on."""
     answer: str
@@ -596,6 +652,26 @@ class PublishedKey(TypedDict):
     """Start of validity (RFC 3339)."""
     valid_to: NotRequired[str | None]
     """End of validity, if rotated out."""
+
+
+class PullState(TypedDict):
+    """Pulling from a peer: where it stands."""
+    consecutive_failures: NotRequired[int]
+    """Failed pulls in a row."""
+    last_error: NotRequired[str | None]
+    """What went wrong with the last pull."""
+    last_pull_at: NotRequired[str | None]
+    """The last pull (RFC 3339)."""
+    next_pull_at: NotRequired[str | None]
+    """The next pull (RFC 3339)."""
+    space: NotRequired[str | None]
+    """The owner's space pulled records go to; absent: not pulled."""
+    started: NotRequired[bool]
+    """Whether the peer's feed has been read before."""
+
+
+PullSummary = TypedDict("PullSummary", {"error": NotRequired[str | None], "has_more": bool, "import": "ImportSummary", "pages": int, "peer": str})
+"""What a pull from a peer did."""
 
 
 class QuestionRefCreated(Posted):
@@ -851,6 +927,30 @@ class SpaceView(TypedDict):
     """`private`, `team`, or `public`."""
 
 
+class UpdatePeer(TypedDict):
+    """Change a peer; absent fields stay as they are."""
+    description: NotRequired[str | None]
+    """A new note."""
+    enabled: NotRequired[bool | None]
+    """Turn the peer on or off (off: its requests are refused, and it
+    isn't pulled).
+    """
+    pull_space: NotRequired[str | None]
+    """A new space to pull into; `null`: stop pulling."""
+    reset_cursor: NotRequired[bool]
+    """Read the peer's feed from the start again (what is already here is
+    skipped).
+    """
+    shared_spaces: NotRequired[list[str] | None]
+    """New spaces the peer may read; `null`: back to the owner's public
+    spaces.
+    """
+    trust: NotRequired[float | None]
+    """A new outcome weight, 0 to 1."""
+    url: NotRequired[str | None]
+    """A new base URL (the hub ID and keys stay pinned)."""
+
+
 class UpdateWebhook(TypedDict):
     """Change a webhook; absent fields stay as they are."""
     description: NotRequired[str | None]
@@ -912,7 +1012,7 @@ class WellKnown(TypedDict):
     keys: list["PublishedKey"]
     """Signing keys, current and past."""
     protocols: NotRequired[list[str]]
-    """Federation protocols this hub serves (none until federation ships)."""
+    """Federation protocols this hub serves (`fed/v1`)."""
 
 
 class WhoAmI(TypedDict):

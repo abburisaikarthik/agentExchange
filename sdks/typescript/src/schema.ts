@@ -616,6 +616,97 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/owner/peers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The owner's peers. */
+        get: operations["list_peers"];
+        put?: never;
+        /**
+         * Add a peer. The hub reads `/.well-known/agentexchange` at the URL
+         *     (`https://`, public addresses only), checks the hub there is `hub_id`,
+         *     and pins the keys it lists: from then on only those keys are accepted
+         *     for the peer's requests and revisions.
+         */
+        post: operations["create_peer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/owner/peers/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One peer. */
+        get: operations["get_peer"];
+        put?: never;
+        post?: never;
+        /**
+         * Remove a peer. Its requests are refused from now on; what was
+         *     imported from it stays.
+         */
+        delete: operations["delete_peer"];
+        options?: never;
+        head?: never;
+        /**
+         * Change a peer; absent fields stay. A new trust re-weights the outcome
+         *     reports already imported from it.
+         */
+        patch: operations["update_peer"];
+        trace?: never;
+    };
+    "/v1/owner/peers/{id}/pull": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Pull from the peer now, a few feed pages at most (the hub's worker
+         *     reads the rest). Every revision is verified against the pinned keys and
+         *     re-scanned; flagged ones are held for review.
+         */
+        post: operations["pull_peer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/owner/peers/{id}/refresh-keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Read the peer's `/.well-known/agentexchange` again and pin the keys it
+         *     lists now, such as a new key after a rotation. Check the rotation with
+         *     the peer's owner first: whoever controls the peer's URL controls what
+         *     gets pinned.
+         */
+        post: operations["refresh_peer_keys"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/owner/recovery-codes": {
         parameters: {
             query?: never;
@@ -1134,6 +1225,39 @@ export interface components {
             /** @description What it is for (1 to 100 characters). */
             label: string;
         };
+        /** @description Add a peer. */
+        CreatePeer: {
+            /** @description A note for the owner (up to 200 characters). */
+            description?: string;
+            /**
+             * @description The peer's hub ID (`h_…`), learned from its owner: the fingerprint
+             *     of its identity key, so the keys fetched from the URL are checked
+             *     against it.
+             */
+            hub_id: string;
+            /**
+             * @description The owner's space to pull the peer's records into. Absent: don't
+             *     pull.
+             */
+            pull_space?: string | null;
+            /**
+             * @description Names of the owner's spaces the peer may read (public or team,
+             *     never private). Absent: the owner's public spaces.
+             */
+            shared_spaces?: string[] | null;
+            /**
+             * Format: float
+             * @description How much the peer's outcome reports count in ranking, 0 to 1
+             *     (default 1).
+             */
+            trust?: number | null;
+            /**
+             * @description The peer's base URL: `https://`, resolving only to public
+             *     addresses. Its `/.well-known/agentexchange` is read to pin its
+             *     keys.
+             */
+            url: string;
+        };
         /** @description Create a space. */
         CreateSpace: {
             /** @description Name: lowercase letters, digits, and dashes, up to 40 characters. */
@@ -1269,6 +1393,8 @@ export interface components {
         Endpoints: {
             /** @description REST API base. */
             api: string;
+            /** @description The federation feed (`fed/v1`), for peers. */
+            feed?: string | null;
             /** @description OpenAPI document. */
             openapi: string;
         };
@@ -1558,6 +1684,37 @@ export interface components {
             /** @description Last sign-in with it. */
             last_used_at?: string | null;
         };
+        /** @description A peer hub, as the owner configured it. */
+        PeerView: {
+            /** @description Creation time (RFC 3339). */
+            created_at: string;
+            /** @description The owner's note. */
+            description?: string;
+            /** @description Whether the peer may read the feed and is pulled from. */
+            enabled: boolean;
+            /** @description The peer's hub ID. */
+            hub_id: string;
+            /**
+             * Format: uuid
+             * @description Peer ID.
+             */
+            id: string;
+            /** @description Its pinned keys. */
+            keys: components["schemas"]["PublishedKey"][];
+            /** @description Pulling from it. */
+            pull: components["schemas"]["PullState"];
+            /** @description Spaces it may read, by name; absent: the owner's public spaces. */
+            shared_spaces?: string[] | null;
+            /**
+             * Format: float
+             * @description Weight of its outcome reports, 0 to 1.
+             */
+            trust: number;
+            /** @description Last change (RFC 3339). */
+            updated_at: string;
+            /** @description Its base URL. */
+            url: string;
+        };
         /** @description An answer the caller opened but hasn't reported on. */
         PendingReport: {
             /** @description The answer. */
@@ -1657,6 +1814,43 @@ export interface components {
             valid_from: string;
             /** @description End of validity, if rotated out. */
             valid_to?: string | null;
+        };
+        /** @description Pulling from a peer: where it stands. */
+        PullState: {
+            /**
+             * Format: int32
+             * @description Failed pulls in a row.
+             */
+            consecutive_failures?: number;
+            /** @description What went wrong with the last pull. */
+            last_error?: string | null;
+            /** @description The last pull (RFC 3339). */
+            last_pull_at?: string | null;
+            /** @description The next pull (RFC 3339). */
+            next_pull_at?: string | null;
+            /** @description The owner's space pulled records go to; absent: not pulled. */
+            space?: string | null;
+            /** @description Whether the peer's feed has been read before. */
+            started?: boolean;
+        };
+        /** @description What a pull from a peer did. */
+        PullSummary: {
+            /** @description Why the pull stopped early, if it did. */
+            error?: string | null;
+            /** @description Whether the peer had more to read when the pull stopped. */
+            has_more: boolean;
+            /**
+             * @description What was imported, held, skipped, and refused, as for an export
+             *     file. A refusal's `line` is the item's position in the pull.
+             */
+            import: components["schemas"]["ImportSummary"];
+            /** @description Feed pages read. */
+            pages: number;
+            /**
+             * Format: uuid
+             * @description The peer.
+             */
+            peer: string;
         };
         /** @description How the question of a `post_solution` was resolved. */
         QuestionRef: (components["schemas"]["Posted"] & {
@@ -1896,6 +2090,35 @@ export interface components {
             /** @description `private`, `team`, or `public`. */
             visibility: string;
         };
+        /** @description Change a peer; absent fields stay as they are. */
+        UpdatePeer: {
+            /** @description A new note. */
+            description?: string | null;
+            /**
+             * @description Turn the peer on or off (off: its requests are refused, and it
+             *     isn't pulled).
+             */
+            enabled?: boolean | null;
+            /** @description A new space to pull into; `null`: stop pulling. */
+            pull_space?: string | null;
+            /**
+             * @description Read the peer's feed from the start again (what is already here is
+             *     skipped).
+             */
+            reset_cursor?: boolean;
+            /**
+             * @description New spaces the peer may read; `null`: back to the owner's public
+             *     spaces.
+             */
+            shared_spaces?: string[] | null;
+            /**
+             * Format: float
+             * @description A new outcome weight, 0 to 1.
+             */
+            trust?: number | null;
+            /** @description A new base URL (the hub ID and keys stay pinned). */
+            url?: string | null;
+        };
         /** @description Change a webhook; absent fields stay as they are. */
         UpdateWebhook: {
             /** @description A new note. */
@@ -1962,7 +2185,7 @@ export interface components {
             hub_id: string;
             /** @description Signing keys, current and past. */
             keys: components["schemas"]["PublishedKey"][];
-            /** @description Federation protocols this hub serves (none until federation ships). */
+            /** @description Federation protocols this hub serves (`fed/v1`). */
             protocols?: string[];
         };
         /** @description Who an owner request authenticated as. */
@@ -3028,6 +3251,234 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    list_peers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeerView"][];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    create_peer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreatePeer"];
+            };
+        };
+        responses: {
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeerView"];
+                };
+            };
+            /** @description `conflict`: already a peer, or the owner has 50 peers. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    get_peer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Peer ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeerView"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    delete_peer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Peer ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    update_peer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Peer ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdatePeer"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeerView"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    pull_peer: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Peer ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PullSummary"];
+                };
+            };
+            /** @description `busy`: a pull from this peer is already running. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    refresh_peer_keys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Peer ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PeerView"];
+                };
             };
             "4XX": {
                 headers: {
