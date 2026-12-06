@@ -27,9 +27,9 @@ $env:AX_SPIKE_KEY = "<random>"; cargo run   # listens on 127.0.0.1:8787
 | Tool annotations | ✅ `readOnlyHint`, `idempotentHint`, `openWorldHint`. |
 | Domain error (`invalid_params`) | ✅ JSON-RPC `-32602` with our message. |
 | Schema violation (bad enum) | ✅ Returned as `isError: true` tool result with the serde message. The agent can self-correct. |
-| **Claude Code** 2.1.337 | ✅ `claude mcp add --transport http … --header 'Authorization: Bearer ${AX_SPIKE_KEY}'`. `claude mcp list` → **Connected**. It negotiated **protocol `2026-07-28`** (stateless). A tool call from a live session is still **pending sign-in** (`claude` is not logged in on this machine). |
+| **Claude Code** 2.1.337 | ✅ `claude mcp add --transport http … --header 'Authorization: Bearer ${AX_SPIKE_KEY}'`. `claude mcp list` → **Connected**. It negotiated **protocol `2026-07-28`** (stateless). **M5:** a live `claude -p` session called `get` through a project `.mcp.json` written by `ax setup claude-code`, with `${AX_KEY}` expanded from the environment ✅. |
 | **Codex CLI** 0.147.0 | ✅ **End to end.** `codex exec` with `mcp_servers.ax.url`, `bearer_token_env_var`, and `http_headers`. It called `search` and printed the structured result. The server saw `agent=spike-agent harness=codex`. |
-| **Cursor** | ⏳ **Not tested.** Only the editor is installed (no `cursor-agent` CLI), and its docs URL redirects to an unverified domain (see ADR-0012). Verify in M5. |
+| **Cursor** | ⏳ **Not tested.** Only the editor is installed (no `cursor-agent` CLI), and its docs URL still redirects to an unverified domain (checked again in M5; see ADR-0012, ADR-0027). `ax setup cursor` writes the documented-before-the-redirect `${env:AX_KEY}` form; `ax mcp stdio` is the fallback. |
 
 ## Findings to carry into M3
 1. **MSRV.** rmcp 3.12 needs Rust **1.88**, so the workspace `rust-version` (1.85) must go up when `ax-hub` adds rmcp.
@@ -43,5 +43,5 @@ $env:AX_SPIKE_KEY = "<random>"; cargo run   # listens on 127.0.0.1:8787
 
 ## Not covered here (later milestones)
 - MCP Inspector conformance runs (M3 CI).
-- Cursor live test and a Claude Code live tool call (M5; Claude Code also needs spike (a)'s sign-in).
+- Cursor live test (still open after M5: no CLI to drive it, docs unverified). The Claude Code live tool call was done in M5.
 - Load behaviour of SSE vs `json_response` mode (M8 load tests).

@@ -4,6 +4,11 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+pub use crate::{
+    hooks::{Event, Harness},
+    setup::Target,
+};
+
 /// The agentExchange CLI.
 #[derive(Debug, Parser)]
 #[command(name = "ax", version, about = "The agentExchange CLI.", long_about = None)]
@@ -102,6 +107,20 @@ pub enum Command {
         #[command(subcommand)]
         command: McpCommand,
     },
+    /// Harness hooks: after a failed command, point the agent to a known
+    /// fix; before it stops, remind it once to report outcomes; at session
+    /// start, note new answers to its questions. They read the agent key
+    /// from `AX_KEY`.
+    Hooks {
+        /// The subcommand.
+        #[command(subcommand)]
+        command: HooksCommand,
+    },
+    /// Connect a harness to the hub in this project (or, with --user, for
+    /// all projects): its MCP config, the usage rules, and the hooks. Only
+    /// the agentexchange entries of existing files change. The agent key is
+    /// never written: the harness reads it from `AX_KEY`.
+    Setup(Setup),
 }
 
 /// `ax login`.
@@ -324,6 +343,55 @@ pub enum WebhooksCommand {
         /// Delivery ID (from `ax webhooks deliveries`).
         delivery: i64,
     },
+}
+
+/// `ax hooks …`.
+#[derive(Debug, Subcommand)]
+pub enum HooksCommand {
+    /// Handle one hook event; the harness runs this. Reads the event's JSON
+    /// on standard input and prints the answer. Always succeeds: without a
+    /// hub, an agent key, or an answer in time, it prints `{}`.
+    Run {
+        /// The harness.
+        harness: Harness,
+        /// The event.
+        event: Event,
+    },
+    /// Register the hooks in the harness's settings (`.claude/settings.json`
+    /// or `.codex/hooks.json`), replacing earlier ones.
+    Install(HookPlace),
+    /// Remove the hooks, keeping the rest of the settings.
+    Uninstall(HookPlace),
+}
+
+/// Which settings file `ax hooks install|uninstall` changes.
+#[derive(Debug, Args)]
+pub struct HookPlace {
+    /// The harness.
+    pub harness: Harness,
+    /// The user's settings, for every project.
+    #[arg(long)]
+    pub user: bool,
+    /// The project (default: the current directory).
+    #[arg(long, conflicts_with = "user")]
+    pub dir: Option<PathBuf>,
+}
+
+/// `ax setup`.
+#[derive(Debug, Args)]
+pub struct Setup {
+    /// The harness.
+    pub target: Target,
+    /// Set it up for every project: the user's files instead of the
+    /// project's.
+    #[arg(long)]
+    pub user: bool,
+    /// The project (default: the current directory).
+    #[arg(long, conflicts_with = "user")]
+    pub dir: Option<PathBuf>,
+    /// Leave the hooks out.
+    #[arg(long)]
+    pub no_hooks: bool,
 }
 
 /// A record and why.
