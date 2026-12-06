@@ -102,7 +102,9 @@ pub async fn decide(
     Ok(())
 }
 
-/// Pending entries in the given spaces, oldest first.
+/// Pending entries in the given spaces, oldest first: the held head
+/// revision of each record still quarantined. (An older held revision is
+/// moot once a newer one, or a tombstone, arrives from the record's origin.)
 ///
 /// # Errors
 /// Database errors.
@@ -137,6 +139,7 @@ async fn select_pending(
          JOIN records r ON r.id = q.record_id
          JOIN revisions v ON v.record_id = q.record_id AND v.rev = q.rev
          WHERE q.decision IS NULL AND r.space_id = ANY($1)
+           AND r.status = 'quarantined' AND q.rev = r.head_rev
            AND ($2::text IS NULL OR q.record_id = $2)
          ORDER BY q.created_at, q.record_id
          LIMIT $3",
