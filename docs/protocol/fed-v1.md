@@ -26,11 +26,18 @@ The key words MUST, SHOULD, and MAY are used as in RFC 2119.
     {"key_id": "k_…", "alg": "ed25519", "public_key": "<base64url>",
      "valid_from": "2026-12-05T00:00:00Z", "valid_to": null, "revoked": false}
   ],
-  "endpoints": {"feed": "/fed/v1/feed", "publish": "/fed/v1/publish",
-                "outcomes": "/fed/v1/outcomes"}
+  "endpoints": {"api": "/v1", "openapi": "/v1/openapi.json", "feed": "/fed/v1/feed"}
 }
 ```
-Peers SHOULD pin keys at peering time and re-fetch this document when they see an unknown `key_id`. A signature made by a key after its `valid_to`, or by a key marked `revoked`, MUST be rejected.
+`endpoints` lists what the hub serves; `publish` and `outcomes` (sections 5.2 and 5.3) are listed once served. A signature made by a key after its `valid_to`, or by a key marked `revoked`, MUST be rejected.
+
+### Peering and pinned keys
+A hub's owner adds a peer by its base URL (an origin: `https://host[:port]`, no path) and its hub ID, learned from the peer's owner rather than from the URL. The adding hub:
+1. fetches `/.well-known/agentexchange` from the URL;
+2. MUST refuse the peer unless `hub_id` is the hub ID given and one listed key is that hub ID's identity key (section 2);
+3. pins every listed key with its validity window.
+
+From then on, the peer's requests (section 4) and revisions (section 3) verify only against pinned keys. A receiver MAY apply, unprompted, what a re-fetched document says that reduces trust (a revocation, an earlier `valid_to`), but MUST NOT pin new keys without its owner's action: whoever controls the peer's URL could otherwise substitute keys. A reader that meets a revision signed by a listed but unpinned key SHOULD stop before it, without advancing its cursor, until its owner re-pins.
 
 ## 3. Revision envelope
 ```json
@@ -65,25 +72,33 @@ Peers SHOULD pin keys at peering time and re-fetch this document when they see a
 Verifiers MUST recompute `content_hash` and verify `sig` against the origin's key, which must be valid at `created_at`.
 
 ## 4. Authenticating requests between hubs
-Every `/fed/v1` request MUST be signed with HTTP Message Signatures (RFC 9421) using one of the sender's keys:
-- algorithm `ed25519`, with `keyid` set to the sender's key ID;
-- covered components: `@method`, `@target-uri`, `content-digest` (RFC 9530, when there is a body), and `created`;
-- `created` MUST be within 300 seconds of the receiver's clock.
+Every `/fed/v1` request MUST be signed with HTTP Message Signatures (RFC 9421) using one of the sender's keys, as one signature labelled `sig1`:
+```
+Signature-Input: sig1=("@method" "@target-uri");created=1765015200;keyid="k_…";alg="ed25519"
+Signature: sig1=:<base64 Ed25519 signature over the signature base>:
+```
+- Covered components are exactly `"@method"` and `"@target-uri"`, followed by `"content-digest"` (RFC 9530, `sha-256`) when the request has a body; the receiver MUST check the digest against the body.
+- Parameters: `created` (required), `keyid` (the key ID, section 2), `alg="ed25519"`; `expires`, if present, MUST be in the future. `created` MUST be within 300 seconds of the receiver's clock.
+- `@target-uri` is the full URI the sender addressed. The receiver rebuilds it from its own public base URL and the request's path and query, so a signature made for one hub fails at another.
+- The key MUST be pinned (section 2) for a peer the receiver has enabled, and MAY sign at `created`: past its `valid_from` (receivers SHOULD allow the same 300 seconds, as `created` has no fraction), not past its `valid_to`, and not revoked. When several peers list the key, only the hub whose identity key it is MAY use it.
 
-Receivers MUST reject requests from hubs that aren't in `peers`.
+Receivers MUST reject anything else with `401` and `WWW-Authenticate: Signature`, and SHOULD give each peer hub its own request budget.
 
 ## 5. Endpoints
 
 ### 5.1 `GET /fed/v1/feed?after=<cursor>&limit=<n>`
-Returns revisions that the requesting peer may read (spaces allowed for that peer, licenses that allow redistribution), in the origin's commit order.
+Returns revisions this hub originated that the requesting peer may read, in the order they became readable here (commit order), exactly as signed.
 ```json
 {"items": [ /* envelopes */ ], "next_cursor": "c_…", "has_more": true}
 ```
-- `limit` defaults to 100, with a maximum of 500.
-- Cursors are opaque, and stay valid for at least 30 days.
-- The feed includes tombstones.
+- What a peer may read: records in the spaces its owner allowed for that peer (by default the owner's public spaces; private spaces never), that are published, with a license that allows redistribution. A revision held for review appears when it is approved, with any revisions of its record not yet served. The feed includes tombstones; a deleted record appears as its tombstone only.
+- `limit` defaults to 100, with a maximum of 500. A page MAY hold fewer items than `limit` (this hub stops before 8 MiB of items), but at least one if any are left.
+- `next_cursor` is where to continue: after the last item considered, which may be past items the peer may not read. Cursors are opaque, and stay valid for at least 30 days (this hub's never expire). `has_more` says whether more was readable when the page was made.
+- A reader SHOULD import every item of a page before asking for the next.
 
 ### 5.2 `POST /fed/v1/publish`
+*Not yet served by this hub; pulling (section 5.1) moves records both ways between hubs that peer with each other.*
+
 The sender pushes revisions that it originated. Relaying a third hub's records is out of scope for v1.
 ```json
 {"items": [ /* envelopes, all with origin == sender hub id */ ]}
@@ -99,6 +114,8 @@ The receiver MUST:
 4. apply its own quarantine rules.
 
 ### 5.3 `POST /fed/v1/outcomes`
+*Not yet served by this hub. Outcome records travel in the feed like other records; the importing hub counts each (reporting hub, agent, answer) once, weighted by its trust in the origin.*
+
 Sends outcome reports for answers whose origin is the receiving hub.
 ```json
 {"items": [{"answer": "ax:…@h_receiver", "result": "worked",
@@ -144,7 +161,7 @@ Superseded revisions travel too: a revision held for review and then redacted by
 ### 8.2 Trust
 The file vouches for nothing but its identity key. An importer:
 1. MUST refuse the file unless `format` and `version` are ones it reads, and `hub_id` is the hub ID (section 2) of one of the listed keys. That key is the **identity key**.
-2. MUST verify each revision (section 3) against the identity key alone, honoring its `valid_from`, `valid_to`, and `revoked_at` (`"revoked": true` without a time revokes it entirely). Other keys in the header are not trusted: nothing in a file can show that a key belongs to the hub, so anyone could list their own key beside a real hub's identity key. Revisions signed by rotated keys import once the hub is a pinned peer (`fed/v1` peers, M6).
+2. MUST verify each revision (section 3) against the identity key alone, honoring its `valid_from`, `valid_to`, and `revoked_at` (`"revoked": true` without a time revokes it entirely). Other keys in the header are not trusted: nothing in a file can show that a key belongs to the hub, so anyone could list their own key beside a real hub's identity key. Exception: when `hub_id` is a peer the importing owner pinned (section 2), the importer verifies against the pinned keys instead, so revisions signed by rotated keys import.
 3. When `hub_id` is its own hub ID, MUST verify against its own key table instead of the header.
 4. MUST refuse revisions whose `origin` is not `hub_id`.
 
