@@ -33,6 +33,7 @@ use ax_schema::{
 use ax_store::{
     StoreError, Tx,
     audit::{self, ActorKind, NewEntry},
+    federation,
     identity::{self, HubKey, Space},
     outbox::{self, NewEvent},
     quarantine,
@@ -512,11 +513,25 @@ impl TrustedKeys {
         }
     }
 
+    /// A peer's keys as the owner pinned them (ADR-0028): every pinned key,
+    /// rotated ones included, within its validity window. Revisions from a
+    /// pinned peer verify against these, whether they arrive over `/fed/v1`
+    /// or in an export file.
+    #[must_use]
+    pub fn pinned(origin: HubId, keys: Vec<HubKey>) -> Self {
+        Self {
+            origin,
+            keys,
+            untrusted: Vec::new(),
+        }
+    }
+
     /// The keys an export header vouches for. The hub ID must be the
     /// fingerprint of one of the listed keys, the identity key, and only
     /// that key is trusted: nothing in a file can vouch for the hub's other
     /// (rotated) keys, so anyone could list their own key beside a real
-    /// hub's identity key. Pinned peer keys arrive with federation (M6).
+    /// hub's identity key. A hub the importing owner pinned as a peer is
+    /// trusted with its pinned keys instead ([`TrustedKeys::pinned`]).
     ///
     /// # Errors
     /// [`CoreError::BadRequest`] for an unsupported header, a hub ID that is
@@ -544,7 +559,7 @@ impl TrustedKeys {
         let mut identity = None;
         let mut untrusted = Vec::new();
         for k in &header.keys {
-            let key = header_key(k).map_err(bad)?;
+            let key = parse_published_key(k).map_err(bad)?;
             if key.public_key.hub_id() == origin {
                 identity = Some(key);
             } else {
@@ -569,6 +584,13 @@ impl TrustedKeys {
         &self.origin
     }
 
+    /// Whether `id` is one of the trusted keys at all (valid or not at any
+    /// particular time).
+    #[must_use]
+    pub fn knows(&self, id: &KeyId) -> bool {
+        self.keys.iter().any(|k| &k.key_id == id)
+    }
+
     fn key_for(&self, id: &KeyId, at: Timestamp) -> Option<PublicKey> {
         self.keys
             .iter()
@@ -577,8 +599,13 @@ impl TrustedKeys {
     }
 }
 
-/// Parse a published key, checking that its ID is its fingerprint.
-fn header_key(k: &PublishedKey) -> std::result::Result<HubKey, String> {
+/// Parse a published key (`/.well-known/agentexchange`, an export header),
+/// checking that its ID is its fingerprint and its algorithm `ed25519`.
+/// `revoked` without a time revokes it from its start.
+///
+/// # Errors
+/// What is wrong with the key.
+pub fn parse_published_key(k: &PublishedKey) -> std::result::Result<HubKey, String> {
     let public_key: PublicKey = k
         .public_key
         .parse()
@@ -672,7 +699,8 @@ pub fn verify_revision(raw: &Value, keys: &TrustedKeys) -> std::result::Result<E
         EnvelopeError::UnknownKey(key) => {
             let reason = if keys.untrusted.iter().any(|k| k.as_str() == key) {
                 format!(
-                    "signed by {key}, which is not {}'s identity key; an export file can only vouch for the identity key",
+                    "signed by {key}, which is not {}'s identity key; an export file can only vouch \
+                     for the identity key (add the hub as a peer to pin its other keys)",
                     keys.origin
                 )
             } else {
@@ -863,6 +891,20 @@ struct Stored {
 }
 
 impl Hub {
+    /// The keys `owner` pinned for peer hub `origin`, if `origin` is one of
+    /// their peers.
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub async fn pinned_keys(&self, owner: Uuid, origin: &HubId) -> Result<Option<TrustedKeys>> {
+        let mut conn = self.store.acquire().await?;
+        let Some(peer) = federation::by_hub(&mut conn, owner, origin.as_str()).await? else {
+            return Ok(None);
+        };
+        let keys = federation::keys(&mut conn, &peer).await?;
+        Ok(Some(TrustedKeys::pinned(origin.clone(), keys)))
+    }
+
     /// This hub's signing keys as published.
     ///
     /// # Errors
@@ -986,6 +1028,10 @@ impl Hub {
         if keys.origin == self.identity {
             // This hub's own export: trust its key table, not the file.
             keys = TrustedKeys::local(self.identity.clone(), self.hub_keys().await?);
+        } else if let Some(pinned) = self.pinned_keys(owner.owner.id, &keys.origin).await? {
+            // A peer the owner pinned: its pinned keys, rotated ones
+            // included, and not the file's.
+            keys = pinned;
         }
         let name = space.unwrap_or(&header.space);
         let target = {

@@ -7,10 +7,10 @@ use std::{
 };
 
 use ax_api::{
-    AgentView, CreateAgent, CreateOwnerToken, CreateSpace, CreateWebhook, DeliveryState,
-    DeliveryView, DeviceRequest, DeviceTokens, ExportHeader, ImportSummary, KeyView,
-    MAX_IMPORT_BYTES, MAX_IMPORT_LINE, RequestContext, Review, ReviewRequest, UpdateWebhook,
-    WebhookView, WebhookWithSecret, webhook::event,
+    AgentView, CreateAgent, CreateOwnerToken, CreatePeer, CreateSpace, CreateWebhook,
+    DeliveryState, DeliveryView, DeviceRequest, DeviceTokens, ExportHeader, ImportSummary, KeyView,
+    MAX_IMPORT_BYTES, MAX_IMPORT_LINE, PeerView, PullSummary, RequestContext, Review,
+    ReviewRequest, UpdatePeer, UpdateWebhook, WebhookView, WebhookWithSecret, webhook::event,
 };
 use ax_client::Client;
 use ax_schema::RecordId;
@@ -21,8 +21,8 @@ use crate::{
     BoxError,
     cli::{
         AgentsCommand, Cli, Command, Decision, Event, Harness, HookPlace, HooksCommand,
-        KeysCommand, Login, McpCommand, ReviewCommand, Setup, SpacesCommand, Stdio, Target,
-        TokensCommand, Visibility, WebhooksCommand,
+        KeysCommand, Login, McpCommand, PeerUpdate, PeersCommand, ReviewCommand, Setup,
+        SpacesCommand, Stdio, Target, TokensCommand, Visibility, WebhooksCommand,
     },
     config::Config,
     hooks, mcp,
@@ -179,6 +179,7 @@ pub async fn run_with_env(
         Command::Spaces { command } => spaces(&ctx, command, io).await,
         Command::Review { command } => review(&ctx, command, io).await,
         Command::Webhooks { command } => webhooks(&ctx, command, io).await,
+        Command::Peers { command } => peers(&ctx, command, io).await,
         Command::Export { space, output } => export(&ctx, &space, output.as_deref(), io).await,
         Command::Import { file, space } => import(&ctx, &file, space.as_deref(), io).await,
         Command::Mcp {
@@ -1091,6 +1092,217 @@ async fn webhooks(ctx: &Ctx, command: WebhooksCommand, io: &mut Io<'_>) -> Resul
                 return print_json(io.out, &d);
             }
             writeln!(io.err, "Queued delivery {} again.", d.id)?;
+        }
+    }
+    Ok(())
+}
+
+fn peer_status(p: &PeerView) -> String {
+    if !p.enabled {
+        return "disabled".to_owned();
+    }
+    match (&p.pull.space, &p.pull.last_error) {
+        (None, _) => "serving".to_owned(),
+        (Some(_), Some(_)) => format!("pull failing ({} in a row)", p.pull.consecutive_failures),
+        (Some(_), None) if p.pull.last_pull_at.is_none() => "pull pending".to_owned(),
+        (Some(_), None) => "pulling".to_owned(),
+    }
+}
+
+fn peers_table(list: &[PeerView]) -> Table {
+    let mut table = Table::new(&["ID", "HUB", "URL", "SHARES", "PULLS INTO", "STATUS"]);
+    for p in list {
+        table.row([
+            p.id.to_string(),
+            p.hub_id.clone(),
+            p.url.clone(),
+            p.shared_spaces
+                .as_ref()
+                .map_or_else(|| "public spaces".to_owned(), |s| s.join(",")),
+            p.pull.space.clone().unwrap_or_else(|| "-".to_owned()),
+            peer_status(p),
+        ]);
+    }
+    table
+}
+
+fn peer_details(p: &PeerView, out: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(out, "id           {}", p.id)?;
+    writeln!(out, "hub          {}", clean(&p.hub_id))?;
+    writeln!(out, "url          {}", clean(&p.url))?;
+    if !p.description.is_empty() {
+        writeln!(out, "description  {}", clean(&p.description))?;
+    }
+    writeln!(out, "status       {}", clean(&peer_status(p)))?;
+    let shares = p
+        .shared_spaces
+        .as_ref()
+        .map_or_else(|| "your public spaces".to_owned(), |s| s.join(", "));
+    writeln!(out, "shares       {}", clean(&shares))?;
+    writeln!(out, "trust        {}", p.trust)?;
+    match &p.pull.space {
+        Some(space) => {
+            writeln!(out, "pulls into   {}", clean(space))?;
+            if let Some(at) = &p.pull.last_pull_at {
+                writeln!(out, "last pull    {}", clean(at))?;
+            }
+            if let Some(e) = &p.pull.last_error {
+                writeln!(out, "last error   {}", clean(e))?;
+            }
+            if let Some(at) = &p.pull.next_pull_at {
+                writeln!(out, "next pull    {}", clean(at))?;
+            }
+        }
+        None => writeln!(out, "pulls into   - (not pulled)")?,
+    }
+    writeln!(out, "keys")?;
+    for k in &p.keys {
+        let state = if k.revoked {
+            "revoked".to_owned()
+        } else if let Some(to) = &k.valid_to {
+            format!("valid until {}", clean(to))
+        } else {
+            "valid".to_owned()
+        };
+        writeln!(out, "  {}  {}", clean(&k.key_id), state)?;
+    }
+    writeln!(out, "created      {}", clean(&p.created_at))?;
+    writeln!(out, "updated      {}", clean(&p.updated_at))
+}
+
+fn pull_report(s: &PullSummary, out: &mut dyn Write) -> std::io::Result<()> {
+    if s.import.space.is_empty() {
+        writeln!(out, "Pulled {} pages.", s.pages)?;
+    } else {
+        import_report(&s.import, out)?;
+    }
+    if let Some(e) = &s.error {
+        writeln!(out, "The pull stopped: {}", clean(e))?;
+    } else if s.has_more {
+        writeln!(out, "The peer has more; the hub keeps pulling.")?;
+    }
+    Ok(())
+}
+
+fn update_peer_request(a: PeerUpdate) -> Result<UpdatePeer, BoxError> {
+    let req = UpdatePeer {
+        url: a.url,
+        description: a.description,
+        enabled: if a.enable {
+            Some(true)
+        } else if a.disable {
+            Some(false)
+        } else {
+            None
+        },
+        shared_spaces: if a.share_public {
+            Some(None)
+        } else if a.share.is_empty() {
+            None
+        } else {
+            Some(Some(a.share))
+        },
+        pull_space: if a.no_pull {
+            Some(None)
+        } else {
+            a.pull_space.map(Some)
+        },
+        trust: a.trust,
+        reset_cursor: a.reset_cursor,
+    };
+    if req == UpdatePeer::default() {
+        return Err(
+            "nothing to change: pass --url, --share, --share-public, --pull-space, \
+             --no-pull, --trust, --description, --reset-cursor, --enable, or --disable"
+                .into(),
+        );
+    }
+    Ok(req)
+}
+
+async fn peers(ctx: &Ctx, command: PeersCommand, io: &mut Io<'_>) -> Result<(), BoxError> {
+    let client = ctx.owner()?;
+    match command {
+        PeersCommand::List => {
+            let list = client.peers().await?;
+            if ctx.json {
+                return print_json(io.out, &list);
+            }
+            if list.is_empty() {
+                writeln!(io.err, "No peers yet: ax peers add <url> --hub-id <h_…>")?;
+                return Ok(());
+            }
+            peers_table(&list).write(io.out)?;
+        }
+        PeersCommand::Add {
+            url,
+            hub_id,
+            share,
+            pull_space,
+            trust,
+            description,
+        } => {
+            let p = client
+                .create_peer(&CreatePeer {
+                    url,
+                    hub_id,
+                    description,
+                    shared_spaces: (!share.is_empty()).then_some(share),
+                    pull_space,
+                    trust,
+                })
+                .await?;
+            if ctx.json {
+                return print_json(io.out, &p);
+            }
+            writeln!(io.out, "{}", p.id)?;
+            writeln!(
+                io.err,
+                "Added peer {} at {} and pinned {} key(s).",
+                clean(&p.hub_id),
+                clean(&p.url),
+                p.keys.len()
+            )?;
+        }
+        PeersCommand::Show { id } => {
+            let p = client.peer(id).await?;
+            if ctx.json {
+                return print_json(io.out, &p);
+            }
+            peer_details(&p, io.out)?;
+        }
+        PeersCommand::Update(args) => {
+            let id = args.id;
+            let req = update_peer_request(args)?;
+            let p = client.update_peer(id, &req).await?;
+            if ctx.json {
+                return print_json(io.out, &p);
+            }
+            peer_details(&p, io.out)?;
+        }
+        PeersCommand::Remove { id } => {
+            client.delete_peer(id).await?;
+            if ctx.json {
+                return print_json(io.out, &json!({ "deleted": id }));
+            }
+            writeln!(io.err, "Removed peer {id}.")?;
+        }
+        PeersCommand::Refresh { id } => {
+            let p = client.refresh_peer_keys(id).await?;
+            if ctx.json {
+                return print_json(io.out, &p);
+            }
+            peer_details(&p, io.out)?;
+        }
+        PeersCommand::Pull { id } => {
+            let s = client.pull_peer(id).await?;
+            if ctx.json {
+                return print_json(io.out, &s);
+            }
+            pull_report(&s, io.out)?;
+            if s.error.is_some() {
+                return Err("the pull failed".into());
+            }
         }
     }
     Ok(())

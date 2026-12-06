@@ -1,19 +1,21 @@
 //! The agentExchange hub server: `/v1` REST + OpenAPI and `/mcp` over
-//! `ax-core` (ADR-0010), owner sign-in (ADR-0025), and the owner web UI
-//! (ADR-0026), with `/fed/v1` to follow.
+//! `ax-core` (ADR-0010), owner sign-in (ADR-0025), the owner web UI
+//! (ADR-0026), and `/fed/v1` for peer hubs over `ax-fed` (ADR-0028).
 //!
 //! [`app`] builds the router with its middleware, so tests drive the same
 //! stack the binary serves.
 
 pub mod api;
 pub mod auth;
+pub mod fed;
 pub mod mcp;
 pub mod problem;
 pub mod web;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use ax_core::Hub;
+use ax_core::{Hub, OutboundTargets};
+use ax_fed::{Federation, PullTiming, Url};
 use axum::{
     Extension, Router,
     extract::{DefaultBodyLimit, Request},
@@ -67,6 +69,38 @@ impl Default for BulkLimits {
     }
 }
 
+/// Federation settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FedOptions {
+    /// The hub's public base URL, which peers sign their requests to. If
+    /// absent, `http://` and the request's `Host` (fine on loopback; set
+    /// it behind TLS or a proxy).
+    pub public_url: Option<Url>,
+    /// Request budget per peer hub on `/fed/v1`.
+    pub rate: RateLimit,
+    /// Which peer URLs are allowed (`Public`: `https://`, public
+    /// addresses only).
+    pub targets: OutboundTargets,
+    /// Pull timing (owner-triggered pulls; the worker is run separately).
+    pub timing: PullTiming,
+}
+
+impl Default for FedOptions {
+    /// No public URL; 120 requests a minute per peer with bursts of 30;
+    /// public peer URLs only.
+    fn default() -> Self {
+        Self {
+            public_url: None,
+            rate: RateLimit {
+                per_minute: std::num::NonZeroU32::new(120).expect("non-zero"),
+                burst: std::num::NonZeroU32::new(30).expect("non-zero"),
+            },
+            targets: OutboundTargets::Public,
+            timing: PullTiming::default(),
+        }
+    }
+}
+
 /// Server settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
@@ -78,6 +112,8 @@ pub struct Options {
     pub allowed_hosts: Vec<String>,
     /// Limits on slow exports and imports.
     pub bulk: BulkLimits,
+    /// Federation.
+    pub federation: FedOptions,
     /// Request budget per client address on the unauthenticated sign-in
     /// endpoints (ADR-0025).
     pub sign_in_rate: RateLimit,
@@ -95,6 +131,7 @@ impl Default for Options {
             rate: RateLimit::default(),
             allowed_hosts: ["localhost", "127.0.0.1", "::1"].map(String::from).to_vec(),
             bulk: BulkLimits::default(),
+            federation: FedOptions::default(),
             sign_in_rate: RateLimit {
                 per_minute: std::num::NonZeroU32::new(60).expect("non-zero"),
                 burst: std::num::NonZeroU32::new(20).expect("non-zero"),
@@ -113,9 +150,29 @@ pub fn app(hub: Arc<Hub>) -> Router {
 /// The hub's HTTP application.
 ///
 /// # Panics
-/// If `options.web_dir` has no `index.html`; check it with
-/// [`web::WebUi::new`] first.
+/// If `options.web_dir` has no `index.html` (check it with
+/// [`web::WebUi::new`] first), or the HTTP client for peers can't be built
+/// (no TLS backend).
 pub fn app_with(hub: Arc<Hub>, options: Options) -> Router {
+    let fed = Federation::new(
+        Arc::clone(&hub),
+        options.federation.targets,
+        options.federation.timing,
+    )
+    .expect("the HTTP client for peers builds");
+    app_with_federation(hub, Arc::new(fed), options)
+}
+
+/// The hub's HTTP application over `fed` (shared with the pull worker).
+///
+/// # Panics
+/// If `options.web_dir` has no `index.html`.
+pub fn app_with_federation(hub: Arc<Hub>, fed: Arc<Federation>, options: Options) -> Router {
+    let fed_state = fed::FedState::new(
+        Arc::clone(&fed),
+        options.federation.public_url,
+        options.federation.rate,
+    );
     let ui = options
         .web_dir
         .as_deref()
@@ -136,6 +193,8 @@ pub fn app_with(hub: Arc<Hub>, options: Options) -> Router {
     ));
     api::routes()
         .merge(sign_in)
+        .layer(Extension(fed))
+        .layer(Extension(fed_state))
         .nest_service("/mcp", mcp)
         .layer(RequestBodyLimitLayer::new(MAX_BODY))
         .layer(TimeoutLayer::with_status_code(
