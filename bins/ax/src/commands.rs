@@ -186,7 +186,7 @@ async fn logout(mut ctx: Ctx, revoke: bool, io: &mut Io<'_>) -> Result<(), BoxEr
         tokens.extend(saved.clone().filter(|s| !tokens.contains(s)));
         for token in &tokens {
             let prefix = revoke_owner_token(&hub, token).await?;
-            writeln!(io.err, "Revoked token {prefix} on the hub.")?;
+            writeln!(io.err, "Revoked token {} on the hub.", clean(&prefix))?;
         }
     }
     if saved.is_some() {
@@ -243,17 +243,18 @@ async fn status(ctx: &Ctx, io: &mut Io<'_>) -> Result<(), BoxError> {
     writeln!(io.out, "hub id   {}", known.hub_id)?;
     match health {
         None => writeln!(io.out, "health   ok")?,
-        Some(e) => writeln!(io.out, "health   failing: {e}")?,
+        Some(e) => writeln!(io.out, "health   failing: {}", clean(&e))?,
     }
     let owner_line = if owner["logged_in"] == false {
         "not logged in (ax login --with-token)".to_owned()
     } else if let Some(e) = owner["error"].as_str() {
-        format!("token refused: {e}")
+        format!("token refused: {}", clean(e))
     } else {
         let expiry = owner["expires_at"].as_str().unwrap_or("never");
         format!(
-            "logged in with {}… (expires {expiry})",
-            owner["token"].as_str().unwrap_or("a token")
+            "logged in with {}… (expires {})",
+            clean(owner["token"].as_str().unwrap_or("a token")),
+            clean(expiry)
         )
     };
     writeln!(io.out, "owner    {owner_line}")?;

@@ -15,6 +15,14 @@ pub fn clean(s: &str) -> Cow<'_, str> {
     })
 }
 
+/// Escape hidden characters in a message that may span lines, such as an
+/// error carrying a hub's problem details: line breaks stay, carriage
+/// returns (which can overwrite a line) are escaped.
+#[must_use]
+pub fn clean_message(s: &str) -> Cow<'_, str> {
+    escape(s, |c| ax_scan::is_hidden(c) || c == '\r')
+}
+
 /// Pretty JSON with hidden characters written as `\u` escapes: the same
 /// JSON value, safe to show in a terminal. (serde escapes only control
 /// characters; JSON structure is ASCII, so hidden characters can only be
@@ -128,6 +136,18 @@ mod tests {
         assert_eq!(
             clean("a\u{202e}b\nc\u{1b}[31m"),
             "a\\u{202e}b\\u{000a}c\\u{001b}[31m"
+        );
+    }
+
+    #[test]
+    fn messages_keep_their_lines() {
+        assert!(matches!(
+            clean_message("conflict (409): held\n  - /fix"),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            clean_message("bad\u{1b}]0;title\u{7}\r\nnext"),
+            "bad\\u{001b}]0;title\\u{0007}\\u{000d}\nnext"
         );
     }
 

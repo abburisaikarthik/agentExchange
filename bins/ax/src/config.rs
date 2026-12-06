@@ -85,7 +85,8 @@ impl Config {
         }
     }
 
-    /// Save to `path`: write a private temporary file beside it, then
+    /// Save to `path`: write a new private temporary file beside it (a
+    /// random name, created exclusively, readable only by you on Unix), then
     /// rename it over the old one.
     ///
     /// # Errors
@@ -99,21 +100,21 @@ impl Config {
             create_private_dir(dir).map_err(io)?;
         }
         let text = toml::to_string(self).unwrap_or_default();
-        let tmp = path.with_extension("toml.tmp");
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp).map_err(io)?;
-        file.write_all(b"# Written by `ax login`. Keep it private: it holds an owner token.\n")
-            .and_then(|()| file.write_all(text.as_bytes()))
-            .and_then(|()| file.sync_all())
+        let dir = match path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        let mut file = tempfile::Builder::new()
+            .prefix(".config.")
+            .suffix(".tmp")
+            .tempfile_in(dir)
             .map_err(io)?;
-        drop(file);
-        std::fs::rename(&tmp, path).map_err(io)
+        let w = file.as_file_mut();
+        w.write_all(b"# Written by `ax login`. Keep it private: it holds an owner token.\n")
+            .and_then(|()| w.write_all(text.as_bytes()))
+            .and_then(|()| w.sync_all())
+            .map_err(io)?;
+        file.persist(path).map(drop).map_err(|e| io(e.error))
     }
 }
 
@@ -153,6 +154,32 @@ mod tests {
         // Saving again replaces the file.
         Config::default().save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), Config::default());
+        // Only the config is left: the temporary file was renamed.
+        let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["config.toml"]);
+    }
+
+    /// A config file someone else could read is replaced by a private one:
+    /// the token is written to a new file, never into the old one.
+    #[cfg(unix)]
+    #[test]
+    fn saving_replaces_a_readable_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        Config {
+            hub: None,
+            owner_token: Some("axo_secret".into()),
+        }
+        .save(&path)
+        .unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

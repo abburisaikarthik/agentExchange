@@ -32,7 +32,8 @@ async fn main() -> ExitCode {
     match ax::run(cli, &mut io).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            // The message can carry a hub's problem details: escape it.
+            eprintln!("error: {}", ax::output::clean_message(&e.to_string()));
             if let Some(hint) = ax::hint(&e) {
                 eprintln!("hint: {hint}");
             }
