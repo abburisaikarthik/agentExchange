@@ -45,6 +45,9 @@ struct Ctx {
     owner_token: Option<String>,
     /// `owner_token` came from `AX_OWNER_TOKEN`.
     owner_token_from_env: bool,
+    /// The hub the saved token belongs to, when it isn't the hub in effect
+    /// (so the saved token isn't used).
+    saved_for_other_hub: Option<String>,
     agent_key: Option<String>,
     json: bool,
 }
@@ -57,10 +60,20 @@ impl Ctx {
     }
 
     fn owner(&self) -> Result<Client, BoxError> {
-        let token = self.owner_token.as_deref().ok_or(
-            "not logged in: run `ax login --with-token` or set AX_OWNER_TOKEN to an owner token",
-        )?;
-        Ok(Client::new(self.hub()?)?.with_token(token)?)
+        let hub = self.hub()?;
+        let Some(token) = self.owner_token.as_deref() else {
+            return Err(match &self.saved_for_other_hub {
+                Some(saved) => format!(
+                    "not logged in to {hub}: the saved owner token is for {saved}; run \
+                     `ax login --with-token --hub {hub}` or set AX_OWNER_TOKEN"
+                )
+                .into(),
+                None => "not logged in: run `ax login --with-token` or set AX_OWNER_TOKEN \
+                         to an owner token"
+                    .into(),
+            });
+        };
+        Ok(Client::new(hub)?.with_token(token)?)
     }
 }
 
@@ -88,15 +101,25 @@ pub async fn run_with_env(
         None => Config::default_path()?,
     };
     let config = Config::load(&config_path)?;
+    let hub = cli.hub.or_else(|| config.hub.clone());
     let env_owner_token = env(OWNER_TOKEN_ENV);
     let owner_token_from_env = env_owner_token.is_some();
-    let owner_token = env_owner_token.or_else(|| config.owner_token.as_deref().and_then(non_empty));
+    // The saved token belongs to the saved hub: never send it to another.
+    let saved_token = config.owner_token.as_deref().and_then(non_empty);
+    let saved_hub = config.hub.as_deref().unwrap_or("an unknown hub");
+    let saved_fits = hub
+        .as_deref()
+        .zip(config.hub.as_deref())
+        .is_some_and(|(hub, saved)| same_hub(hub, saved));
+    let saved_for_other_hub = (saved_token.is_some() && !saved_fits).then(|| saved_hub.to_owned());
+    let owner_token = env_owner_token.or_else(|| saved_token.filter(|_| saved_fits));
     let ctx = Ctx {
-        hub: cli.hub.or_else(|| config.hub.clone()),
+        hub,
         config_path,
         config,
         owner_token,
         owner_token_from_env,
+        saved_for_other_hub,
         agent_key: env(AGENT_KEY_ENV),
         json: cli.json,
     };
@@ -159,6 +182,14 @@ async fn login(mut ctx: Ctx, args: &Login, io: &mut Io<'_>) -> Result<(), BoxErr
     Ok(())
 }
 
+/// Whether two hub URLs name the same hub, as the client would call it.
+fn same_hub(a: &str, b: &str) -> bool {
+    match (Client::new(a), Client::new(b)) {
+        (Ok(a), Ok(b)) => a.base() == b.base(),
+        _ => false,
+    }
+}
+
 /// A credential as sent: trimmed, or `None` if blank.
 fn non_empty(value: &str) -> Option<String> {
     let value = value.trim();
@@ -187,7 +218,8 @@ async fn revoke_owner_token(hub: &str, token: &str) -> Result<String, BoxError> 
 async fn logout(mut ctx: Ctx, revoke: bool, io: &mut Io<'_>) -> Result<(), BoxError> {
     let saved = ctx.config.owner_token.as_deref().and_then(non_empty);
     let from_env = ctx.owner_token_from_env;
-    let Some(active) = ctx.owner_token.clone() else {
+    let env_token = ctx.owner_token.clone().filter(|_| from_env);
+    if env_token.is_none() && saved.is_none() {
         if ctx.json {
             return print_json(
                 io.out,
@@ -196,16 +228,32 @@ async fn logout(mut ctx: Ctx, revoke: bool, io: &mut Io<'_>) -> Result<(), BoxEr
         }
         writeln!(io.err, "Not logged in.")?;
         return Ok(());
-    };
+    }
     let mut revoked = Vec::new();
     if revoke {
-        let hub = ctx.hub()?.to_owned();
-        let mut tokens = vec![active];
-        tokens.extend(saved.clone().filter(|s| !tokens.contains(s)));
-        for token in &tokens {
-            let prefix = revoke_owner_token(&hub, token).await?;
+        // The token in use is ended on the hub in effect; the saved one on
+        // the hub it was saved for.
+        let mut targets = Vec::new();
+        if let Some(token) = env_token {
+            targets.push((ctx.hub()?.to_owned(), token));
+        }
+        if let Some(token) = saved.clone() {
+            let hub = ctx
+                .config
+                .hub
+                .clone()
+                .ok_or("the saved token has no hub; not revoked, still logged in")?;
+            if !targets
+                .iter()
+                .any(|(h, t)| *t == token && same_hub(h, &hub))
+            {
+                targets.push((hub, token));
+            }
+        }
+        for (hub, token) in &targets {
+            let prefix = revoke_owner_token(hub, token).await?;
             if !ctx.json {
-                writeln!(io.err, "Revoked token {} on the hub.", clean(&prefix))?;
+                writeln!(io.err, "Revoked token {} on {hub}.", clean(&prefix))?;
             }
             revoked.push(prefix);
         }
@@ -248,7 +296,11 @@ async fn status(ctx: &Ctx, io: &mut Io<'_>) -> Result<(), BoxError> {
     let health = client.health().await.err().map(|e| e.to_string());
     // `logged_in` only when the hub accepts the token; `state` says why not.
     let owner = match ctx.owner() {
-        Err(_) => json!({ "logged_in": false, "state": "not_logged_in" }),
+        Err(e) => json!({
+            "logged_in": false,
+            "state": "not_logged_in",
+            "detail": e.to_string(),
+        }),
         Ok(owner) => match owner.owner_tokens().await {
             Ok(tokens) => {
                 let current = current_token(&tokens, ctx.owner_token.as_deref());
@@ -289,7 +341,7 @@ async fn status(ctx: &Ctx, io: &mut Io<'_>) -> Result<(), BoxError> {
     }
     let error = clean(owner["error"].as_str().unwrap_or_default()).into_owned();
     let owner_line = if owner["state"] == "not_logged_in" {
-        "not logged in (ax login --with-token)".to_owned()
+        clean(owner["detail"].as_str().unwrap_or("not logged in")).into_owned()
     } else if owner["state"] == "token_refused" {
         format!("token refused: {error} (ax login --with-token)")
     } else if owner["state"] == "unverified" {

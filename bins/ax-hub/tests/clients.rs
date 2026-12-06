@@ -378,6 +378,25 @@ async fn the_cli_manages_agents_keys_tokens_and_review() {
     assert_eq!(status["owner"]["logged_in"], true);
     assert_eq!(status["owner"]["state"], "logged_in");
 
+    // The saved token is only for the hub it was saved for. `elsewhere` is
+    // the same hub on another address, so it would accept the token: the
+    // CLI must not send it.
+    let elsewhere = w.serve().await;
+    let run = ax(&config, &elsewhere, "", &["agents", "list"]).await;
+    let error = run.error.unwrap();
+    assert!(
+        error.contains("the saved owner token is for") && error.contains(&elsewhere),
+        "{error}"
+    );
+    let run = ax_ok(&config, &elsewhere, "", &["--json", "status"]).await;
+    let status: Value = serde_json::from_str(&run.out).unwrap();
+    assert_eq!(status["owner"]["state"], "not_logged_in");
+    // A token from the environment is used for any hub.
+    let run = ax_env(&config, &elsewhere, Some(&w.owner), "", &["agents", "list"]).await;
+    assert!(run.error.is_none(), "{:?}", run.error);
+    // The same hub written differently still matches.
+    ax_ok(&config, &format!("{hub}/"), "", &["agents", "list"]).await;
+
     // Agents and keys.
     let run = ax_ok(
         &config,
@@ -555,10 +574,21 @@ async fn the_cli_manages_agents_keys_tokens_and_review() {
         .await
         .unwrap()
         .secret;
+    // Here the CLI points at `elsewhere`: the token in use is ended there,
+    // the saved one on the hub it was saved for.
     let padded = format!("  {other}\n");
-    let run = ax_env(&config, &hub, Some(&padded), "", &["logout", "--revoke"]).await;
+    let run = ax_env(
+        &config,
+        &elsewhere,
+        Some(&padded),
+        "",
+        &["logout", "--revoke"],
+    )
+    .await;
     assert!(run.error.is_none(), "{:?}", run.error);
     assert_eq!(run.err.matches("Revoked token").count(), 2, "{}", run.err);
+    assert!(run.err.contains(&format!("on {elsewhere}.")), "{}", run.err);
+    assert!(run.err.contains(&format!("on {hub}.")), "{}", run.err);
     assert_eq!(Config::load(&config).unwrap().owner_token, None);
     let other_client = Client::new(&hub).unwrap().with_token(&other).unwrap();
     assert_eq!(
