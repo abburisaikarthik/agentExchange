@@ -1,7 +1,7 @@
 //! The agentExchange hub server.
 //!
 //! - `ax-hub serve`: run the hub (migrations, bootstrap, the embedding
-//!   worker, and `/v1`).
+//!   and webhook workers, and `/v1`).
 //! - `ax-hub owner token`: mint an owner token on the hub host, for the
 //!   CLI or for recovery.
 
@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use ax_core::Hub;
+use ax_core::{Hub, WebhookTargets};
 use ax_crypto::SigningKey;
 use ax_embed::{Embedder, HashEmbedder, LocalEmbedder, LocalModel};
 use ax_store::Store;
@@ -102,6 +102,19 @@ struct Serve {
         default_value = "localhost,127.0.0.1,::1"
     )]
     allowed_hosts: Vec<String>,
+    /// The key webhook secrets are derived from (hex). Created on first
+    /// boot; back it up with the signing key. Changing it changes every
+    /// webhook's secret.
+    #[arg(
+        long,
+        env = "AX_WEBHOOK_KEY_FILE",
+        default_value = "ax-data/webhook.key"
+    )]
+    webhook_key_file: PathBuf,
+    /// Let webhooks use plain http:// and loopback addresses, for
+    /// development and tests only. Other private addresses stay refused.
+    #[arg(long, env = "AX_WEBHOOK_ALLOW_LOOPBACK")]
+    webhook_allow_loopback: bool,
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -132,24 +145,32 @@ async fn main() -> Result<(), BoxError> {
 
 /// Load the signing key, creating it (mode 0600 on Unix) if absent.
 fn load_or_create_key(path: &Path) -> Result<SigningKey, BoxError> {
+    let seed = load_or_create_secret(path, "the hub signing key")?;
+    Ok(SigningKey::from_secret_bytes(&seed))
+}
+
+/// Load a 32-byte secret kept as hex in `path`, creating it (mode 0600 on
+/// Unix) if absent.
+fn load_or_create_secret(path: &Path, what: &str) -> Result<Zeroizing<[u8; 32]>, BoxError> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
-            let seed = Zeroizing::new(
+            let bytes = Zeroizing::new(
                 HEXLOWER
                     .decode(text.trim().as_bytes())
                     .map_err(|e| format!("{}: not a hex key: {e}", path.display()))?,
             );
-            let seed: &[u8; 32] = seed
+            let seed: [u8; 32] = bytes
                 .as_slice()
                 .try_into()
                 .map_err(|_| format!("{}: a key is 32 bytes", path.display()))?;
-            Ok(SigningKey::from_secret_bytes(seed))
+            Ok(Zeroizing::new(seed))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir)?;
             }
-            let key = SigningKey::generate()?;
+            let mut seed = Zeroizing::new([0u8; 32]);
+            getrandom::fill(seed.as_mut_slice())?;
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create_new(true);
             #[cfg(unix)]
@@ -158,12 +179,12 @@ fn load_or_create_key(path: &Path) -> Result<SigningKey, BoxError> {
                 opts.mode(0o600);
             }
             let mut file = opts.open(path)?;
-            let hex = Zeroizing::new(HEXLOWER.encode(key.secret_bytes().as_slice()));
+            let hex = Zeroizing::new(HEXLOWER.encode(seed.as_slice()));
             file.write_all(hex.as_bytes())?;
             file.write_all(b"\n")?;
             file.sync_all()?;
-            tracing::info!(path = %path.display(), "created the hub signing key; back it up");
-            Ok(key)
+            tracing::info!(path = %path.display(), "created {what}; back it up");
+            Ok(seed)
         }
         Err(e) => Err(format!("{}: {e}", path.display()).into()),
     }
@@ -192,7 +213,17 @@ async fn load_embedder(name: &str, cache: Option<PathBuf>) -> Result<Arc<dyn Emb
 async fn serve(args: Serve) -> Result<(), BoxError> {
     let (store, key) = open(&args.common).await?;
     let embedder = load_embedder(&args.embedder, args.model_cache).await?;
-    let mut hub = Hub::new(store, key).with_embedder(embedder);
+    let webhook_key = load_or_create_secret(&args.webhook_key_file, "the webhook key")?;
+    let targets = if args.webhook_allow_loopback {
+        tracing::warn!("webhooks may use http:// and loopback addresses: for development only");
+        WebhookTargets::AllowLoopback
+    } else {
+        WebhookTargets::Public
+    };
+    let mut hub = Hub::new(store, key)
+        .with_embedder(embedder)
+        .with_webhook_key(*webhook_key)
+        .with_webhook_targets(targets);
     hub.bootstrap().await?;
     let (owner, created) = hub.ensure_owner(&args.owner_name).await?;
     if created {
@@ -213,6 +244,11 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
         let stop = shutdown.clone();
         tokio::spawn(async move { hub.run_indexer(INDEX_SWEEP, stop.cancelled()).await })
     };
+    let webhooks = {
+        let hub = Arc::clone(&hub);
+        let stop = shutdown.clone();
+        tokio::spawn(async move { hub.run_webhooks(stop.cancelled()).await })
+    };
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     tracing::info!(addr = %listener.local_addr()?, "listening");
     let stop = shutdown.clone();
@@ -232,6 +268,7 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
         .await?;
     shutdown.cancel();
     indexer.await?;
+    webhooks.await?;
     Ok(())
 }
 

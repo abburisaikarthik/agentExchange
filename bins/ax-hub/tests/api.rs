@@ -791,3 +791,163 @@ async fn stalled_and_trickling_uploads_lose_their_import_slot() {
     assert!(r.body["detail"].as_str().unwrap().contains("too slow"));
     slot_is_free().await;
 }
+
+#[tokio::test]
+async fn owners_manage_webhooks_over_rest() {
+    let Some(w) = world().await else { return };
+    let key = w.agent("a").await;
+    let hooks = "/v1/owner/webhooks";
+
+    // Owner tokens only.
+    let r = w.call(Method::GET, hooks, Some(&key), None).await;
+    assert_problem(&r, StatusCode::FORBIDDEN, "forbidden");
+    let r = w.call(Method::GET, hooks, None, None).await;
+    assert_problem(&r, StatusCode::UNAUTHORIZED, "unauthorized");
+
+    // Refused targets and unknown fields are problem documents.
+    for body in [
+        json!({ "url": "http://example.com/hook", "events": ["question.created"] }),
+        json!({ "url": "https://169.254.169.254/latest", "events": ["question.created"] }),
+        json!({ "url": "https://[::1]/hook", "events": ["question.created"] }),
+        json!({ "url": "https://1.1.1.1/hook", "events": ["webhook.test"] }),
+        json!({ "url": "https://1.1.1.1/hook", "events": [] }),
+    ] {
+        let r = w
+            .call(Method::POST, hooks, Some(&w.owner), Some(body))
+            .await;
+        assert_problem(&r, StatusCode::BAD_REQUEST, "bad_request");
+    }
+    let r = w
+        .call(
+            Method::POST,
+            hooks,
+            Some(&w.owner),
+            Some(json!({ "url": "https://1.1.1.1/hook", "events": ["question.created"], "secret": "whsec_x" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
+
+    // Created: the secret is in this answer only.
+    let r = w
+        .call(
+            Method::POST,
+            hooks,
+            Some(&w.owner),
+            Some(json!({
+                "url": "https://1.1.1.1/hook?token=s3cret",
+                "events": ["question.created", "review.decided"],
+                "description": "ops channel"
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let secret = r.body["secret"].as_str().unwrap().to_owned();
+    assert!(secret.starts_with("whsec_"));
+    let id = r.body["webhook"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(r.body["webhook"]["enabled"], true);
+    assert_eq!(r.body["webhook"]["description"], "ops channel");
+    let one = format!("{hooks}/{id}");
+
+    let r = w.call(Method::GET, hooks, Some(&w.owner), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body.as_array().unwrap().len(), 1);
+    assert!(!r.body.to_string().contains("whsec_"));
+    let r = w.call(Method::GET, &one, Some(&w.owner), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.get("secret").is_none());
+
+    let r = w
+        .call(
+            Method::PATCH,
+            &one,
+            Some(&w.owner),
+            Some(json!({ "enabled": false, "events": ["answer.created"] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["enabled"], false);
+    assert_eq!(r.body["events"], json!(["answer.created"]));
+    let r = w
+        .call(
+            Method::PATCH,
+            &one,
+            Some(&w.owner),
+            Some(json!({ "url": "https://10.0.0.1/hook" })),
+        )
+        .await;
+    assert_problem(&r, StatusCode::BAD_REQUEST, "bad_request");
+
+    let r = w
+        .call(
+            Method::POST,
+            &format!("{one}/rotate-secret"),
+            Some(&w.owner),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let rotated = r.body["secret"].as_str().unwrap();
+    assert!(rotated.starts_with("whsec_") && rotated != secret);
+    assert!(r.body["webhook"]["previous_secret_until"].is_string());
+
+    // A test event waits (no worker here); only failed deliveries retry.
+    let r = w
+        .call(Method::POST, &format!("{one}/test"), Some(&w.owner), None)
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{:?}", r.body);
+    assert_eq!(r.body["event_type"], "webhook.test");
+    assert_eq!(r.body["state"], "pending");
+    let delivery = r.body["id"].as_i64().unwrap();
+    let r = w
+        .call(
+            Method::GET,
+            &format!("{one}/deliveries?limit=5"),
+            Some(&w.owner),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body[0]["id"], delivery);
+    let r = w
+        .call(
+            Method::POST,
+            &format!("{one}/deliveries/{delivery}/retry"),
+            Some(&w.owner),
+            None,
+        )
+        .await;
+    assert_problem(&r, StatusCode::CONFLICT, "conflict");
+    let r = w
+        .call(
+            Method::POST,
+            &format!("{one}/deliveries/abc/retry"),
+            Some(&w.owner),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{:?}", r.body);
+
+    // The audit log names the host, never the URL's path or query.
+    let mut conn = w.hub.store().acquire().await.unwrap();
+    let entries = ax_store::audit::list(&mut conn, 0, 200).await.unwrap();
+    drop(conn);
+    let webhook_entries: Vec<_> = entries
+        .iter()
+        .filter(|e| e.action.starts_with("webhook"))
+        .collect();
+    assert!(webhook_entries.len() >= 4, "{webhook_entries:?}");
+    for e in &webhook_entries {
+        let detail = e.detail.to_string();
+        assert!(
+            !detail.contains("s3cret") && !detail.contains("whsec_"),
+            "{detail}"
+        );
+    }
+
+    let r = w.call(Method::DELETE, &one, Some(&w.owner), None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = w.call(Method::GET, &one, Some(&w.owner), None).await;
+    assert_problem(&r, StatusCode::NOT_FOUND, "not_found");
+    let r = w.call(Method::DELETE, &one, Some(&w.owner), None).await;
+    assert_problem(&r, StatusCode::NOT_FOUND, "not_found");
+}
