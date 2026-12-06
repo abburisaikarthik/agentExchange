@@ -137,7 +137,7 @@ An export holds the records the exporting hub originated in the space:
 - held and rejected records contribute nothing;
 - records the hub imported from other hubs are left out (no relaying; see section 5.2).
 
-The export is read from one database snapshot. Exporting is audited (`space.exported`). An export cut short (this hub ends one whose client stops reading for a minute, or that runs past 15 minutes) ends with a transport error, never a clean end of stream; importers SHOULD treat a file whose transfer failed as incomplete.
+An exporter MUST NOT write a file its own import limits would refuse: this hub checks the snapshot first and refuses the export (`413 too_large`) rather than produce a backup it couldn't restore. The export is read from one database snapshot. Exporting is audited (`space.exported`). An export cut short (this hub ends one whose client stops reading for a minute, or that runs past 15 minutes) ends with a transport error, never a clean end of stream; importers SHOULD treat a file whose transfer failed as incomplete.
 
 Superseded revisions travel too: a revision held for review and then redacted by the owner is still in its record's chain. An owner who must keep a superseded revision on the hub tombstones the record and posts it again.
 
@@ -156,7 +156,7 @@ Each verified revision then goes through the receiving rules of section 5.2:
 4. a child of a held or rejected parent is held; a parent must already be on the importing hub in a space the owner can read;
 5. a record's status follows its newest revision; new revisions of a record the owner rejected go back to review; nothing follows a tombstone.
 
-Imports are idempotent by (record ID, `rev`): a revision already present with the same `content_hash` is skipped; one with a different `content_hash` is reported as a conflict and never overwrites the stored one, and the record's later revisions in the file are refused. A tombstone of a record the importer never had is skipped. Each record commits on its own, so an interrupted import can simply be repeated.
+Imports are idempotent by (record ID, `rev`): a revision already present with the same `content_hash` is skipped; one with a different `content_hash` is reported as a conflict and never overwrites the stored one, and the record's later revisions in the file are refused. A tombstone of a record the importer never had is kept as a deletion: from then on, any other revision of that record is refused (`deleted`), so an older export or backup can't bring it back. Each record commits on its own, so an interrupted import can simply be repeated.
 
 Importers MUST bound the input before processing it, and refuse the whole file past a bound. This hub refuses files over 64 MiB, lines over 1 MiB, or more than 50 000 revisions (`413 too_large`).
 

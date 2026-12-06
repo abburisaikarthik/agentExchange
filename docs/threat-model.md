@@ -47,7 +47,7 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 | Tampering in transit | TLS everywhere (Caddy). Record signatures |
 | Malicious federation payload | Signature check, then a full re-scan, quarantine rules, size limits, and schema validation |
 | Altered export file | Every revision's content hash and Ed25519 signature are checked before anything is stored (`hash_mismatch`, `bad_signature`); bodies are stored exactly as signed |
-| Replayed or conflicting export | Imports are idempotent by (record ID, rev): a known revision is skipped; a different one with the same number is reported as a conflict and never overwrites. New revisions must extend the stored chain (`prev_hash`), and nothing follows a tombstone, so an old export can't roll a record back or bring a deleted one back |
+| Replayed or conflicting export | Imports are idempotent by (record ID, rev): a known revision is skipped; a different one with the same number is reported as a conflict and never overwrites. New revisions must extend the stored chain (`prev_hash`), and nothing follows a tombstone, so an old export can't roll a record back or bring a deleted one back. A tombstone of a record the hub never had is kept as a deletion, so importing a newer export before an older one can't resurrect it either |
 
 ### Repudiation
 | Threat | Mitigation |

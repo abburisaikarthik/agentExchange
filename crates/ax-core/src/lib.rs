@@ -44,7 +44,8 @@ pub use owner::OwnerCaller;
 pub use search::SearchTuning;
 pub use transfer::{
     EXPORT_SLOTS, EXPORT_SLOTS_PER_OWNER, Export, ExportCursor, ExportLimits, ExportPages,
-    IMPORT_SLOTS, IMPORT_SLOTS_PER_OWNER, Incoming, Refusal, Slot, TrustedKeys, verify_revision,
+    IMPORT_SLOTS, IMPORT_SLOTS_PER_OWNER, Incoming, Refusal, Slot, TransferLimits, TrustedKeys,
+    verify_revision,
 };
 
 /// The hub core. Cheap to share behind an `Arc`.
@@ -59,6 +60,7 @@ pub struct Hub {
     index_signal: Arc<tokio::sync::Notify>,
     exports: Arc<transfer::Slots>,
     imports: Arc<transfer::Slots>,
+    transfer: transfer::TransferLimits,
 }
 
 impl std::fmt::Debug for Hub {
@@ -116,7 +118,16 @@ impl Hub {
                 transfer::IMPORT_SLOTS,
                 transfer::IMPORT_SLOTS_PER_OWNER,
             )),
+            transfer: transfer::TransferLimits::default(),
         }
+    }
+
+    /// Use other export and import size limits than the defaults (the
+    /// `ax_api` ones), for both directions.
+    #[must_use]
+    pub const fn with_transfer_limits(mut self, limits: transfer::TransferLimits) -> Self {
+        self.transfer = limits;
+        self
     }
 
     /// Use `embedder` for the vector pass.

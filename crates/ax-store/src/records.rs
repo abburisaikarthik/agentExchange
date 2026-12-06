@@ -429,6 +429,78 @@ pub async fn get(conn: &mut PgConnection, id: &RecordId) -> Result<RecordRow> {
     record_from_row(&row)
 }
 
+/// A record deleted on its origin hub before this hub had it: the
+/// tombstone's identity, kept so the record can't come back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deletion {
+    /// The space the tombstone was imported into.
+    pub space_id: Uuid,
+    /// The tombstone's revision.
+    pub rev: u32,
+    /// The tombstone's content hash.
+    pub content_hash: ContentHash,
+}
+
+/// Serialize work on one record ID until the transaction ends, whether or
+/// not the record exists yet (`FOR UPDATE` locks only rows that do).
+///
+/// # Errors
+/// Storage errors.
+pub async fn lock_id(conn: &mut PgConnection, id: &RecordId) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(id.to_string())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// The deletion recorded for a record this hub never had, if any.
+///
+/// # Errors
+/// Storage errors.
+pub async fn deletion(conn: &mut PgConnection, id: &RecordId) -> Result<Option<Deletion>> {
+    let row = sqlx::query("SELECT space_id, rev, content_hash FROM deleted_records WHERE id = $1")
+        .bind(id.to_string())
+        .fetch_optional(conn)
+        .await?;
+    row.map(|row| {
+        Ok(Deletion {
+            space_id: row.try_get("space_id")?,
+            rev: to_u32(row.try_get("rev")?)?,
+            content_hash: row
+                .try_get::<String, _>("content_hash")?
+                .parse()
+                .map_err(corrupt)?,
+        })
+    })
+    .transpose()
+}
+
+/// Record that `tombstone` deleted a record this hub never had, in
+/// `space`. Revisions of that record are refused from then on.
+///
+/// # Errors
+/// Storage errors.
+pub async fn record_deletion(
+    conn: &mut PgConnection,
+    tombstone: &Envelope,
+    space: Uuid,
+) -> Result<()> {
+    let u = &tombstone.unsigned;
+    sqlx::query(
+        "INSERT INTO deleted_records (id, origin, space_id, rev, content_hash)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(u.id.to_string())
+    .bind(u.origin.to_string())
+    .bind(space)
+    .bind(to_i32(u.rev)?)
+    .bind(tombstone.content_hash.to_string())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Get a record row, locking it for the rest of the transaction.
 ///
 /// # Errors

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use ax_core::{
     Caller, CoreError, CreateAgent, EXPORT_SLOTS, ExportLimits, Hub, IMPORT_SLOTS, OwnerCaller,
-    PostSolution, ReportOutcome, Review,
+    PostSolution, ReportOutcome, Review, TransferLimits,
 };
 use ax_crypto::{ContentHash, HubId, SigningKey, token_hash};
 use ax_schema::{
@@ -694,7 +694,8 @@ async fn conflicts_gaps_and_tombstones() {
         .unwrap();
     assert_eq!(codes(&s), vec!["parent_missing"], "{s:?}");
 
-    // A tombstone deletes; one for a record this hub never had is skipped.
+    // A tombstone deletes; one for a record this hub never had is kept as a
+    // deletion (see `an_old_export_cant_bring_a_deleted_record_back`).
     let tomb = origin.seal(origin.unsigned(
         &q,
         2,
@@ -720,7 +721,7 @@ async fn conflicts_gaps_and_tombstones() {
         )
         .await
         .unwrap();
-    assert_eq!((s.imported, s.skipped, s.rejected), (1, 1, 0), "{s:?}");
+    assert_eq!((s.imported, s.skipped, s.rejected), (2, 0, 0), "{s:?}");
     assert_eq!(status_of(&b.hub, &q).await, RecordStatus::Deleted);
     assert!(b.hub.get(&b.agent, &q).await.is_err());
     // Nothing follows a tombstone.
@@ -1018,4 +1019,144 @@ async fn imports_run_one_per_owner_and_two_per_hub() {
     drop((slot, held));
     a.hub.import_file(&c, None, &file).await.unwrap();
     a.hub.import_file(&a.owner, None, &file).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_old_export_cant_bring_a_deleted_record_back() {
+    let Some(b) = side().await else { return };
+    let origin = Origin::new();
+    let header = origin.header(&[]);
+    let q = RecordId::generate(&origin.hub);
+    let r1 = origin.seal(origin.unsigned(&q, 1, KindName::question(), None, None, question(ERR)));
+    let tomb = origin.seal(origin.unsigned(
+        &q,
+        2,
+        KindName::tombstone(),
+        None,
+        Some(&r1.content_hash),
+        json!({ "reason": "author_withdrawn" }),
+    ));
+    let newer = file_of(&header, &[tomb.to_json()]);
+    let older = file_of(&header, &[r1.to_json()]);
+    let deletions = "SELECT count(*) FROM deleted_records";
+
+    // The newer export first: the record was deleted before this hub had
+    // it, so only the deletion is kept, and audited.
+    let s = b.hub.import_file(&b.owner, None, &newer).await.unwrap();
+    assert_eq!((s.imported, s.skipped, s.rejected), (1, 0, 0), "{s:?}");
+    assert_eq!(count(&b.hub, deletions).await, 1);
+    assert_eq!(
+        count(
+            &b.hub,
+            "SELECT count(*) FROM audit_log WHERE action = 'record.imported'"
+        )
+        .await,
+        1
+    );
+
+    // The older export after it: the record stays deleted.
+    let s = b.hub.import_file(&b.owner, None, &older).await.unwrap();
+    assert_eq!(codes(&s), vec!["deleted"], "{s:?}");
+    assert!(s.rejections[0].reason.contains("can't come back"), "{s:?}");
+    assert_eq!(count(&b.hub, "SELECT count(*) FROM records").await, 0);
+    assert!(b.hub.get(&b.agent, &q).await.is_err());
+
+    // The whole chain at once: the tombstone is known, revision 1 refused.
+    let both = file_of(&header, &[r1.to_json(), tomb.to_json()]);
+    let s = b.hub.import_file(&b.owner, None, &both).await.unwrap();
+    assert_eq!((s.imported, s.skipped), (0, 1), "{s:?}");
+    assert_eq!(codes(&s), vec!["deleted"], "{s:?}");
+
+    // Re-importing the newer export changes nothing.
+    let s = b.hub.import_file(&b.owner, None, &newer).await.unwrap();
+    assert_eq!((s.imported, s.skipped, s.rejected), (0, 1, 0), "{s:?}");
+    assert_eq!(count(&b.hub, deletions).await, 1);
+
+    // A deletion in one owner's space is not another owner's to undo.
+    let other = other_owner(&b, "other").await;
+    let s = b.hub.import_file(&other, None, &older).await.unwrap();
+    assert_eq!(codes(&s), vec!["forbidden"], "{s:?}");
+    assert_eq!(count(&b.hub, "SELECT count(*) FROM records").await, 0);
+}
+
+#[tokio::test]
+async fn exports_stay_within_what_an_import_takes() {
+    let Some(a) = side().await else { return };
+    for i in 0..3 {
+        a.hub
+            .post_solution(
+                &a.agent,
+                PostSolution {
+                    question: question(&format!("{ERR} ({i})")),
+                    answer: answer("python -m pip install -U setuptools"),
+                    space: None,
+                    confirm_new: true,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    // Six revisions. The limits apply to the file as the endpoint writes
+    // it, header included.
+    let (_, lines, file) = export(&a, "default").await;
+    assert_eq!(lines.len(), 6);
+    let longest = file
+        .split(|b| *b == b'\n')
+        .skip(1)
+        .map(<[u8]>::len)
+        .max()
+        .unwrap();
+    let exact = TransferLimits {
+        max_bytes: file.len(),
+        max_line: longest,
+        max_revisions: 6,
+    };
+    let audited = "SELECT count(*) FROM audit_log WHERE action = 'space.exported'";
+    let before = count(&a.hub, audited).await;
+    // Exactly at every limit: exported, and the file imports under the
+    // same limits.
+    let Side {
+        _db,
+        mut hub,
+        owner,
+        ..
+    } = a;
+    hub = hub.with_transfer_limits(exact);
+    drop(hub.export_space(&owner, "default").await.unwrap());
+    let s = hub.import_file(&owner, None, &file).await.unwrap();
+    assert_eq!((s.skipped, s.rejected), (6, 0), "{s:?}");
+    for (limits, what) in [
+        (
+            TransferLimits {
+                max_revisions: 5,
+                ..exact
+            },
+            "more than 5 revisions",
+        ),
+        (
+            TransferLimits {
+                max_bytes: file.len() - 1,
+                ..exact
+            },
+            "larger than",
+        ),
+        (
+            TransferLimits {
+                max_line: longest - 1,
+                ..exact
+            },
+            "longer than",
+        ),
+    ] {
+        hub = hub.with_transfer_limits(limits);
+        let err = hub.export_space(&owner, "default").await.unwrap_err();
+        assert_eq!(err.code(), "too_large", "{err}");
+        assert!(err.to_string().contains(what), "{err}");
+        assert!(err.to_string().contains("couldn't be restored"), "{err}");
+        // The same file is refused by an import under the same limits.
+        let err = hub.import_file(&owner, None, &file).await.unwrap_err();
+        assert_eq!(err.code(), "too_large", "{err}");
+    }
+    // Refused exports aren't audited as exports.
+    assert_eq!(count(&hub, audited).await, before + 1);
 }

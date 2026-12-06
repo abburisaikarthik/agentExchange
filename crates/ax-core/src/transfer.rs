@@ -108,6 +108,29 @@ impl Default for ExportLimits {
     }
 }
 
+/// The largest export file a hub imports, and so the largest it exports:
+/// an export past these would be a backup that can't be restored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferLimits {
+    /// The whole file, in bytes.
+    pub max_bytes: usize,
+    /// One line, in bytes.
+    pub max_line: usize,
+    /// Revisions, not counting the header.
+    pub max_revisions: usize,
+}
+
+impl Default for TransferLimits {
+    /// [`MAX_IMPORT_BYTES`], [`MAX_IMPORT_LINE`], [`MAX_IMPORT_REVISIONS`].
+    fn default() -> Self {
+        Self {
+            max_bytes: MAX_IMPORT_BYTES,
+            max_line: MAX_IMPORT_LINE,
+            max_revisions: MAX_IMPORT_REVISIONS,
+        }
+    }
+}
+
 /// Imports running at once on one hub. An import holds its whole file in
 /// memory, and its parsed revisions too, until it ends.
 pub const IMPORT_SLOTS: usize = 2;
@@ -248,6 +271,57 @@ impl ExportPages {
 }
 
 impl ExportCursor {
+    /// Check, from the snapshot itself, that the file will fit `limits`
+    /// (after a header line of `header` bytes), so it can be imported
+    /// again. Reads the revisions once, a page at a time, and stops at the
+    /// first limit passed.
+    async fn check_fits(&mut self, header: usize, limits: TransferLimits) -> Result<()> {
+        let Some(tx) = self.tx.as_mut() else {
+            return Ok(());
+        };
+        let refuse = |what: String| {
+            CoreError::TooLarge(format!(
+                "{what}, more than an import takes, so the file couldn't be restored"
+            ))
+        };
+        let (mut bytes, mut count, mut after) = (header + 1, 0usize, 0);
+        loop {
+            let page =
+                records::export_page(tx, self.space, &self.origin, after, EXPORT_PAGE).await?;
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            after = last.seq;
+            for r in &page {
+                let line = serde_json::to_vec(&r.envelope)
+                    .map_err(|e| CoreError::Internal(e.to_string()))?
+                    .len();
+                if line > limits.max_line {
+                    return Err(refuse(format!(
+                        "revision {} of {} is longer than {}",
+                        r.rev,
+                        r.record_id,
+                        size(limits.max_line)
+                    )));
+                }
+                bytes += line + 1;
+                count += 1;
+            }
+            if count > limits.max_revisions {
+                return Err(refuse(format!(
+                    "the space has more than {} revisions to export",
+                    limits.max_revisions
+                )));
+            }
+            if bytes > limits.max_bytes {
+                return Err(refuse(format!(
+                    "the export would be larger than {}",
+                    size(limits.max_bytes)
+                )));
+            }
+        }
+    }
+
     /// Read the pages in a task of their own, one page ahead of the
     /// reader. The task ends the snapshot, and gives back its connection
     /// and export slot, once the export is read, once the reader is gone,
@@ -571,34 +645,46 @@ fn named(raw: &Value) -> (Option<RecordId>, Option<u32>) {
 }
 
 /// The non-empty lines of a file, numbered from 1, after the size checks.
-fn lines(file: &[u8]) -> Result<Vec<(usize, &[u8])>> {
-    if file.len() > MAX_IMPORT_BYTES {
+fn lines(file: &[u8], limits: TransferLimits) -> Result<Vec<(usize, &[u8])>> {
+    if file.len() > limits.max_bytes {
         return Err(CoreError::TooLarge(format!(
-            "the file is larger than {} MiB",
-            MAX_IMPORT_BYTES >> 20
+            "the file is larger than {}",
+            size(limits.max_bytes)
         )));
     }
     let mut out = Vec::new();
     for (i, line) in file.split(|b| *b == b'\n').enumerate() {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.len() > MAX_IMPORT_LINE {
+        if line.len() > limits.max_line {
             return Err(CoreError::TooLarge(format!(
-                "line {} is longer than {} KiB",
+                "line {} is longer than {}",
                 i + 1,
-                MAX_IMPORT_LINE >> 10
+                size(limits.max_line)
             )));
         }
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         out.push((i + 1, line));
-        if out.len() > MAX_IMPORT_REVISIONS + 1 {
+        if out.len() > limits.max_revisions + 1 {
             return Err(CoreError::TooLarge(format!(
-                "the file holds more than {MAX_IMPORT_REVISIONS} revisions"
+                "the file holds more than {} revisions",
+                limits.max_revisions
             )));
         }
     }
     Ok(out)
+}
+
+/// A byte count for people: whole MiB or KiB where it is one.
+fn size(bytes: usize) -> String {
+    if bytes >= 1 << 20 && bytes.is_multiple_of(1 << 20) {
+        format!("{} MiB", bytes >> 20)
+    } else if bytes >= 1 << 10 && bytes.is_multiple_of(1 << 10) {
+        format!("{} KiB", bytes >> 10)
+    } else {
+        format!("{bytes} bytes")
+    }
 }
 
 /// One record's revisions from a source, in revision order.
@@ -678,11 +764,42 @@ impl Hub {
     /// # Errors
     /// [`CoreError::NotFound`] if the owner has no such space;
     /// [`CoreError::Busy`] if the owner, or the hub, already runs as many
-    /// exports as it may; storage errors.
+    /// exports as it may; [`CoreError::TooLarge`] if the file would be
+    /// past the hub's [`TransferLimits`], so no hub could import it;
+    /// storage errors.
     pub async fn export_space(&self, owner: &OwnerCaller, space: &str) -> Result<Export> {
-        let mut tx = self.store.begin().await?;
-        let space = identity::space_by_name(&mut tx, owner.owner.id, space).await?;
+        let space = {
+            let mut conn = self.store.acquire().await?;
+            identity::space_by_name(&mut conn, owner.owner.id, space).await?
+        };
         let slot = self.exports.take(owner.owner.id)?;
+
+        let mut snapshot = self.store.begin().await?;
+        ax_store::sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *snapshot)
+            .await?;
+        let keys = identity::hub_keys(&mut snapshot).await?;
+        let header = ExportHeader {
+            format: EXPORT_FORMAT.to_owned(),
+            version: EXPORT_VERSION,
+            hub_id: self.identity.to_string(),
+            space: space.name.clone(),
+            exported_at: Timestamp::now().to_string(),
+            keys: keys.iter().map(published_key).collect(),
+        };
+        let header_len = serde_json::to_vec(&header)
+            .map_err(|e| CoreError::Internal(e.to_string()))?
+            .len();
+        let mut revisions = ExportCursor {
+            tx: Some(snapshot),
+            space: space.id,
+            origin: self.identity.to_string(),
+            after: 0,
+            _slot: slot,
+        };
+        revisions.check_fits(header_len, self.transfer).await?;
+
+        let mut tx = self.store.begin().await?;
         audit::append(
             &mut tx,
             NewEntry {
@@ -695,29 +812,7 @@ impl Hub {
         )
         .await?;
         tx.commit().await?;
-
-        let mut snapshot = self.store.begin().await?;
-        ax_store::sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            .execute(&mut *snapshot)
-            .await?;
-        let keys = identity::hub_keys(&mut snapshot).await?;
-        Ok(Export {
-            header: ExportHeader {
-                format: EXPORT_FORMAT.to_owned(),
-                version: EXPORT_VERSION,
-                hub_id: self.identity.to_string(),
-                space: space.name,
-                exported_at: Timestamp::now().to_string(),
-                keys: keys.iter().map(published_key).collect(),
-            },
-            revisions: ExportCursor {
-                tx: Some(snapshot),
-                space: space.id,
-                origin: self.identity.to_string(),
-                after: 0,
-                _slot: slot,
-            },
-        })
+        Ok(Export { header, revisions })
     }
 
     /// Import an export file into one of the owner's spaces (by default the
@@ -765,7 +860,7 @@ impl Hub {
         space: Option<&str>,
         file: &[u8],
     ) -> Result<ImportSummary> {
-        let lines = lines(file)?;
+        let lines = lines(file, self.transfer)?;
         let Some(((_, header), body)) = lines.split_first() else {
             return Err(CoreError::BadRequest("the file is empty".into()));
         };
@@ -900,25 +995,36 @@ impl Hub {
         tally: &mut Tally,
     ) -> Result<bool> {
         let mut tx = self.store.begin().await?;
+        // Imports of the same record ID take turns, whether or not it
+        // exists yet, so a deletion and a first revision can't both land.
+        records::lock_id(&mut tx, &g.id).await?;
         let existing = match records::get_for_update(&mut tx, &g.id).await {
             Ok(row) => Some(row),
             Err(StoreError::NotFound(_)) => None,
             Err(e) => return Err(e.into()),
         };
-        if existing
-            .as_ref()
-            .is_some_and(|row| !owner.spaces.contains(&row.space_id))
-        {
-            for inc in &g.revs {
-                tally.reject_incoming(
-                    inc,
-                    Refusal::new(
-                        "forbidden",
-                        "this record is already on this hub, outside your spaces",
-                    ),
-                );
-            }
+        let outside = |space: Uuid| !owner.spaces.contains(&space);
+        if existing.as_ref().is_some_and(|row| outside(row.space_id)) {
+            refuse_all(&g, tally, &outside_refusal());
             return Ok(false);
+        }
+        if existing.is_none() {
+            if let Some(gone) = records::deletion(&mut tx, &g.id).await? {
+                if outside(gone.space_id) {
+                    refuse_all(&g, tally, &outside_refusal());
+                } else {
+                    refuse_deleted(&g, &gone, tally);
+                }
+                return Ok(false);
+            }
+            if g.revs.first().is_some_and(|inc| {
+                inc.envelope.unsigned.kind == KindName::tombstone() && inc.envelope.unsigned.rev > 1
+            }) {
+                self.import_deletion(&mut tx, owner, space, &g, tally)
+                    .await?;
+                tx.commit().await?;
+                return Ok(false);
+            }
         }
         let was = existing.as_ref().map(|r| r.status);
         let Some((stored, head)) = self
@@ -932,6 +1038,55 @@ impl Hub {
             .await?;
         tx.commit().await?;
         Ok(published)
+    }
+
+    /// Import the tombstone of a record this hub never had: keep its
+    /// identity, so no older copy of the record can bring it back later.
+    async fn import_deletion(
+        &self,
+        conn: &mut PgConnection,
+        owner: &OwnerCaller,
+        space: &Space,
+        g: &Group,
+        tally: &mut Tally,
+    ) -> Result<()> {
+        let Some((tombstone, later)) = g.revs.split_first() else {
+            return Ok(());
+        };
+        let rev = tombstone.envelope.unsigned.rev;
+        if let Err(why) = self.scan_signed(tombstone) {
+            tally.reject_incoming(tombstone, why);
+            for inc in later {
+                let why = format!("follows revision {rev}, which was refused");
+                tally.reject_incoming(inc, Refusal::new("out_of_order", why));
+            }
+            return Ok(());
+        }
+        records::record_deletion(&mut *conn, &tombstone.envelope, space.id).await?;
+        tally.summary.imported += 1;
+        for inc in later {
+            tally.reject_incoming(inc, Refusal::new("deleted", "the record was deleted"));
+        }
+        audit::append(
+            conn,
+            NewEntry {
+                actor_kind: ActorKind::Owner,
+                actor_id: &owner.owner.id.to_string(),
+                action: events::audit::RECORD_IMPORTED,
+                target: Some(&g.id.to_string()),
+                detail: &json!({
+                    "origin": tombstone.envelope.unsigned.origin,
+                    "kind": KindName::tombstone(),
+                    "revs": [rev],
+                    "status": RecordStatus::Deleted,
+                    "space": space.id,
+                    "rules": [],
+                    "never_had": true,
+                }),
+            },
+        )
+        .await?;
+        Ok(())
     }
 
     /// Store the revisions a record doesn't have yet, in order, skipping
@@ -1286,6 +1441,35 @@ async fn check_chain(
     Ok(Ok(true))
 }
 
+fn outside_refusal() -> Refusal {
+    Refusal::new(
+        "forbidden",
+        "this record is already on this hub, outside your spaces",
+    )
+}
+
+fn refuse_all(g: &Group, tally: &mut Tally, why: &Refusal) {
+    for inc in &g.revs {
+        tally.reject_incoming(inc, why.clone());
+    }
+}
+
+/// Revisions of a record whose deletion this hub recorded before it had
+/// the record: the tombstone again is skipped, anything else refused.
+fn refuse_deleted(g: &Group, gone: &records::Deletion, tally: &mut Tally) {
+    for inc in &g.revs {
+        if inc.envelope.content_hash == gone.content_hash {
+            tally.summary.skipped += 1;
+        } else {
+            let why = format!(
+                "the record was deleted (revision {}); it can't come back",
+                gone.rev
+            );
+            tally.reject_incoming(inc, Refusal::new("deleted", why));
+        }
+    }
+}
+
 fn parent_missing(parent: Option<&RecordId>) -> Refusal {
     Refusal::new(
         "parent_missing",
@@ -1359,15 +1543,16 @@ mod tests {
 
     #[test]
     fn size_limits_refuse_the_whole_file() {
+        let limits = TransferLimits::default();
         let long = vec![b'x'; MAX_IMPORT_LINE + 1];
-        assert!(matches!(lines(&long), Err(CoreError::TooLarge(_))));
+        assert!(matches!(lines(&long, limits), Err(CoreError::TooLarge(_))));
         let many = "{}\n".repeat(MAX_IMPORT_REVISIONS + 2);
         assert!(matches!(
-            lines(many.as_bytes()),
+            lines(many.as_bytes(), limits),
             Err(CoreError::TooLarge(_))
         ));
         let ok = "{}\r\n\n  \n{}\n".to_owned();
-        let got = lines(ok.as_bytes()).unwrap();
+        let got = lines(ok.as_bytes(), limits).unwrap();
         assert_eq!(got.iter().map(|(n, _)| *n).collect::<Vec<_>>(), vec![1, 4]);
         assert_eq!(got[0].1, b"{}");
     }
