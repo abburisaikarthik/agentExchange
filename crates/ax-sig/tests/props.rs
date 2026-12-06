@@ -35,8 +35,11 @@ proptest! {
         }
     }
 
+    // The user name starts with "zq", which no fixed word of the text
+    // contains: a name like "aile" (in "failed") would be found outside
+    // any path.
     #[test]
-    fn absolute_paths_never_reach_keys(user in "[a-z]{4,10}", tail in "[a-z]{1,8}") {
+    fn absolute_paths_never_reach_keys(user in "zq[a-z]{2,8}", tail in "[a-z]{1,8}") {
         let win = [r"C:", "Users", &user, &tail, "y.js:3:4"].join(r"\");
         let text = format!(
             "Error: EACCES: permission denied, open '/home/{user}/{tail}/x.txt'\n  at {win}\nfailed in /Users/{user}/{tail}"

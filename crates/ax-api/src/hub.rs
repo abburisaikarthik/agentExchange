@@ -32,7 +32,7 @@ pub struct PublishedKey {
 pub struct WellKnown {
     /// Hub ID (`h_…`), the fingerprint of the identity key.
     pub hub_id: String,
-    /// Federation protocols this hub serves (none until federation ships).
+    /// Federation protocols this hub serves (`fed/v1`).
     #[serde(default)]
     pub protocols: Vec<String>,
     /// Signing keys, current and past.
@@ -49,4 +49,7 @@ pub struct Endpoints {
     pub api: String,
     /// OpenAPI document.
     pub openapi: String,
+    /// The federation feed (`fed/v1`), for peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed: Option<String>,
 }

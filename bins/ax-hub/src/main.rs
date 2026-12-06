@@ -1,8 +1,8 @@
 //! The agentExchange hub server.
 //!
-//! - `ax-hub serve`: run the hub (migrations, bootstrap, the embedding
-//!   and webhook workers, `/v1`, and the web UI). While no owner exists it
-//!   logs a one-time setup token for `/setup`.
+//! - `ax-hub serve`: run the hub (migrations, bootstrap, the embedding,
+//!   webhook, and federation workers, `/v1`, `/fed/v1`, and the web UI).
+//!   While no owner exists it logs a one-time setup token for `/setup`.
 //! - `ax-hub owner token`: mint an owner token on the hub host, for
 //!   automation or recovery.
 //! - `ax-hub owner recover`: a one-time token to register a new passkey
@@ -20,11 +20,12 @@ use std::{
     time::Duration,
 };
 
-use ax_core::{Hub, WebhookTargets};
+use ax_core::{Hub, OutboundTargets, WebhookTargets};
 use ax_crypto::SigningKey;
 use ax_embed::{Embedder, HashEmbedder, LocalEmbedder, LocalModel};
+use ax_fed::{Federation, PullTiming, Url};
 use ax_store::Store;
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgAction, Args, Parser, Subcommand, builder::BoolishValueParser};
 use data_encoding::HEXLOWER;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -103,9 +104,12 @@ struct Serve {
     /// Model cache directory (defaults to the per-user cache).
     #[arg(long, env = "AX_MODEL_CACHE")]
     model_cache: Option<PathBuf>,
-    /// The URL browsers reach the hub at (an origin, no path): its host is
-    /// the passkey relying-party ID, and state-changing browser requests
-    /// must come from it. Defaults to `http://localhost:<port of --bind>`.
+    /// The URL browsers and peer hubs reach the hub at (an origin, no
+    /// path): its host is the passkey relying-party ID, state-changing
+    /// browser requests must come from it, and peers sign their requests to
+    /// it. Defaults to `http://localhost:<port of --bind>` for browsers;
+    /// without it, peers must reach the hub at `http://<Host>`. Set it
+    /// behind TLS or a proxy.
     #[arg(long, env = "AX_PUBLIC_URL")]
     public_url: Option<String>,
     /// The built web UI (`web/dist`). Without it the hub serves the API
@@ -143,8 +147,21 @@ struct Serve {
     webhook_key_file: PathBuf,
     /// Let webhooks use plain http:// and loopback addresses, for
     /// development and tests only. Other private addresses stay refused.
-    #[arg(long, env = "AX_WEBHOOK_ALLOW_LOOPBACK")]
+    #[arg(long, env = "AX_WEBHOOK_ALLOW_LOOPBACK", action = ArgAction::SetTrue, value_parser = BoolishValueParser::new())]
     webhook_allow_loopback: bool,
+    /// Let peer URLs use plain http:// and loopback addresses, for
+    /// development and tests only. Other private addresses stay refused.
+    #[arg(long, env = "AX_PEER_ALLOW_LOOPBACK", action = ArgAction::SetTrue, value_parser = BoolishValueParser::new())]
+    peer_allow_loopback: bool,
+    /// Sustained /fed/v1 requests per minute per peer hub.
+    #[arg(long, env = "AX_PEER_RATE_PER_MINUTE", default_value = "120")]
+    peer_rate_per_minute: NonZeroU32,
+    /// Burst size per peer hub.
+    #[arg(long, env = "AX_PEER_RATE_BURST", default_value = "30")]
+    peer_rate_burst: NonZeroU32,
+    /// Seconds between pulls of a peer whose feed was read to the end.
+    #[arg(long, env = "AX_PULL_INTERVAL", default_value = "300")]
+    pull_interval: u64,
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -248,6 +265,36 @@ async fn load_embedder(name: &str, cache: Option<PathBuf>) -> Result<Arc<dyn Emb
     Ok(Arc::new(embedder))
 }
 
+/// Federation settings from the command line (ADR-0028).
+fn federation_options(args: &Serve) -> Result<ax_hub::FedOptions, BoxError> {
+    // Peers sign their requests to the public URL; without one, to
+    // `http://<Host>`.
+    let public_url = args
+        .public_url
+        .as_deref()
+        .map(Url::parse)
+        .transpose()
+        .map_err(|e| format!("--public-url: {e}"))?;
+    let targets = if args.peer_allow_loopback {
+        tracing::warn!("peers may use http:// and loopback addresses: for development only");
+        OutboundTargets::AllowLoopback
+    } else {
+        OutboundTargets::Public
+    };
+    Ok(ax_hub::FedOptions {
+        public_url,
+        rate: ax_hub::RateLimit {
+            per_minute: args.peer_rate_per_minute,
+            burst: args.peer_rate_burst,
+        },
+        targets,
+        timing: PullTiming {
+            interval: Duration::from_secs(args.pull_interval.max(1)),
+            ..PullTiming::default()
+        },
+    })
+}
+
 async fn serve(args: Serve) -> Result<(), BoxError> {
     let public_url = args
         .public_url
@@ -256,6 +303,7 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
     if let Some(dir) = &args.web_dir {
         ax_hub::web::WebUi::new(dir)?;
     }
+    let federation = federation_options(&args)?;
     let (store, key) = open(&args.common).await?;
     let embedder = load_embedder(&args.embedder, args.model_cache).await?;
     let webhook_key = load_or_create_secret(&args.webhook_key_file, "the webhook key")?;
@@ -295,6 +343,16 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
         let stop = shutdown.clone();
         tokio::spawn(async move { hub.run_webhooks(stop.cancelled()).await })
     };
+    let fed = Arc::new(Federation::new(
+        Arc::clone(&hub),
+        federation.targets,
+        federation.timing,
+    )?);
+    let puller = {
+        let fed = Arc::clone(&fed);
+        let stop = shutdown.clone();
+        tokio::spawn(async move { fed.run(stop.cancelled()).await })
+    };
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     tracing::info!(addr = %listener.local_addr()?, "listening");
     let stop = shutdown.clone();
@@ -307,9 +365,11 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
         bulk: ax_hub::BulkLimits::default(),
         client_ip_header: args.client_ip_header,
         web_dir: args.web_dir,
+        federation,
         ..ax_hub::Options::default()
     };
-    let app = ax_hub::app_with(hub, options).into_make_service_with_connect_info::<SocketAddr>();
+    let app = ax_hub::app_with_federation(hub, fed, options)
+        .into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             wait_for_signal().await;
@@ -319,6 +379,7 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
     shutdown.cancel();
     indexer.await?;
     webhooks.await?;
+    puller.await?;
     Ok(())
 }
 
@@ -369,4 +430,27 @@ async fn owner_token(common: Common, label: &str, hours: Option<u32>) -> Result<
     // The token alone on stdout, so it can be piped into a secret store.
     println!("{}", token.secret);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_flags_take_the_usual_spellings() {
+        let serve = |args: &[&str]| match Cli::try_parse_from(
+            ["ax-hub", "serve", "--database-url", "postgres://x"]
+                .iter()
+                .chain(args),
+        )
+        .unwrap()
+        .command
+        {
+            Command::Serve(s) => s,
+            Command::Owner { .. } | Command::Openapi => unreachable!(),
+        };
+        assert!(!serve(&[]).peer_allow_loopback);
+        let s = serve(&["--peer-allow-loopback", "--webhook-allow-loopback"]);
+        assert!(s.peer_allow_loopback && s.webhook_allow_loopback);
+    }
 }

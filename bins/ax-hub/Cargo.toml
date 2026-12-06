@@ -12,6 +12,7 @@ ax-api = { workspace = true, features = ["openapi"] }
 ax-core.workspace = true
 ax-crypto.workspace = true
 ax-embed = { workspace = true, features = ["local"] }
+ax-fed.workspace = true
 ax-schema.workspace = true
 ax-store.workspace = true
 axum.workspace = true

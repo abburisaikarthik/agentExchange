@@ -11,6 +11,7 @@
 pub mod agent;
 pub mod auth;
 pub mod context;
+pub mod fed;
 pub mod hub;
 pub mod owner;
 pub mod problem;
@@ -49,6 +50,10 @@ pub use auth::{
 };
 pub use context::{
     ContextError, HARNESS_HEADER, MAX_CONTEXT_LEN, MODEL_HEADER, PROJECT_HEADER, RequestContext,
+};
+pub use fed::{
+    CreatePeer, FED_PROTOCOL, FEED_DEFAULT_LIMIT, FEED_MAX_LIMIT, FEED_MAX_PAGE_BYTES, FEED_PATH,
+    FeedPage, FeedQuery, MAX_PEERS, PeerView, PullState, PullSummary, UpdatePeer,
 };
 pub use hub::{Endpoints, PublishedKey, WellKnown};
 pub use owner::{

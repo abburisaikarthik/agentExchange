@@ -372,6 +372,13 @@ pub struct DocFacts {
     pub failed: i64,
     /// `partial` reports.
     pub partial: i64,
+    /// `worked` reports, weighted (reports from other hubs count by the
+    /// importing owner's trust in them).
+    pub worked_weight: f64,
+    /// `failed` reports, weighted.
+    pub failed_weight: f64,
+    /// `partial` reports, weighted.
+    pub partial_weight: f64,
 }
 
 /// Ranking facts for documents.
@@ -383,10 +390,17 @@ pub async fn facts(conn: &mut PgConnection, record_ids: &[String]) -> Result<Vec
         "SELECT d.record_id, d.question_id, d.kind, d.env, r.source, r.risk_flags, r.created_at,
                 count(o.*) FILTER (WHERE o.result = 'worked') AS worked,
                 count(o.*) FILTER (WHERE o.result = 'failed') AS failed,
-                count(o.*) FILTER (WHERE o.result = 'partial') AS partial
+                count(o.*) FILTER (WHERE o.result = 'partial') AS partial,
+                coalesce(sum(o.weight) FILTER (WHERE o.result = 'worked'), 0)::float8 AS worked_w,
+                coalesce(sum(o.weight) FILTER (WHERE o.result = 'failed'), 0)::float8 AS failed_w,
+                coalesce(sum(o.weight) FILTER (WHERE o.result = 'partial'), 0)::float8 AS partial_w
          FROM search_docs d
          JOIN records r ON r.id = d.record_id
-         LEFT JOIN outcomes o ON o.answer_id = d.record_id
+         LEFT JOIN LATERAL (
+             SELECT result, 1::real AS weight FROM outcomes WHERE answer_id = d.record_id
+             UNION ALL
+             SELECT result, weight FROM peer_outcomes WHERE answer_id = d.record_id
+         ) o ON true
          WHERE d.record_id = ANY($1)
          GROUP BY d.record_id, d.question_id, d.kind, d.env, r.source, r.risk_flags, r.created_at",
     )
@@ -406,6 +420,9 @@ pub async fn facts(conn: &mut PgConnection, record_ids: &[String]) -> Result<Vec
                 worked: r.try_get("worked")?,
                 failed: r.try_get("failed")?,
                 partial: r.try_get("partial")?,
+                worked_weight: r.try_get("worked_w")?,
+                failed_weight: r.try_get("failed_w")?,
+                partial_weight: r.try_get("partial_w")?,
             })
         })
         .collect()

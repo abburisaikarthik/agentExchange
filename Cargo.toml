@@ -22,6 +22,7 @@ ax-scan = { path = "crates/ax-scan" }
 ax-sdk-core = { path = "crates/ax-sdk-core" }
 ax-store = { path = "crates/ax-store" }
 ax-core = { path = "crates/ax-core" }
+ax-fed = { path = "crates/ax-fed" }
 
 # Third party
 axum = { version = "0.8", features = ["macros"] }
