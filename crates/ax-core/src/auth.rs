@@ -223,6 +223,30 @@ impl OwnerCaller {
         }
     }
 
+    /// Whether the caller may change the owner's lasting credentials
+    /// (passkeys, recovery codes, owner tokens): like [`Self::is_fresh`],
+    /// but never with an `ax login` grant token. A grant token lives an
+    /// hour and dies with its grant; anything it could mint would outlive
+    /// both (ADR-0025).
+    ///
+    /// # Errors
+    /// [`CoreError::Forbidden`] for grant tokens;
+    /// [`AuthError::ReauthRequired`] when the session's passkey check is
+    /// stale.
+    pub fn require_credential_rights(&self) -> Result<()> {
+        if let OwnerCredential::Token {
+            grant_id: Some(_), ..
+        } = &self.credential
+        {
+            return Err(CoreError::Forbidden(
+                "an `ax login` sign-in can't change passkeys, recovery codes or owner tokens; \
+                 use the web UI, or a token from `ax-hub owner token`"
+                    .into(),
+            ));
+        }
+        self.require_fresh()
+    }
+
     /// The session ID, for browser sessions.
     #[must_use]
     pub const fn session_id(&self) -> Option<Uuid> {
@@ -1071,12 +1095,13 @@ impl Hub {
             .collect())
     }
 
-    /// Start adding a passkey. Needs a fresh session.
+    /// Start adding a passkey. Needs a fresh session or a non-grant token.
     ///
     /// # Errors
-    /// [`AuthError::ReauthRequired`]; storage errors.
+    /// [`AuthError::ReauthRequired`]; [`CoreError::Forbidden`] for `ax
+    /// login` tokens; storage errors.
     pub async fn passkey_start(&self, owner: &OwnerCaller) -> Result<CeremonyStart> {
-        owner.require_fresh()?;
+        owner.require_credential_rights()?;
         let mut conn = self.store.acquire().await?;
         let exclude = self.credential_ids(&mut conn, owner.owner.id).await?;
         let name = &owner.owner.display_name;
@@ -1108,14 +1133,15 @@ impl Hub {
     /// Finish adding a passkey.
     ///
     /// # Errors
-    /// [`AuthError::ReauthRequired`]; [`AuthError::Unauthorized`] if the
-    /// ceremony or credential fails.
+    /// [`AuthError::ReauthRequired`]; [`CoreError::Forbidden`] for `ax
+    /// login` tokens; [`AuthError::Unauthorized`] if the ceremony or
+    /// credential fails.
     pub async fn passkey_finish(
         &self,
         owner: &OwnerCaller,
         req: &PasskeyFinish,
     ) -> Result<PasskeyView> {
-        owner.require_fresh()?;
+        owner.require_credential_rights()?;
         let label = label_or(req.label.as_deref(), "passkey")?;
         let credential: RegisterPublicKeyCredential =
             serde_json::from_value(req.credential.clone())
@@ -1147,13 +1173,14 @@ impl Hub {
     }
 
     /// Remove a passkey. The last one can't be removed. Needs a fresh
-    /// session.
+    /// session or a non-grant token.
     ///
     /// # Errors
-    /// [`AuthError::ReauthRequired`]; [`CoreError::NotFound`];
+    /// [`AuthError::ReauthRequired`]; [`CoreError::Forbidden`] for `ax
+    /// login` tokens; [`CoreError::NotFound`];
     /// [`CoreError::Conflict`] for the last passkey.
     pub async fn delete_passkey(&self, owner: &OwnerCaller, id: Uuid) -> Result<()> {
-        owner.require_fresh()?;
+        owner.require_credential_rights()?;
         let mut tx = self.store.begin().await?;
         // Lock the owner's passkeys so two removals can't both pass the
         // count check.
@@ -1195,12 +1222,14 @@ impl Hub {
         })
     }
 
-    /// Replace the recovery codes. Needs a fresh session.
+    /// Replace the recovery codes. Needs a fresh session or a non-grant
+    /// token.
     ///
     /// # Errors
-    /// [`AuthError::ReauthRequired`]; storage errors.
+    /// [`AuthError::ReauthRequired`]; [`CoreError::Forbidden`] for `ax
+    /// login` tokens; storage errors.
     pub async fn regenerate_recovery_codes(&self, owner: &OwnerCaller) -> Result<RecoveryCodes> {
-        owner.require_fresh()?;
+        owner.require_credential_rights()?;
         let mut tx = self.store.begin().await?;
         let codes = new_recovery_codes(&mut tx, owner.owner.id).await?;
         audit_owner(
@@ -1257,17 +1286,19 @@ impl Hub {
         Ok(())
     }
 
-    /// Mint an owner token for the caller. Needs a fresh session.
+    /// Mint an owner token for the caller. Needs a fresh session or a
+    /// non-grant token.
     ///
     /// # Errors
-    /// [`AuthError::ReauthRequired`]; [`CoreError::BadRequest`] for a bad
+    /// [`AuthError::ReauthRequired`]; [`CoreError::Forbidden`] for `ax
+    /// login` tokens; [`CoreError::BadRequest`] for a bad
     /// label or lifetime.
     pub async fn create_owner_token(
         &self,
         owner: &OwnerCaller,
         req: &CreateOwnerToken,
     ) -> Result<IssuedSecret> {
-        owner.require_fresh()?;
+        owner.require_credential_rights()?;
         if req.hours == Some(0) {
             return Err(CoreError::BadRequest(
                 "a token lifetime must be positive".into(),

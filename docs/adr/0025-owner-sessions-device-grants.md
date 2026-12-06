@@ -31,6 +31,7 @@ ADR-0014 chose passkeys, recovery codes, short-lived session cookies, and an RFC
 - A session is *fresh* for 5 minutes after a passkey assertion (sign-in, setup, a recovery code, or `/v1/auth/reauth`).
 - These need a fresh session when made from a browser: issuing an agent key, minting an owner token, creating a webhook or rotating its secret (both show a signing secret), adding or removing a passkey, regenerating recovery codes, and approving a device code. Otherwise the hub answers 403 `reauth_required` and the web UI asks for the passkey again. Peer changes (M6) use the same guard.
 - Bearer owner tokens are not asked to re-authenticate: a device-flow token is itself the result of a passkey approval and lives one hour, and other tokens are minted on the hub host or from a fresh session.
+- A device-flow token can't change the owner's lasting credentials: adding or removing a passkey, replacing recovery codes, and minting owner tokens answer 403. Anything it minted would outlive both its hour and its grant, so revoking the grant would not contain a stolen token. Those changes need the web UI or a token from `ax-hub owner token`.
 
 ### Device flow (`ax login`)
 - `POST /v1/auth/device` returns a device code (`axd_…`, secret, kept by the CLI) and a user code (`XXXX-XXXX` from 20 consonants, about 34 bits). One code per request; each lives 10 minutes. The CLI polls `POST /v1/auth/device/token` every 5 seconds; polling faster answers `slow_down` and adds 5 seconds.

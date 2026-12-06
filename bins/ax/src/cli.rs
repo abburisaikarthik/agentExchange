@@ -184,7 +184,8 @@ pub enum TokensCommand {
     /// see `ax tokens logins`).
     List,
     /// Create an owner token, e.g. for CI. Only the token goes to standard
-    /// output; it is shown once.
+    /// output; it is shown once. Needs `ax login --with-token`: a browser
+    /// sign-in's short-lived token can't mint one.
     Create {
         /// What it is for.
         #[arg(long)]

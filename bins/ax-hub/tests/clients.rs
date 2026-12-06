@@ -688,23 +688,17 @@ async fn the_cli_signs_in_with_the_device_flow() {
             .all(|t| !access.starts_with(t["prefix"].as_str().unwrap())),
         "{tokens}"
     );
-    // A device sign-in can mint a long-lived token for automation.
-    let run = ax_ok(
+    // A device sign-in can't mint a token that would outlive its grant.
+    let run = ax(
         &config,
         &hub,
         "",
         &["tokens", "create", "--label", "ci", "--hours", "24"],
     )
     .await;
-    let ci = run.out.trim().to_owned();
-    assert!(ci.starts_with("axo_"), "{}", run.out);
-    Client::new(&hub)
-        .unwrap()
-        .with_token(&ci)
-        .unwrap()
-        .owner_tokens()
-        .await
-        .unwrap();
+    let error = run.error.unwrap();
+    assert!(error.contains("ax-hub owner token"), "{error}");
+    assert!(run.out.is_empty(), "{}", run.out);
 
     // Near its expiry the CLI renews the token before using it.
     Config {
