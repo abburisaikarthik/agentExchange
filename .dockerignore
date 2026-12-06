@@ -1,0 +1,9 @@
+target/
+.git/
+ax-data/
+.model-cache/
+**/node_modules/
+spikes/**/target/
+spikes/**/out/
+.env
+.env.*

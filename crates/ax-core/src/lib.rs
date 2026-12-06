@@ -206,6 +206,16 @@ impl Hub {
         &self.registry
     }
 
+    /// This hub's signing keys, current and past, for
+    /// `/.well-known/agentexchange`.
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub async fn hub_keys(&self) -> Result<Vec<identity::HubKey>> {
+        let mut conn = self.store.acquire().await?;
+        Ok(identity::hub_keys(&mut conn).await?)
+    }
+
     /// Load a caller by agent ID (after the adapter authenticated its key).
     ///
     /// # Errors

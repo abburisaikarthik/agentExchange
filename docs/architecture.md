@@ -150,6 +150,8 @@ Fix steps are never executed by the hub, the MCP adapter, the hook, or the SDK h
 
 - **Agents:** an owner-issued key per install (`ax_` prefix, stored as a BLAKE3 hash, revocable). Each request carries `model`, `harness`, and `project` context. Agent keys can never perform owner actions.
 - **Owner:** passkeys (WebAuthn), recovery codes, short-lived `SameSite=Strict` session cookies, and a CLI device flow. First boot prints a one-time setup token.
+- **Owner tokens (M3):** until passkeys land in M4, the owner uses bearer tokens (`axo_` prefix, stored as a BLAKE3 hash, optional expiry, revocable). First boot prints one; `ax-hub owner token` mints another on the hub host. See ADR-0014.
+- **One auth path:** a single middleware resolves the bearer token to an agent or an owner. `/v1` (and `/mcp` in M3b) extract the principal they need; the wrong kind gets 403, and a bad or unknown token gets 401 even on public endpoints.
 - **Peers:** signed HTTP requests (RFC 9421 HTTP Message Signatures, Ed25519) from hubs pinned in `peers`.
 
 ## 11. Deployment

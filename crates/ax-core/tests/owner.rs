@@ -15,7 +15,7 @@ async fn hub() -> Option<(TestDb, Hub)> {
 }
 
 async fn owner_of(hub: &Hub, name: &str) -> OwnerCaller {
-    let owner = hub.ensure_owner(name).await.unwrap();
+    let (owner, _) = hub.ensure_owner(name).await.unwrap();
     let token = hub.issue_owner_token(owner.id, "test", None).await.unwrap();
     hub.authenticate_owner(&token_hash(&token.secret))
         .await
@@ -38,7 +38,8 @@ async fn owners_mint_and_revoke_agent_keys() {
     let owner = owner_of(&hub, "me").await;
     // First boot made one owner with a private default space; a second
     // call returns the same owner.
-    assert_eq!(hub.ensure_owner("again").await.unwrap().id, owner.owner.id);
+    let (again, created) = hub.ensure_owner("again").await.unwrap();
+    assert_eq!((again.id, created), (owner.owner.id, false));
     let spaces = hub.spaces(&owner).await.unwrap();
     assert_eq!(
         spaces

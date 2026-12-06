@@ -182,11 +182,12 @@ impl Hub {
     }
 
     /// The hub's first owner, created with a private `default` space if
-    /// there is none yet (single-owner hubs, ADR-0003).
+    /// there is none yet (single-owner hubs, ADR-0003). The flag is true
+    /// when this call created it.
     ///
     /// # Errors
     /// Storage errors.
-    pub async fn ensure_owner(&self, display_name: &str) -> Result<Owner> {
+    pub async fn ensure_owner(&self, display_name: &str) -> Result<(Owner, bool)> {
         let mut tx = self.store.begin().await?;
         // Serialize first-boot setup so two hub processes can't both
         // create an owner.
@@ -194,7 +195,7 @@ impl Hub {
             .execute(&mut *tx)
             .await?;
         if let Some(owner) = identity::owners(&mut tx).await?.into_iter().next() {
-            return Ok(owner);
+            return Ok((owner, false));
         }
         let owner = identity::create_owner(&mut tx, display_name).await?;
         identity::create_space(
@@ -206,7 +207,7 @@ impl Hub {
         )
         .await?;
         tx.commit().await?;
-        Ok(owner)
+        Ok((owner, true))
     }
 
     /// Mint an owner token. Run by the hub operator (`ax-hub owner token`)

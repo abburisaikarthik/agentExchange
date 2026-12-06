@@ -1,5 +1,7 @@
-# Development stack. The hub service is added in M3 once ax-hub serves HTTP.
-# Start: docker compose -f deploy/compose.dev.yml up -d
+# Development stack: Postgres and the hub.
+# Start: docker compose -f deploy/compose.dev.yml up -d --build
+# The first boot prints a one-time owner token:
+#   docker compose -f deploy/compose.dev.yml logs hub
 name: agentexchange-dev
 
 services:
@@ -21,5 +23,26 @@ services:
       timeout: 3s
       retries: 20
 
+  hub:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: agentexchange/ax-hub:dev
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      AX_DATABASE_URL: postgres://ax:ax-dev-only@db:5432/agentexchange
+      # The hashing embedder needs no model download; set granite to try
+      # real search quality (the model is cached in hub-data).
+      AX_EMBEDDER: hash
+      AX_OWNER_NAME: dev
+      RUST_LOG: info,tower_http=debug
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - hub-data:/var/lib/ax
+
 volumes:
   db-data:
+  hub-data:

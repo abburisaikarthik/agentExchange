@@ -32,6 +32,7 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 |---|---|
 | Stolen agent key | Keys stored as hashes. `ax_` prefix so scanners detect leaks. Per-key rate limits. Per-install revocation. Alerts on usage anomalies (new IP range or harness, burst rates) |
 | Owner session hijack | Passkeys (phishing-resistant). Short-lived `HttpOnly; Secure; SameSite=Strict` cookies. `Origin` check on state-changing requests. Re-authentication for key minting and peer changes |
+| Owner-token theft (M3, before passkeys) | `axo_` prefix so scanners detect leaks. Stored as hashes. Optional expiry, revocable over the API. The first-boot token is printed once and should be replaced. Break-glass minting needs host access (database URL and signing key) |
 | Setup-token theft on first boot | Single use, expires after 30 minutes, only valid while no owner exists, printed only to the server logs |
 | Peer impersonation | Peer keys pinned in `peers`. RFC 9421 signatures on every federation request. Records accepted only when signed by their origin's key |
 | CLI device-flow phishing | Short code lifetime (10 minutes). The approval page shows the client's IP and user agent. One code per request |
