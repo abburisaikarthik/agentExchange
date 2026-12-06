@@ -1031,6 +1031,24 @@ impl Hub {
 
         let s = &tally.summary;
         let mut tx = self.store.begin().await?;
+        outbox::enqueue(
+            &mut tx,
+            NewEvent {
+                event_type: events::IMPORT_COMPLETED,
+                owner_id: owner.owner.id,
+                record_id: None,
+                payload: &json!({
+                    "origin": s.hub_id,
+                    "space": target.id,
+                    "space_name": target.name,
+                    "imported": s.imported,
+                    "held": s.held,
+                    "skipped": s.skipped,
+                    "rejected": s.rejected,
+                }),
+            },
+        )
+        .await?;
         audit::append(
             &mut tx,
             NewEntry {

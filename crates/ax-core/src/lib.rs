@@ -17,6 +17,7 @@ mod questions;
 mod review;
 pub mod search;
 pub mod transfer;
+pub mod webhooks;
 mod wire;
 
 use std::sync::Arc;
@@ -47,6 +48,7 @@ pub use transfer::{
     IMPORT_SLOTS, IMPORT_SLOTS_PER_OWNER, Incoming, Refusal, Slot, TransferLimits, TrustedKeys,
     export_line, verify_revision,
 };
+pub use webhooks::{WebhookTargets, WebhookTiming, refused_address};
 
 /// The hub core. Cheap to share behind an `Arc`.
 pub struct Hub {
@@ -61,6 +63,15 @@ pub struct Hub {
     exports: Arc<transfer::Slots>,
     imports: Arc<transfer::Slots>,
     transfer: transfer::TransferLimits,
+    webhooks: WebhookSettings,
+}
+
+/// The webhook key, where webhooks may point, and delivery timing.
+struct WebhookSettings {
+    key: zeroize::Zeroizing<[u8; 32]>,
+    targets: webhooks::WebhookTargets,
+    timing: webhooks::WebhookTiming,
+    signal: Arc<tokio::sync::Notify>,
 }
 
 impl std::fmt::Debug for Hub {
@@ -99,6 +110,12 @@ impl Hub {
     #[must_use]
     pub fn new(store: Store, key: SigningKey) -> Self {
         let identity = key.public_key().hub_id();
+        // Until `with_webhook_key` sets the key file's, derive one from the
+        // signing key.
+        let webhook_key = zeroize::Zeroizing::new(blake3::derive_key(
+            "agentexchange 2026-12-06 webhook key",
+            key.secret_bytes().as_slice(),
+        ));
         Self {
             store,
             registry: KindRegistry::builtin(),
@@ -119,7 +136,35 @@ impl Hub {
                 transfer::IMPORT_SLOTS_PER_OWNER,
             )),
             transfer: transfer::TransferLimits::default(),
+            webhooks: WebhookSettings {
+                key: webhook_key,
+                targets: webhooks::WebhookTargets::default(),
+                timing: webhooks::WebhookTiming::default(),
+                signal: Arc::new(tokio::sync::Notify::new()),
+            },
         }
+    }
+
+    /// Derive webhook secrets from `key` (the hub's webhook key file,
+    /// ADR-0024). Changing it changes every webhook's secret.
+    #[must_use]
+    pub fn with_webhook_key(mut self, key: [u8; 32]) -> Self {
+        self.webhooks.key = zeroize::Zeroizing::new(key);
+        self
+    }
+
+    /// Where webhooks may point.
+    #[must_use]
+    pub const fn with_webhook_targets(mut self, targets: webhooks::WebhookTargets) -> Self {
+        self.webhooks.targets = targets;
+        self
+    }
+
+    /// Webhook delivery timing and limits.
+    #[must_use]
+    pub const fn with_webhook_timing(mut self, timing: webhooks::WebhookTiming) -> Self {
+        self.webhooks.timing = timing;
+        self
     }
 
     /// Use other export and import size limits than the defaults (the
