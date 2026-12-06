@@ -756,6 +756,7 @@ async fn stalled_and_trickling_uploads_lose_their_import_slot() {
         bulk: BulkLimits {
             stall: Duration::from_millis(300),
             min_upload_rate: 1 << 20,
+            ..BulkLimits::default()
         },
         ..Options::default()
     })

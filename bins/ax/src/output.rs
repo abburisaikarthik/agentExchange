@@ -31,7 +31,9 @@ pub fn clean_message(s: &str) -> Cow<'_, str> {
 /// # Errors
 /// Serialization failures.
 pub fn safe_json(value: &impl Serialize) -> serde_json::Result<String> {
-    Ok(escape_hidden_json(serde_json::to_string_pretty(value)?))
+    Ok(ax_scan::escape_hidden_json(serde_json::to_string_pretty(
+        value,
+    )?))
 }
 
 /// [`safe_json`] on one line, for JSON Lines output.
@@ -39,25 +41,7 @@ pub fn safe_json(value: &impl Serialize) -> serde_json::Result<String> {
 /// # Errors
 /// Serialization failures.
 pub fn safe_json_line(value: &impl Serialize) -> serde_json::Result<String> {
-    Ok(escape_hidden_json(serde_json::to_string(value)?))
-}
-
-fn escape_hidden_json(text: String) -> String {
-    if !text.chars().any(ax_scan::is_hidden) {
-        return text;
-    }
-    let mut out = String::with_capacity(text.len() + 16);
-    for c in text.chars() {
-        if ax_scan::is_hidden(c) {
-            let mut units = [0_u16; 2];
-            for unit in c.encode_utf16(&mut units) {
-                let _ = write!(out, "\\u{unit:04x}");
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
+    Ok(ax_scan::escape_hidden_json(serde_json::to_string(value)?))
 }
 
 fn escape(s: &str, hide: impl Fn(char) -> bool) -> Cow<'_, str> {

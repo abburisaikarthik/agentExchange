@@ -7,7 +7,7 @@ use std::{
 
 use ax_api::{
     AgentView, CreateAgent, CreateSpace, ExportHeader, ImportSummary, KeyView, MAX_IMPORT_BYTES,
-    RequestContext, Review, ReviewRequest,
+    MAX_IMPORT_LINE, RequestContext, Review, ReviewRequest,
 };
 use ax_client::Client;
 use ax_schema::RecordId;
@@ -739,17 +739,48 @@ fn export_header(file: &[u8], whose: &str) -> Result<ExportHeader, BoxError> {
 /// JSON object and written with hidden characters escaped, so the file is
 /// safe to view in a terminal. The values, and so the signatures, are
 /// unchanged. Returns the text and the number of revisions.
+///
+/// Hubs write hidden characters escaped already, so the text is the size
+/// the hub checked against the import limits. A hub that doesn't could
+/// send a file that only grows past them here; that is refused rather
+/// than written as a backup no hub would restore.
 fn checked_export(raw: &[u8]) -> Result<(ExportHeader, String, usize), BoxError> {
+    checked_export_within(raw, MAX_IMPORT_BYTES, MAX_IMPORT_LINE)
+}
+
+fn checked_export_within(
+    raw: &[u8],
+    max_bytes: usize,
+    max_line: usize,
+) -> Result<(ExportHeader, String, usize), BoxError> {
     let header = export_header(raw, "the hub's export")?;
     let mut text = String::with_capacity(raw.len());
     let mut revisions = 0;
+    let unrestorable = |what: String| {
+        format!(
+            "{what} with hidden characters escaped, more than a hub imports, so it couldn't be restored; nothing was written"
+        )
+    };
     for (i, (n, line)) in export_lines(raw).enumerate() {
         let value: Value = serde_json::from_slice(line)
             .ok()
             .filter(Value::is_object)
             .ok_or_else(|| format!("the hub sent a malformed export (line {n})"))?;
-        text.push_str(&safe_json_line(&value)?);
+        let safe = safe_json_line(&value)?;
+        if safe.len() > max_line {
+            return Err(unrestorable(format!(
+                "line {n} of the export is longer than {} KiB",
+                max_line >> 10
+            ))
+            .into());
+        }
+        text.push_str(&safe);
         text.push('\n');
+        if text.len() > max_bytes {
+            return Err(
+                unrestorable(format!("the export is larger than {} MiB", max_bytes >> 20)).into(),
+            );
+        }
         if i > 0 {
             revisions += 1;
         }
@@ -954,6 +985,31 @@ mod tests {
             back[1]["body"]["cmd"], "ls \u{202e}txt.exe \u{1b}[31m \u{9b}",
             "the values are unchanged"
         );
+    }
+
+    #[test]
+    fn exports_that_would_grow_past_the_import_limits_are_refused() {
+        // A hub that doesn't escape hidden characters: each zero-width
+        // joiner (3 bytes) becomes a 6-byte escape here.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}".repeat(200);
+        let line = format!("{{\"body\":{{\"title\":\"{family}\"}}}}");
+        let raw = format!("{HEADER}\n{line}\n");
+        let (_, text, _) = checked_export(raw.as_bytes()).unwrap();
+        let written = text.lines().nth(1).unwrap().len();
+        assert!(written > line.len() + 1000, "{written}");
+
+        // Fits as sent, not as written.
+        let err = checked_export_within(raw.as_bytes(), 64 << 20, line.len())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("longer than"), "{err}");
+        assert!(err.contains("couldn't be restored"), "{err}");
+        let err = checked_export_within(raw.as_bytes(), raw.len(), 1 << 20)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("larger than"), "{err}");
+        // Exactly at the limits as written: fine.
+        checked_export_within(raw.as_bytes(), text.len(), written).unwrap();
     }
 
     #[test]

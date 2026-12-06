@@ -102,17 +102,11 @@ fn is_length_limit(e: &axum::Error) -> bool {
 }
 
 /// One line of JSON.
-fn line(value: &impl serde::Serialize) -> Result<Bytes, serde_json::Error> {
-    let mut out = serde_json::to_vec(value)?;
-    out.push(b'\n');
-    Ok(Bytes::from(out))
-}
-
 /// Stream the cursor's pages as JSON lines. The pages are read by a task
-/// of their own that ends the snapshot when the client stops reading or
-/// the time limit passes (the router's timeout covers only the handler,
-/// not the streamed body); the response then ends with an error instead of
-/// the rest of the file.
+/// of their own that ends the snapshot when the client stops reading,
+/// reads too slowly, or the time limit passes (the router's timeout covers
+/// only the handler, not the streamed body); the response then ends with
+/// an error instead of the rest of the file.
 fn lines(
     cursor: ExportCursor,
     limits: BulkLimits,
@@ -120,18 +114,13 @@ fn lines(
     let pages = cursor.pages(ExportLimits {
         total: BULK_TIMEOUT,
         stall: limits.stall,
+        min_rate: limits.min_download_rate,
     });
     stream::try_unfold(pages, |mut pages| async move {
         let Some(page) = pages.next().await.transpose()? else {
             return Ok(None);
         };
-        let mut chunk = Vec::new();
-        for envelope in &page {
-            serde_json::to_writer(&mut chunk, envelope)
-                .map_err(|e| ax_core::CoreError::Internal(e.to_string()))?;
-            chunk.push(b'\n');
-        }
-        Ok(Some((Bytes::from(chunk), pages)))
+        Ok(Some((Bytes::from(page), pages)))
     })
 }
 
@@ -139,8 +128,11 @@ fn lines(
 /// revision of the records this hub created there, in commit order.
 /// Deleted records contribute only their tombstone; held and rejected
 /// records nothing. The file is one consistent snapshot. A client that
-/// stops reading for a minute, or a download past 15 minutes, is cut off
-/// with an error so the snapshot and its connection are let go.
+/// stops reading for a minute, one that reads slower than 128 KiB/s once
+/// a minute of waiting on it has passed, or a download past 15 minutes, is
+/// cut off with an error so the snapshot, its connection, and the export
+/// slot are let go. Hidden characters in the file are written as `\u`
+/// escapes.
 #[utoipa::path(
     get, path = "/v1/owner/spaces/{name}/export", tag = "owner",
     params(("name" = String, Path, description = "Space name")),
@@ -160,7 +152,7 @@ pub async fn export_space(
     Id(name): Id<String>,
 ) -> ApiResult<Response> {
     let export = hub.export_space(&owner, &name).await?;
-    let header = line(&export.header).map_err(|e| ax_core::CoreError::Internal(e.to_string()))?;
+    let header = Bytes::from(ax_core::export_line(&export.header)?);
     let first = stream::once(async move { Ok::<_, ax_core::CoreError>(header) });
     let body = HttpBody::from_stream(futures_util::StreamExt::chain(
         first,

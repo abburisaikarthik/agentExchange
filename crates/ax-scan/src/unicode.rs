@@ -1,7 +1,7 @@
 //! Hidden Unicode (zero-width, bidi controls, tag characters, invisible
 //! fillers, control characters) and homoglyphs in commands.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt::Write as _};
 
 use crate::{Action, Category, Field, Hit, Scanner};
 
@@ -64,6 +64,32 @@ fn classify(c: char) -> Option<Hidden> {
 #[must_use]
 pub fn is_hidden(c: char) -> bool {
     classify(c).is_some()
+}
+
+/// JSON text with every hidden character ([`is_hidden`]) written as a
+/// `\u` escape: the same JSON value, safe to show in a terminal. (serde
+/// escapes only control characters; JSON structure is ASCII, so hidden
+/// characters can only be inside strings, where an escape means the same
+/// character.) Hubs write export files this way, and clients that re-check
+/// a file write it the same way, so its size doesn't change on the way to
+/// disk.
+#[must_use]
+pub fn escape_hidden_json(text: String) -> String {
+    if !text.chars().any(is_hidden) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        if is_hidden(c) {
+            let mut units = [0_u16; 2];
+            for unit in c.encode_utf16(&mut units) {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 const fn is_emoji_like(c: char) -> bool {

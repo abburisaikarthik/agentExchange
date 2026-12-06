@@ -48,14 +48,21 @@ pub struct BulkLimits {
     /// `stall` has passed. Stops a client from holding an import slot by
     /// sending a byte now and then.
     pub min_upload_rate: u64,
+    /// Slowest an export may be read, in bytes per second, once its pages
+    /// have waited on the client for `stall` in all. Stops a client from
+    /// holding an export slot, a database connection, and a snapshot by
+    /// taking each page just inside `stall`.
+    pub min_download_rate: u64,
 }
 
 impl Default for BulkLimits {
-    /// One minute; 128 KiB/s (a 64 MiB file in under ten minutes).
+    /// One minute; 128 KiB/s each way (a 64 MiB file in under ten
+    /// minutes).
     fn default() -> Self {
         Self {
             stall: Duration::from_mins(1),
             min_upload_rate: 128 * 1024,
+            min_download_rate: 128 * 1024,
         }
     }
 }

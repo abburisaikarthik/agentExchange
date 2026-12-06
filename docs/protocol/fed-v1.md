@@ -129,7 +129,7 @@ UTF-8 [JSON Lines](https://jsonlines.org/), media type `application/x-ndjson`. T
  "hub_id": "h_…", "space": "default", "exported_at": "2026-12-06T10:00:00.000Z",
  "keys": [ /* the hub's keys, each as in /.well-known/agentexchange */ ]}
 ```
-Every later line is one revision envelope (section 3), exactly as signed, in the origin's commit order, so a record's revisions appear in order and a parent appears before its children. Readers MUST accept `\r\n` line endings and skip blank lines.
+Every later line is one revision envelope (section 3), exactly as signed, in the origin's commit order, so a record's revisions appear in order and a parent appears before its children. Readers MUST accept `\r\n` line endings and skip blank lines. Exporters SHOULD write hidden characters (zero-width, bidi, tag, and control characters) inside strings as `\u` escapes: the JSON values, and so the signatures, are the same, the file is safe to view, and a client that re-writes it that way to show or save it keeps its size.
 
 An export holds the records the exporting hub originated in the space:
 - a published record contributes every revision, since each revision's `prev_hash` needs the one before it;
@@ -137,7 +137,7 @@ An export holds the records the exporting hub originated in the space:
 - held and rejected records contribute nothing;
 - records the hub imported from other hubs are left out (no relaying; see section 5.2).
 
-An exporter MUST NOT write a file its own import limits would refuse: this hub checks the snapshot first and refuses the export (`413 too_large`) rather than produce a backup it couldn't restore. The export is read from one database snapshot. Exporting is audited (`space.exported`). An export cut short (this hub ends one whose client stops reading for a minute, or that runs past 15 minutes) ends with a transport error, never a clean end of stream; importers SHOULD treat a file whose transfer failed as incomplete.
+An exporter MUST NOT write a file its own import limits would refuse, measured as the file is written (escapes included): this hub checks the snapshot first and refuses the export (`413 too_large`) rather than produce a backup it couldn't restore. The export is read from one database snapshot. Exporting is audited (`space.exported`). An export cut short (this hub ends one whose client stops reading for a minute, reads slower than 128 KiB/s once a minute of waiting on it has passed, or runs past 15 minutes) ends with a transport error, never a clean end of stream; importers SHOULD treat a file whose transfer failed as incomplete.
 
 Superseded revisions travel too: a revision held for review and then redacted by the owner is still in its record's chain. An owner who must keep a superseded revision on the hub tombstones the record and posts it again.
 

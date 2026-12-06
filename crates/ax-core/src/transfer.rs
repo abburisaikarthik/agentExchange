@@ -95,25 +95,46 @@ pub const EXPORT_SLOTS: usize = 4;
 /// Exports running at once for one owner.
 pub const EXPORT_SLOTS_PER_OWNER: usize = 2;
 
-/// How long an export may last and how long it waits on a reader that
-/// stopped reading. Past either, its snapshot ends, its connection goes
-/// back to the pool, and the reader gets an error instead of the rest of
-/// the file.
+/// How long an export may last, how long it waits on a reader that
+/// stopped reading, and how slowly the reader may read. Past any of these,
+/// its snapshot ends, its connection and slot go back, and the reader gets
+/// an error instead of the rest of the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExportLimits {
     /// The whole export.
     pub total: Duration,
     /// One page waiting for the reader.
     pub stall: Duration,
+    /// Slowest the reader may take the file, in bytes per second, counted
+    /// over the time pages wait for it once the first `stall` of waiting
+    /// has passed (0: no minimum). Stops a reader from keeping a slot by
+    /// taking each page just inside `stall`.
+    pub min_rate: u64,
 }
 
 impl Default for ExportLimits {
+    /// 15 minutes; one minute; 128 KiB/s (a 64 MiB file in under ten
+    /// minutes).
     fn default() -> Self {
         Self {
             total: Duration::from_mins(15),
             stall: Duration::from_mins(1),
+            min_rate: 128 * 1024,
         }
     }
+}
+
+/// One line of an export file as hubs write it: the JSON value with hidden
+/// characters as `\u` escapes (so the file is safe to view, and clients
+/// that re-check it keep its size), then a newline.
+///
+/// # Errors
+/// [`CoreError::Internal`] if the value doesn't serialize.
+pub fn export_line(value: &impl serde::Serialize) -> Result<Vec<u8>> {
+    let text = serde_json::to_string(value).map_err(|e| CoreError::Internal(e.to_string()))?;
+    let mut line = ax_scan::escape_hidden_json(text).into_bytes();
+    line.push(b'\n');
+    Ok(line)
 }
 
 /// The largest export file a hub imports, and so the largest it exports:
@@ -242,7 +263,8 @@ pub struct ExportCursor {
 
 /// What the export task hands the reader.
 enum Sent {
-    Page(Vec<Value>),
+    /// A page of [`export_line`]s.
+    Page(Vec<u8>),
     Failed(CoreError),
     Done,
 }
@@ -256,10 +278,11 @@ pub struct ExportPages {
 }
 
 impl ExportPages {
-    /// The next page, `None` after the last. An export cut short (the
-    /// reader stalled or the time limit passed) ends with an error, never
-    /// with `None`, so a cut file can't pass for a whole one.
-    pub async fn next(&mut self) -> Option<Result<Vec<Value>>> {
+    /// The next page, as the file's lines ([`export_line`]), `None` after
+    /// the last. An export cut short (the reader stalled, read too slowly,
+    /// or the time limit passed) ends with an error, never with `None`, so
+    /// a cut file can't pass for a whole one.
+    pub async fn next(&mut self) -> Option<Result<Vec<u8>>> {
         if self.finished {
             return None;
         }
@@ -272,7 +295,9 @@ impl ExportPages {
             Some(Sent::Failed(e)) => Some(Err(e)),
             Some(Sent::Done) => None,
             None => Some(Err(CoreError::Internal(
-                "the export was cut short: the reader stalled or the time limit passed".to_owned(),
+                "the export was cut short: the reader stalled, read too slowly, or the time \
+                 limit passed"
+                    .to_owned(),
             ))),
         }
     }
@@ -281,8 +306,9 @@ impl ExportPages {
 impl ExportCursor {
     /// Check, from the snapshot itself, that the file will fit `limits`
     /// (after a header line of `header` bytes), so it can be imported
-    /// again. Reads the revisions once, a page at a time, and stops at the
-    /// first limit passed.
+    /// again. Measures each line as [`export_line`] writes it. Reads the
+    /// revisions once, a page at a time, and stops at the first limit
+    /// passed.
     async fn check_fits(&mut self, header: usize, limits: TransferLimits) -> Result<()> {
         let Some(tx) = self.tx.as_mut() else {
             return Ok(());
@@ -292,7 +318,7 @@ impl ExportCursor {
                 "{what}, more than an import takes, so the file couldn't be restored"
             ))
         };
-        let (mut bytes, mut count, mut after) = (header + 1, 0usize, 0);
+        let (mut bytes, mut count, mut after) = (header, 0usize, 0);
         loop {
             let page =
                 records::export_page(tx, self.space, &self.origin, after, EXPORT_PAGE).await?;
@@ -301,9 +327,8 @@ impl ExportCursor {
             };
             after = last.seq;
             for r in &page {
-                let line = serde_json::to_vec(&r.envelope)
-                    .map_err(|e| CoreError::Internal(e.to_string()))?
-                    .len();
+                // Without its newline, as the importer counts it.
+                let line = export_line(&r.envelope)?.len() - 1;
                 if line > limits.max_line {
                     return Err(refuse(format!(
                         "revision {} of {} is longer than {}",
@@ -333,17 +358,22 @@ impl ExportCursor {
     /// Read the pages in a task of their own, one page ahead of the
     /// reader. The task ends the snapshot, and gives back its connection
     /// and export slot, once the export is read, once the reader is gone,
-    /// once a page has waited `limits.stall` for the reader, or after
-    /// `limits.total`, whichever comes first. A reader that stops polling
-    /// (an HTTP client that stops reading) can't hold the connection
-    /// longer than that.
+    /// once a page has waited `limits.stall` for the reader, once the
+    /// reader falls below `limits.min_rate`, or after `limits.total`,
+    /// whichever comes first. A reader that stops polling (an HTTP client
+    /// that stops reading) or that takes each page just inside the stall
+    /// limit can't hold the connection and slot longer than that.
     #[must_use]
     pub fn pages(mut self, limits: ExportLimits) -> ExportPages {
         let (tx, rx) = mpsc::channel(1);
         tokio::spawn(async move {
             let deadline = Instant::now() + limits.total;
+            // Bytes handed over, and time spent waiting for the reader to
+            // take them (not time spent reading the snapshot).
+            let (mut sent_bytes, mut waited) = (0u64, Duration::ZERO);
             loop {
-                let Ok(next) = tokio::time::timeout_at(deadline, self.next_page()).await else {
+                let Ok(next) = tokio::time::timeout_at(deadline, self.next_page_lines()).await
+                else {
                     break;
                 };
                 let sent = match next {
@@ -351,12 +381,22 @@ impl ExportCursor {
                     Ok(None) => Sent::Done,
                     Err(e) => Sent::Failed(e),
                 };
+                let len = match &sent {
+                    Sent::Page(p) => u64::try_from(p.len()).unwrap_or(u64::MAX),
+                    _ => 0,
+                };
                 let last = !matches!(sent, Sent::Page(_));
-                let wait = deadline.min(Instant::now() + limits.stall);
+                let Some(budget) = wait_budget(limits, sent_bytes, waited) else {
+                    break;
+                };
+                let start = Instant::now();
+                let wait = deadline.min(start + budget);
                 match tokio::time::timeout_at(wait, tx.send(sent)).await {
                     Ok(Ok(())) if !last => {}
                     _ => break,
                 }
+                waited += start.elapsed();
+                sent_bytes = sent_bytes.saturating_add(len);
             }
             // Dropping the cursor rolls back an unfinished snapshot and
             // gives back its connection and slot.
@@ -388,6 +428,33 @@ impl ExportCursor {
         self.after = last.seq;
         Ok(Some(page.into_iter().map(|r| r.envelope).collect()))
     }
+
+    /// [`Self::next_page`] as the file's lines ([`export_line`]).
+    async fn next_page_lines(&mut self) -> Result<Option<Vec<u8>>> {
+        let Some(page) = self.next_page().await? else {
+            return Ok(None);
+        };
+        let mut lines = Vec::new();
+        for envelope in &page {
+            lines.extend(export_line(envelope)?);
+        }
+        Ok(Some(lines))
+    }
+}
+
+/// How long the next page may wait for the reader: at most `stall`, and
+/// no longer than keeps the reader at `min_rate` or faster once the first
+/// `stall` of waiting has passed. `None` if the reader is already too
+/// slow.
+fn wait_budget(limits: ExportLimits, sent_bytes: u64, waited: Duration) -> Option<Duration> {
+    if limits.min_rate == 0 {
+        return Some(limits.stall);
+    }
+    // The reader may have waited `stall` plus the time `min_rate` needs
+    // for the bytes it has taken.
+    let earned = Duration::from_millis(sent_bytes.saturating_mul(1000) / limits.min_rate);
+    let budget = (limits.stall + earned).checked_sub(waited)?;
+    (!budget.is_zero()).then(|| budget.min(limits.stall))
 }
 
 /// The keys an import accepts signatures from, all of one origin hub.
@@ -804,9 +871,7 @@ impl Hub {
             exported_at: Timestamp::now().to_string(),
             keys: keys.iter().map(published_key).collect(),
         };
-        let header_len = serde_json::to_vec(&header)
-            .map_err(|e| CoreError::Internal(e.to_string()))?
-            .len();
+        let header_len = export_line(&header)?.len();
         let mut revisions = ExportCursor {
             tx: Some(snapshot),
             space: space.id,
@@ -1595,6 +1660,52 @@ mod tests {
     use ax_crypto::SigningKey;
 
     use super::*;
+
+    #[test]
+    fn a_reader_that_takes_each_page_just_inside_the_stall_limit_is_cut_off() {
+        let limits = ExportLimits::default();
+        // About 100 pages of 500 small revisions (the finding's 50 000),
+        // each taken 59 s after it was offered.
+        let page = 500 * 600;
+        let (mut sent, mut waited, mut pages) = (0u64, Duration::ZERO, 0);
+        while let Some(budget) = wait_budget(limits, sent, waited) {
+            let took = Duration::from_secs(59);
+            if took >= budget {
+                break;
+            }
+            waited += took;
+            sent += page;
+            pages += 1;
+        }
+        // Cut off after a few pages, long before the 15-minute limit.
+        assert!(pages < 5, "{pages}");
+        assert!(waited < Duration::from_mins(5), "{waited:?}");
+
+        // A reader at the minimum rate keeps going, however long the file.
+        let (mut sent, mut waited) = (0u64, Duration::ZERO);
+        for _ in 0..1000 {
+            let budget = wait_budget(limits, sent, waited).unwrap();
+            assert_eq!(budget, limits.stall);
+            sent += 128 * 1024;
+            waited += Duration::from_secs(1);
+        }
+
+        // Every page still waits at most `stall`, and a reader that has
+        // used up its time gets none.
+        assert_eq!(
+            wait_budget(limits, u64::MAX, Duration::ZERO),
+            Some(limits.stall)
+        );
+        assert_eq!(wait_budget(limits, 0, limits.stall), None);
+        let none = ExportLimits {
+            min_rate: 0,
+            ..limits
+        };
+        assert_eq!(
+            wait_budget(none, 0, Duration::from_hours(1)),
+            Some(limits.stall)
+        );
+    }
 
     fn header_for(keys: &[&SigningKey], hub: &HubId) -> ExportHeader {
         ExportHeader {

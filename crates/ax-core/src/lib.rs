@@ -45,7 +45,7 @@ pub use search::SearchTuning;
 pub use transfer::{
     EXPORT_SLOTS, EXPORT_SLOTS_PER_OWNER, Export, ExportCursor, ExportLimits, ExportPages,
     IMPORT_SLOTS, IMPORT_SLOTS_PER_OWNER, Incoming, Refusal, Slot, TransferLimits, TrustedKeys,
-    verify_revision,
+    export_line, verify_revision,
 };
 
 /// The hub core. Cheap to share behind an `Arc`.
