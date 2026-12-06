@@ -57,6 +57,7 @@ use ax_store::{
 use reqwest::{StatusCode, header};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 /// Largest `/.well-known/agentexchange` document read from a peer.
@@ -95,6 +96,10 @@ pub struct PullTiming {
     pub pages: usize,
     /// Items asked for per page.
     pub page_limit: usize,
+    /// How long an owner's pull now may read before it stops (between
+    /// pages, or cutting a slow page short), well inside the hub's request
+    /// timeout. The worker reads the rest.
+    pub owner_pull: Duration,
 }
 
 impl Default for PullTiming {
@@ -111,6 +116,7 @@ impl Default for PullTiming {
             per_owner: 2,
             pages: 20,
             page_limit: FEED_DEFAULT_LIMIT,
+            owner_pull: Duration::from_secs(20),
         }
     }
 }
@@ -518,6 +524,25 @@ impl Federation {
         Ok(())
     }
 
+    /// After a change to `hub`'s peer entries (in `conn`'s transaction),
+    /// move the records of spaces it can read now but couldn't `before` to
+    /// the end of the feed: the feed is one sequence for the whole hub, so
+    /// a peer whose cursor passed them would otherwise never get them.
+    /// Returns how many feed rows moved.
+    async fn requeue_widened(
+        &self,
+        conn: &mut PgConnection,
+        hub: &str,
+        before: &[Uuid],
+    ) -> Result<u64> {
+        let gained: Vec<Uuid> = federation::hub_spaces(conn, hub)
+            .await?
+            .into_iter()
+            .filter(|s| !before.contains(s))
+            .collect();
+        Ok(federation::requeue_spaces(conn, self.hub.hub_id().as_str(), &gained).await?)
+    }
+
     /// The owner's peers.
     ///
     /// # Errors
@@ -583,6 +608,7 @@ impl Federation {
             .map_err(|why| bad(format!("peer {}: {why}", host_of(url.as_str()))))?;
         let url_text = url.origin().ascii_serialization();
         let mut tx = self.hub.store().begin().await?;
+        let before = federation::hub_spaces(&mut tx, hub.as_str()).await?;
         let created = federation::create(
             &mut tx,
             NewPeer {
@@ -625,6 +651,7 @@ impl Federation {
         )
         .await?;
         let view = self.view(&mut tx, &created).await?;
+        self.requeue_widened(&mut tx, hub.as_str(), &before).await?;
         tx.commit().await?;
         Ok(view)
     }
@@ -655,6 +682,7 @@ impl Federation {
         };
         let mut tx = self.hub.store().begin().await?;
         let before = federation::get(&mut tx, owner.owner.id, id).await?;
+        let readable = federation::hub_spaces(&mut tx, &before.hub_id).await?;
         let spaces = self.space_names(&mut tx, owner.owner.id).await?;
         let shared = match &req.shared_spaces {
             Some(Some(names)) => Some(Some(Self::shared_ids(&spaces, names)?)),
@@ -720,6 +748,8 @@ impl Federation {
         )
         .await?;
         let view = self.view(&mut tx, &after).await?;
+        self.requeue_widened(&mut tx, &after.hub_id, &readable)
+            .await?;
         tx.commit().await?;
         Ok(view)
     }
@@ -1022,8 +1052,13 @@ impl Federation {
 
     /// Pull a leased peer: read up to `pages` feed pages, import each, and
     /// move the cursor after each page. Stops at the end of the feed, at
-    /// an error, or if the lease is lost.
-    async fn pull_leased(&self, lease: &PullLease, pages: usize) -> Pulled {
+    /// an error, if the lease is lost, or at `deadline`.
+    async fn pull_leased(
+        &self,
+        lease: &PullLease,
+        pages: usize,
+        deadline: Option<Instant>,
+    ) -> Pulled {
         let peer = &lease.peer;
         let mut summary = PullSummary {
             peer: peer.id,
@@ -1043,7 +1078,7 @@ impl Federation {
         };
         let mut cursor = peer.pull_cursor.clone();
         if let Err(e) = self
-            .pull_pages(lease, pages, &mut summary, &mut cursor)
+            .pull_pages(lease, pages, deadline, &mut summary, &mut cursor)
             .await
         {
             summary.error = Some(clip(e));
@@ -1055,6 +1090,7 @@ impl Federation {
         &self,
         lease: &PullLease,
         pages: usize,
+        deadline: Option<Instant>,
         summary: &mut PullSummary,
         cursor: &mut Option<String>,
     ) -> std::result::Result<(), String> {
@@ -1094,7 +1130,21 @@ impl Federation {
         let base = peer_url(&peer.url, self.targets).map_err(|e| e.to_string())?;
         let mut position = 0usize;
         while summary.pages < pages {
-            let page = self.fetch_page(&base, cursor.as_deref()).await?;
+            let page = match deadline {
+                None => self.fetch_page(&base, cursor.as_deref()).await?,
+                Some(d) => {
+                    if summary.pages > 0 && Instant::now() >= d {
+                        // Out of time between pages: the worker goes on.
+                        summary.has_more = true;
+                        break;
+                    }
+                    tokio::time::timeout_at(d, self.fetch_page(&base, cursor.as_deref()))
+                        .await
+                        .map_err(|_| {
+                            "the peer didn't answer in time; the hub's worker will retry".to_owned()
+                        })??
+                }
+            };
             // Verify first: a revision signed by a key this hub hasn't
             // pinned stops the pull before the cursor passes it, so a
             // rotation the owner pins later loses nothing.
@@ -1260,7 +1310,7 @@ impl Federation {
     /// if it is disabled or has no space to pull into;
     /// [`CoreError::Busy`] if a pull from it is already running. A failed
     /// pull is reported in the summary's `error`.
-    pub async fn pull_now(&self, owner: &OwnerCaller, id: Uuid) -> Result<PullSummary> {
+    pub async fn pull_now(self: &Arc<Self>, owner: &OwnerCaller, id: Uuid) -> Result<PullSummary> {
         let lease = {
             let mut conn = self.hub.store().acquire().await?;
             let p = federation::get(&mut conn, owner.owner.id, id).await?;
@@ -1274,9 +1324,20 @@ impl Federation {
                 .await?
                 .ok_or_else(|| CoreError::Busy("a pull from this peer is already running".into()))?
         };
-        let pulled = self.pull_leased(&lease, OWNER_PULL_PAGES).await;
-        self.finish(&lease, &pulled).await?;
-        Ok(pulled.summary)
+        // In a task of its own, so the lease is released and the pull
+        // recorded even if the request is dropped (a timeout, a client
+        // that went away); the deadline keeps it inside the request's time.
+        let fed = Arc::clone(self);
+        let deadline = Instant::now() + self.timing.owner_pull;
+        tokio::spawn(async move {
+            let pulled = fed
+                .pull_leased(&lease, OWNER_PULL_PAGES, Some(deadline))
+                .await;
+            fed.finish(&lease, &pulled).await?;
+            Ok(pulled.summary)
+        })
+        .await
+        .map_err(|e| CoreError::Internal(format!("the pull failed: {e}")))?
     }
 
     /// Lease due peers and pull them, once. Returns how many were pulled.
@@ -1296,7 +1357,7 @@ impl Federation {
         };
         let n = leases.len();
         futures_util::future::join_all(leases.iter().map(|lease| async move {
-            let pulled = self.pull_leased(lease, self.timing.pages).await;
+            let pulled = self.pull_leased(lease, self.timing.pages, None).await;
             if let Some(e) = &pulled.summary.error {
                 tracing::info!(
                     peer = %lease.peer.id, hub = %lease.peer.hub_id, error = %e,

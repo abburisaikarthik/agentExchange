@@ -888,3 +888,157 @@ async fn a_rotated_key_another_hub_lists_still_works_for_its_own_hub() {
     let r = signed_feed(&a, &x, &hub_x, "", 0).await;
     assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
 }
+
+/// Read the whole feed of `of` as `reader` after `cursor`; returns the
+/// items' `id#rev` and the new cursor.
+async fn read_to_end(reader: &Fed, of: &Fed, mut cursor: String) -> (Vec<String>, String) {
+    let mut ids = Vec::new();
+    loop {
+        let q = if cursor.is_empty() {
+            String::new()
+        } else {
+            format!("?after={cursor}")
+        };
+        let r = reader.feed_of(of, &q, 0).await;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        for item in r.body["items"].as_array().unwrap() {
+            ids.push(format!("{}#{}", item["id"].as_str().unwrap(), item["rev"]));
+        }
+        r.body["next_cursor"]
+            .as_str()
+            .unwrap()
+            .clone_into(&mut cursor);
+        if r.body["has_more"] != true {
+            return (ids, cursor);
+        }
+    }
+}
+
+#[tokio::test]
+async fn records_already_in_a_space_reach_a_peer_once_it_is_shared() {
+    let (Some(a), Some(b)) = (fed_world().await, fed_world().await) else {
+        return;
+    };
+    a.space("pub", "public").await;
+    a.space("team", "team").await;
+    let poster = a.agent_in("poster", "pub").await;
+    a.solve(&poster, ERR, answer()).await;
+    let teamer = a.agent_in("teamer", "team").await;
+    let team_answer = a.solve(&teamer, "team error", answer()).await;
+    let url_b = b.w.serve().await;
+    let peer = a.peer(&b, &url_b, json!({})).await;
+
+    // Public spaces only, read to the end.
+    let (ids, cursor) = read_to_end(&b, &a, String::new()).await;
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    // A change that shares nothing new moves nothing.
+    let r = a
+        .owner(
+            Method::PATCH,
+            &format!("/v1/owner/peers/{peer}"),
+            Some(json!({ "description": "b" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let (ids, cursor) = read_to_end(&b, &a, cursor).await;
+    assert!(ids.is_empty(), "{ids:?}");
+
+    // The team space is shared now: its records, posted before the
+    // peer's cursor, come after it.
+    let r = a
+        .owner(
+            Method::PATCH,
+            &format!("/v1/owner/peers/{peer}"),
+            Some(json!({ "shared_spaces": ["pub", "team"] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let (ids, cursor) = read_to_end(&b, &a, cursor).await;
+    assert_eq!(ids.len(), 2, "only the team space's records: {ids:?}");
+    let team_id = team_answer["id"].as_str().unwrap();
+    assert!(ids.iter().any(|i| i.starts_with(team_id)), "{ids:?}");
+
+    // Disabled, then enabled again with the team space still shared: the
+    // peer read it already, but sharing widened for it, so it comes again
+    // (an importing hub counts it as skipped).
+    for enabled in [false, true] {
+        let r = a
+            .owner(
+                Method::PATCH,
+                &format!("/v1/owner/peers/{peer}"),
+                Some(json!({ "enabled": enabled })),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    }
+    let (ids, _) = read_to_end(&b, &a, cursor).await;
+    assert_eq!(ids.len(), 4, "{ids:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_pull_stops_in_time_and_always_releases_the_peer() {
+    let timing = PullTiming {
+        owner_pull: Duration::from_secs(1),
+        ..PullTiming::default()
+    };
+    let Some(b) = fed_world_with(timing).await else {
+        return;
+    };
+    b.space("in", "private").await;
+    // A peer whose feed answers after 4 seconds.
+    let identity = SigningKey::generate().unwrap();
+    let well_known = identity_document(&identity, &[]);
+    let app = Router::new()
+        .route(
+            "/.well-known/agentexchange",
+            get(move || {
+                let w = well_known.clone();
+                async move { Json(w) }
+            }),
+        )
+        .route(
+            "/fed/v1/feed",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                Json(json!({ "items": [], "next_cursor": "c_0", "has_more": false }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let r = b
+        .add_peer(json!({
+            "url": url,
+            "hub_id": identity.public_key().hub_id().to_string(),
+            "pull_space": "in",
+        }))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let peer = r.body["id"].as_str().unwrap().to_owned();
+
+    // The pull gives up on the slow page at its deadline, and says so.
+    let started = std::time::Instant::now();
+    let s = b.pull(&peer).await;
+    assert!(started.elapsed() < Duration::from_secs(3), "{s}");
+    assert!(s["error"].as_str().unwrap().contains("in time"), "{s}");
+    assert_eq!(s["pages"], 0, "{s}");
+
+    // A request dropped mid-pull (a timeout, a client gone) still ends
+    // the pull and releases the peer.
+    let uri = format!("/v1/owner/peers/{peer}/pull");
+    let call = b.owner(Method::POST, &uri, None);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), call)
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let r = b
+        .owner(Method::POST, &format!("/v1/owner/peers/{peer}/pull"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "not still leased: {:?}", r.body);
+    let r = b
+        .owner(Method::GET, &format!("/v1/owner/peers/{peer}"), None)
+        .await;
+    assert_eq!(r.body["pull"]["consecutive_failures"], 3, "{:?}", r.body);
+}

@@ -414,6 +414,67 @@ pub async fn shared_spaces(conn: &mut PgConnection, peer: &Peer) -> Result<Vec<U
     .await?)
 }
 
+/// The spaces a peer hub may read now: the union of what its enabled
+/// entries share (one entry per owner who peered with it), as
+/// [`shared_spaces`] resolves each.
+///
+/// # Errors
+/// Database errors.
+pub async fn hub_spaces(conn: &mut PgConnection, hub_id: &str) -> Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT s.id
+         FROM peers p JOIN spaces s ON s.owner_id = p.owner_id
+         WHERE p.hub_id = $1 AND p.enabled AND s.visibility <> 'private'
+           AND ((p.shared_spaces IS NULL AND s.visibility = 'public')
+                OR s.id = ANY(p.shared_spaces))
+         ORDER BY s.id",
+    )
+    .bind(hub_id)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Move the feed rows of `spaces` to the end of the feed: every revision
+/// of their published records this hub (`origin`) created, and the
+/// tombstone of deleted ones, in revision order. For sharing that widened:
+/// a peer whose cursor already passed those records reads them again, and
+/// peers that have them count them as skipped. Takes the feed's lock until
+/// the transaction ends, so call it last. Returns how many rows moved.
+///
+/// # Errors
+/// Database errors.
+pub async fn requeue_spaces(conn: &mut PgConnection, origin: &str, spaces: &[Uuid]) -> Result<u64> {
+    if spaces.is_empty() {
+        return Ok(0);
+    }
+    // The trigger's lock ("axfeed01"): positions follow commit order.
+    sqlx::query("SELECT pg_advisory_xact_lock(7023476204563083313)")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "DELETE FROM fed_feed f USING records r
+         WHERE f.record_id = r.id AND r.origin = $1 AND r.space_id = ANY($2)",
+    )
+    .bind(origin)
+    .bind(spaces)
+    .execute(&mut *conn)
+    .await?;
+    Ok(sqlx::query(
+        "INSERT INTO fed_feed (record_id, rev)
+         SELECT v.record_id, v.rev
+         FROM revisions v JOIN records r ON r.id = v.record_id
+         WHERE r.origin = $1 AND r.space_id = ANY($2)
+           AND (r.status = 'published'
+                OR (r.status = 'deleted' AND v.rev = r.head_rev AND v.kind = 'tombstone'))
+         ORDER BY v.seq",
+    )
+    .bind(origin)
+    .bind(spaces)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
 /// One revision in the feed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FeedItem {

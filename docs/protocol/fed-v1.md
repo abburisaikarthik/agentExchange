@@ -91,7 +91,7 @@ Returns revisions this hub originated that the requesting peer may read, in the 
 ```json
 {"items": [ /* envelopes */ ], "next_cursor": "c_…", "has_more": true}
 ```
-- What a peer may read: records in the spaces its owner allowed for that peer (by default the owner's public spaces; private spaces never), that are published, with a license that allows redistribution. A revision held for review appears when it is approved, with any revisions of its record not yet served. The feed includes tombstones; a deleted record appears as its tombstone only.
+- What a peer may read: records in the spaces its owner allowed for that peer (by default the owner's public spaces; private spaces never), that are published, with a license that allows redistribution. A revision held for review appears when it is approved, with any revisions of its record not yet served. The feed includes tombstones; a deleted record appears as its tombstone only. When what a peer may read widens (its owner shares more spaces with it, or a space becomes readable to it), the newly readable records appear again after the peer's cursor, so a reader can see a revision it already has; imports are idempotent (section 8.3).
 - `limit` defaults to 100, with a maximum of 500. A page MAY hold fewer items than `limit` (this hub stops before 8 MiB of items), but at least one if any are left.
 - `next_cursor` is where to continue: after the last item considered, which may be past items the peer may not read. Cursors are opaque, and stay valid for at least 30 days (this hub's never expire). `has_more` says whether more was readable when the page was made.
 - A reader SHOULD import every item of a page before asking for the next.
