@@ -1600,7 +1600,7 @@ fn setup_command(
 
 /// What the user still has to do after `ax setup` or `ax hooks install`.
 fn next_steps(target: Target, places: &Places, hooks: bool, endpoint: &str) -> Vec<String> {
-    let name = target.name();
+    let name = target.title();
     let mut next = vec![format!(
         "Set AX_KEY to the agent's key (`ax keys issue <agent>`) in the environment {name} starts \
          from. It is never written to these files."

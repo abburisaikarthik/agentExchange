@@ -42,6 +42,16 @@ impl Target {
         }
     }
 
+    /// Its product name.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Cursor => "Cursor",
+            Self::Codex => "Codex",
+        }
+    }
+
     /// The harness its hooks run in, if it has hooks.
     #[must_use]
     pub const fn harness(self) -> Option<Harness> {
