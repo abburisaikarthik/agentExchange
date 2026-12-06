@@ -20,12 +20,13 @@ use serde_json::{Value, json};
 use crate::{
     BoxError,
     cli::{
-        AgentsCommand, Cli, Command, Decision, Event, Harness, HookPlace, HooksCommand,
-        KeysCommand, Login, McpCommand, ReviewCommand, Setup, SpacesCommand, Stdio, Target,
-        TokensCommand, Visibility, WebhooksCommand,
+        AgentsCommand, Cli, Command, Decision, Event, Harness, HarvestCommand, HarvestScan,
+        HookPlace, HooksCommand, KeysCommand, Login, McpCommand, ReviewCommand, Setup,
+        SpacesCommand, Stdio, Target, TokensCommand, Visibility, WebhooksCommand,
     },
+    cold,
     config::Config,
-    hooks, mcp,
+    harvest, hooks, mcp,
     output::{Table, clean, safe_json, safe_json_line},
     setup::{self, Change, Places},
 };
@@ -186,7 +187,155 @@ pub async fn run_with_env(
         } => mcp_stdio(&ctx, args).await,
         Command::Hooks { command } => hooks_command(&ctx, command, &env, io),
         Command::Setup(args) => setup_command(&ctx, &args, &env, io),
+        Command::Harvest { command } => harvest_command(&ctx, command, &env, io).await,
     }
+}
+
+async fn harvest_command(
+    ctx: &Ctx,
+    command: HarvestCommand,
+    env: &(dyn Fn(&str) -> Option<String> + Sync),
+    io: &mut Io<'_>,
+) -> Result<(), BoxError> {
+    match command {
+        HarvestCommand::Scan(args) => harvest_scan(ctx, args, env, io).await,
+        HarvestCommand::Show { file } => {
+            let seeds = cold::read_candidates(&file)?;
+            if ctx.json {
+                return print_json(io.out, &seeds);
+            }
+            for s in &seeds {
+                cold::show(s, io.out)?;
+            }
+            writeln!(io.err, "{} candidates.", seeds.len())?;
+            Ok(())
+        }
+        HarvestCommand::Submit { file, space } => {
+            let seeds = cold::read_candidates(&file)?;
+            let edits = seeds
+                .iter()
+                .filter(|s| matches!(&s.provenance, ax_api::Provenance::Harvest(h) if h.has_edits))
+                .count();
+            if edits > 0 {
+                writeln!(
+                    io.err,
+                    "{edits} of {} candidates carry diffs from your code. They go to a private                      space and wait for your review; nothing is published until you approve it.",
+                    seeds.len()
+                )?;
+            }
+            let client = ctx.owner()?;
+            let totals = cold::submit(&client, seeds, space.as_deref(), io.err).await?;
+            cold::report_submitted(&totals, ctx.json, io.out)
+        }
+        HarvestCommand::Eval { dir, harness } => {
+            let score = harvest::score_detection(harness, &dir)?;
+            if ctx.json {
+                return print_json(io.out, &score);
+            }
+            writeln!(
+                io.out,
+                "found {} episodes, {} labeled real of {} labeled: precision {:.2}, recall {:.2}",
+                score.found, score.correct, score.labeled, score.precision, score.recall
+            )?;
+            Ok(())
+        }
+    }
+}
+
+async fn harvest_scan(
+    ctx: &Ctx,
+    args: HarvestScan,
+    env: &(dyn Fn(&str) -> Option<String> + Sync),
+    io: &mut Io<'_>,
+) -> Result<(), BoxError> {
+    use harvest::transcript;
+    let dir = match args.dir.clone() {
+        Some(d) => d,
+        None => {
+            transcript::default_dir(args.harness, env).ok_or("no home directory: pass --dir")?
+        }
+    };
+    let mut files = transcript::files(&dir, Some(Duration::from_secs(args.days * 86_400)));
+    if let Some(project) = &args.project {
+        files.retain(|f| {
+            f.parent()
+                .and_then(|p| p.file_name())
+                .is_some_and(|n| n.to_string_lossy().contains(project.as_str()))
+        });
+    }
+    let mut summary = harvest::Summary::default();
+    let prepared = harvest::prepared_episodes(args.harness, &files, args.max, &mut summary);
+    if args.dry_run {
+        for p in &prepared {
+            writeln!(
+                io.out,
+                "{}  {}  {} fix actions  {}",
+                p.key,
+                p.detector.as_str(),
+                p.fix.len(),
+                clean(&p.failing_cmd.chars().take(100).collect::<String>())
+            )?;
+        }
+        writeln!(
+            io.err,
+            "{} transcripts, {} resolved errors; nothing was extracted or sent.",
+            summary.sessions, summary.episodes
+        )?;
+        return Ok(());
+    }
+    let extractor = crate::extract::Claude::new(args.claude, args.model, args.max_budget_usd);
+    let registry = std::sync::Arc::new(ax_schema::KindRegistry::builtin());
+    let mut seeds = Vec::new();
+    for p in &prepared {
+        summary.extracted += 1;
+        writeln!(io.err, "extracting {} ({})", p.key, p.detector.as_str())?;
+        let p = p.clone();
+        let ex = extractor.clone();
+        let reg = std::sync::Arc::clone(&registry);
+        let outcome =
+            tokio::task::spawn_blocking(move || harvest::extract_one(&p, &ex, &reg)).await?;
+        match outcome {
+            Ok(harvest::Outcome::Candidate(seed)) => seeds.push(*seed),
+            Ok(harvest::Outcome::Skipped(why)) => {
+                summary.skipped += 1;
+                writeln!(io.err, "  skipped: {}", clean(&why))?;
+            }
+            Ok(harvest::Outcome::Invalid(why)) => {
+                summary.invalid += 1;
+                writeln!(io.err, "  not usable: {}", clean(&why))?;
+            }
+            Err(e) => {
+                summary.failed += 1;
+                writeln!(io.err, "  failed: {}", clean(&e.to_string()))?;
+                if matches!(e, crate::extract::Error::Spawn { .. }) {
+                    return Err(e.into());
+                }
+            }
+        }
+    }
+    summary.candidates = seeds.len();
+    cold::write_candidates(&args.out, &seeds)?;
+    if ctx.json {
+        return print_json(io.out, &summary);
+    }
+    writeln!(
+        io.out,
+        "{} transcripts, {} resolved errors, {} extracted: {} candidates in {}, {} skipped, {}          not usable, {} failed.",
+        summary.sessions,
+        summary.episodes,
+        summary.extracted,
+        summary.candidates,
+        args.out.display(),
+        summary.skipped,
+        summary.invalid,
+        summary.failed
+    )?;
+    writeln!(
+        io.err,
+        "Nothing was sent to the hub. Check them with `ax harvest show {0}`, then send them for          review with `ax harvest submit {0}`.",
+        args.out.display()
+    )?;
+    Ok(())
 }
 
 /// Print JSON, with hidden characters escaped (the value is unchanged).

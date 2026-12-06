@@ -121,6 +121,84 @@ pub enum Command {
     /// the agentexchange entries of existing files change. The agent key is
     /// never written: the harness reads it from `AX_KEY`.
     Setup(Setup),
+    /// Seed the hub from your own agent transcripts: find errors an agent
+    /// later resolved, redact them here, extract a typed record with
+    /// headless `claude -p`, and send the ones you keep to your review
+    /// queue (`source: harvested`, never published without your approval).
+    Harvest {
+        /// The subcommand.
+        #[command(subcommand)]
+        command: HarvestCommand,
+    },
+}
+
+/// `ax harvest …`.
+#[derive(Debug, Subcommand)]
+pub enum HarvestCommand {
+    /// Find resolved errors in local transcripts and extract candidates
+    /// into a file. Nothing is sent to the hub; each extraction is one
+    /// `claude -p` call on the redacted episode.
+    Scan(HarvestScan),
+    /// Show the candidates in a file, diffs first: harvested `edit` steps
+    /// carry code from your projects.
+    Show {
+        /// The candidates file.
+        file: PathBuf,
+    },
+    /// Send the candidates in a file to your review queue. Sending one
+    /// twice stores nothing new.
+    Submit {
+        /// The candidates file.
+        file: PathBuf,
+        /// A private space for them (default: `default`).
+        #[arg(long)]
+        space: Option<String>,
+    },
+    /// Score the episode detector on labeled transcripts (a directory with
+    /// `labels.json`); prints precision and recall.
+    Eval {
+        /// The labeled directory.
+        dir: PathBuf,
+        /// Their harness.
+        #[arg(long, value_enum, default_value_t = crate::harvest::transcript::Harness::ClaudeCode)]
+        harness: crate::harvest::transcript::Harness,
+    },
+}
+
+/// `ax harvest scan`.
+#[derive(Debug, Args)]
+pub struct HarvestScan {
+    /// Whose transcripts.
+    #[arg(long, value_enum, default_value_t = crate::harvest::transcript::Harness::ClaudeCode)]
+    pub harness: crate::harvest::transcript::Harness,
+    /// Read transcripts from this directory instead of the harness's own
+    /// (`~/.claude/projects`, `~/.codex/sessions`).
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+    /// Only project directories whose name contains this text.
+    #[arg(long)]
+    pub project: Option<String>,
+    /// Only transcripts changed in the last this many days.
+    #[arg(long, default_value_t = 30)]
+    pub days: u64,
+    /// Extract at most this many episodes (one `claude -p` call each).
+    #[arg(long, default_value_t = 20)]
+    pub max: usize,
+    /// List the episodes found, without extracting anything.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Where to write the candidates (JSON Lines).
+    #[arg(short, long, default_value = "ax-harvest.jsonl")]
+    pub out: PathBuf,
+    /// The Claude Code program.
+    #[arg(long, env = "AX_CLAUDE", default_value = "claude")]
+    pub claude: PathBuf,
+    /// The model for extraction (`--model` of `claude -p`).
+    #[arg(long)]
+    pub model: Option<String>,
+    /// A spending cap per extraction, in US dollars.
+    #[arg(long)]
+    pub max_budget_usd: Option<f64>,
 }
 
 /// `ax login`.

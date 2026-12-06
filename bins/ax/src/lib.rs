@@ -6,8 +6,11 @@
 //! hub's integration tests drive commands and the bridge in process.
 
 pub mod cli;
+pub mod cold;
 pub mod commands;
 pub mod config;
+pub mod extract;
+pub mod harvest;
 pub mod hooks;
 pub mod mcp;
 pub mod output;
