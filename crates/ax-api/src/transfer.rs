@@ -96,13 +96,15 @@ pub struct ImportSummary {
     pub hub_id: String,
     /// The space new records went to.
     pub space: String,
-    /// Revisions stored that left their record visible (or deleted, for
-    /// tombstones).
+    /// Revisions stored that left their record visible, and tombstones
+    /// stored: ones that deleted a record here, and ones for records this
+    /// hub never had (recorded, so an older export can't bring the record
+    /// back).
     pub imported: usize,
     /// Revisions stored and held for the owner's review.
     pub held: usize,
     /// Revisions already here (same record, revision, and content hash),
-    /// and tombstones of records this hub never had.
+    /// including a tombstone already recorded.
     pub skipped: usize,
     /// Revisions refused.
     pub rejected: usize,

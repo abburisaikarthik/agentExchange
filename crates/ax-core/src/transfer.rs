@@ -263,7 +263,7 @@ pub struct ExportCursor {
 
 /// What the export task hands the reader.
 enum Sent {
-    /// A page of [`export_line`]s.
+    /// The next piece of the file's revision lines ([`export_line`]s).
     Page(Vec<u8>),
     Failed(CoreError),
     Done,
@@ -278,8 +278,8 @@ pub struct ExportPages {
 }
 
 impl ExportPages {
-    /// The next page, as the file's lines ([`export_line`]), `None` after
-    /// the last. An export cut short (the reader stalled, read too slowly,
+    /// The next piece of the file's revision lines ([`export_line`]s; a
+    /// piece may end inside a line), `None` after the last. An export cut short (the reader stalled, read too slowly,
     /// or the time limit passed) ends with an error, never with `None`, so
     /// a cut file can't pass for a whole one.
     pub async fn next(&mut self) -> Option<Result<Vec<u8>>> {
@@ -355,14 +355,18 @@ impl ExportCursor {
         }
     }
 
-    /// Read the pages in a task of their own, one page ahead of the
-    /// reader. The task ends the snapshot, and gives back its connection
-    /// and export slot, once the export is read, once the reader is gone,
-    /// once a page has waited `limits.stall` for the reader, once the
-    /// reader falls below `limits.min_rate`, or after `limits.total`,
-    /// whichever comes first. A reader that stops polling (an HTTP client
-    /// that stops reading) or that takes each page just inside the stall
-    /// limit can't hold the connection and slot longer than that.
+    /// Read the pages in a task of their own, a page ahead of the reader,
+    /// and hand them over in chunks of at most 256 KiB (smaller if a
+    /// reader at `limits.min_rate` couldn't take one in half of
+    /// `limits.stall`). The task ends the snapshot, and gives back its
+    /// connection and export slot, once the export is read, once the
+    /// reader is gone, once a chunk has waited `limits.stall` for the
+    /// reader, once the reader falls below `limits.min_rate`, or after
+    /// `limits.total`, whichever comes first. A reader that stops polling
+    /// (an HTTP client that stops reading) or that takes each chunk just
+    /// inside the stall limit can't hold the connection and slot longer
+    /// than that; one at the minimum rate or faster is never cut off by
+    /// either, however large the space's revisions are.
     #[must_use]
     pub fn pages(mut self, limits: ExportLimits) -> ExportPages {
         let (tx, rx) = mpsc::channel(1);
@@ -371,32 +375,47 @@ impl ExportCursor {
             // Bytes handed over, and time spent waiting for the reader to
             // take them (not time spent reading the snapshot).
             let (mut sent_bytes, mut waited) = (0u64, Duration::ZERO);
-            loop {
+            let chunk = chunk_size(limits);
+            'pages: loop {
                 let Ok(next) = tokio::time::timeout_at(deadline, self.next_page_lines()).await
                 else {
                     break;
                 };
-                let sent = match next {
-                    Ok(Some(page)) => Sent::Page(page),
-                    Ok(None) => Sent::Done,
-                    Err(e) => Sent::Failed(e),
+                // A page goes to the reader in chunks a reader at the
+                // minimum rate takes well within `stall`, so neither limit
+                // depends on how large the space's revisions are.
+                let (chunks, last) = match next {
+                    Ok(Some(page)) => (
+                        page.chunks(chunk)
+                            .map(|c| Sent::Page(c.to_vec()))
+                            .collect::<Vec<_>>(),
+                        false,
+                    ),
+                    Ok(None) => (vec![Sent::Done], true),
+                    Err(e) => (vec![Sent::Failed(e)], true),
                 };
-                let len = match &sent {
-                    Sent::Page(p) => u64::try_from(p.len()).unwrap_or(u64::MAX),
-                    _ => 0,
-                };
-                let last = !matches!(sent, Sent::Page(_));
-                let Some(budget) = wait_budget(limits, sent_bytes, waited) else {
-                    break;
-                };
-                let start = Instant::now();
-                let wait = deadline.min(start + budget);
-                match tokio::time::timeout_at(wait, tx.send(sent)).await {
-                    Ok(Ok(())) if !last => {}
-                    _ => break,
+                for sent in chunks {
+                    let len = match &sent {
+                        Sent::Page(p) => u64::try_from(p.len()).unwrap_or(u64::MAX),
+                        _ => 0,
+                    };
+                    let Some(budget) = wait_budget(limits, sent_bytes, waited) else {
+                        break 'pages;
+                    };
+                    let start = Instant::now();
+                    let wait = deadline.min(start + budget);
+                    if !matches!(
+                        tokio::time::timeout_at(wait, tx.send(sent)).await,
+                        Ok(Ok(()))
+                    ) {
+                        break 'pages;
+                    }
+                    waited += start.elapsed();
+                    sent_bytes = sent_bytes.saturating_add(len);
                 }
-                waited += start.elapsed();
-                sent_bytes = sent_bytes.saturating_add(len);
+                if last {
+                    break;
+                }
             }
             // Dropping the cursor rolls back an unfinished snapshot and
             // gives back its connection and slot.
@@ -442,7 +461,22 @@ impl ExportCursor {
     }
 }
 
-/// How long the next page may wait for the reader: at most `stall`, and
+/// Largest piece of an export handed to the reader at once.
+const EXPORT_CHUNK: usize = 256 * 1024;
+
+/// How much of an export to hand over at once: [`EXPORT_CHUNK`], or less
+/// if a reader at `min_rate` couldn't take that in half of `stall`.
+fn chunk_size(limits: ExportLimits) -> usize {
+    if limits.min_rate == 0 {
+        return EXPORT_CHUNK;
+    }
+    let half_stall = u128::from(limits.min_rate) * limits.stall.as_millis() / 2000;
+    usize::try_from(half_stall)
+        .unwrap_or(usize::MAX)
+        .clamp(1, EXPORT_CHUNK)
+}
+
+/// How long the next chunk may wait for the reader: at most `stall`, and
 /// no longer than keeps the reader at `min_rate` or faster once the first
 /// `stall` of waiting has passed. `None` if the reader is already too
 /// slow.
@@ -1660,6 +1694,46 @@ mod tests {
     use ax_crypto::SigningKey;
 
     use super::*;
+
+    #[test]
+    fn a_reader_at_the_minimum_rate_is_never_cut_off_by_large_pages() {
+        let limits = ExportLimits::default();
+        let chunk = chunk_size(limits);
+        assert_eq!(chunk, EXPORT_CHUNK);
+        // Pages of 10 MiB (revisions of 20 KiB) and of a whole 64 MiB file,
+        // read at the minimum rate and a little above it: each chunk waits
+        // its transfer time, and none runs out of budget. Handed over
+        // whole, a 10 MiB page at 150 KiB/s would wait about 68 s, past
+        // the one-minute stall limit.
+        for page in [10 << 20, 64 << 20] {
+            for rate in [limits.min_rate, 150 * 1024] {
+                let (mut sent, mut waited) = (0u64, Duration::ZERO);
+                for _ in 0..2 {
+                    for len in vec![0u8; page].chunks(chunk).map(<[u8]>::len) {
+                        let len = u64::try_from(len).unwrap();
+                        let budget = wait_budget(limits, sent, waited).unwrap();
+                        let took = Duration::from_millis(len * 1000 / rate);
+                        assert!(took < budget, "{page} {rate} {took:?} {budget:?}");
+                        sent += len;
+                        waited += took;
+                    }
+                }
+            }
+        }
+        // Tighter limits get smaller chunks: half a stall at the minimum
+        // rate.
+        let tight = ExportLimits {
+            stall: Duration::from_millis(200),
+            min_rate: 4096,
+            ..limits
+        };
+        assert_eq!(chunk_size(tight), 409);
+        let none = ExportLimits {
+            min_rate: 0,
+            ..limits
+        };
+        assert_eq!(chunk_size(none), EXPORT_CHUNK);
+    }
 
     #[test]
     fn a_reader_that_takes_each_page_just_inside_the_stall_limit_is_cut_off() {

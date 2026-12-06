@@ -1044,6 +1044,65 @@ async fn exports_are_bounded_and_a_stalled_reader_lets_go() {
 }
 
 #[tokio::test]
+async fn readers_at_the_minimum_rate_get_the_whole_export_however_large_its_pages() {
+    let Some(a) = side().await else { return };
+    for i in 0..3 {
+        a.hub
+            .post_solution(
+                &a.agent,
+                PostSolution {
+                    question: question(&format!("{ERR} ({i})")),
+                    answer: answer("python -m pip install -U setuptools"),
+                    space: None,
+                    confirm_new: true,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    // 4 KiB/s over a 200 ms stall: one page (all six revisions) is far more
+    // than a reader at the minimum rate takes within the stall limit.
+    let limits = ExportLimits {
+        total: Duration::from_secs(30),
+        stall: Duration::from_millis(200),
+        min_rate: 4096,
+    };
+    let (header, _, file) = export(&a, "default").await;
+    let revisions = file.len() - ax_core::export_line(&header).unwrap().len();
+    assert!(revisions > 12 * 410, "{revisions}");
+
+    // Read at `rate` bytes per second; how many bytes arrived, and whether
+    // the export ended cleanly.
+    let a = &a;
+    let read_at = |rate: u64| async move {
+        let export = a.hub.export_space(&a.owner, "default").await.unwrap();
+        let mut pages = export.revisions.pages(limits);
+        let mut got = Vec::new();
+        while let Some(chunk) = pages.next().await {
+            let Ok(chunk) = chunk else {
+                return (got, false);
+            };
+            let len = u64::try_from(chunk.len()).unwrap();
+            tokio::time::sleep(Duration::from_millis(len * 1000 / rate)).await;
+            got.extend(chunk);
+        }
+        (got, true)
+    };
+
+    // Twice the minimum rate: the whole file, in chunks each taken well
+    // within the stall limit.
+    let (got, whole) = read_at(8192).await;
+    assert!(whole);
+    assert_eq!(got, file[file.len() - revisions..]);
+
+    // Below the minimum rate, though each chunk is taken within the stall
+    // limit: cut off, with an error.
+    let (got, whole) = read_at(2560).await;
+    assert!(!whole);
+    assert!(got.len() < revisions, "{}", got.len());
+}
+
+#[tokio::test]
 async fn imports_run_one_per_owner_and_two_per_hub() {
     let Some(a) = side().await else { return };
     let (_, _, file) = export(&a, "default").await;
