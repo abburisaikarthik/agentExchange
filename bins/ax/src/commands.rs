@@ -1,0 +1,602 @@
+//! What each subcommand does.
+
+use std::{
+    io::{BufRead, Write},
+    path::{Path, PathBuf},
+};
+
+use ax_api::{
+    AgentView, CreateAgent, CreateSpace, HeldRecord, KeyView, RequestContext, Review, ReviewRequest,
+};
+use ax_client::Client;
+use ax_schema::RecordId;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::{
+    BoxError,
+    cli::{
+        AgentsCommand, Cli, Command, Decision, KeysCommand, Login, McpCommand, ReviewCommand,
+        SpacesCommand, Stdio, TokensCommand, Visibility,
+    },
+    config::Config,
+    mcp,
+    output::{Table, clean, safe_json},
+};
+
+/// Environment variable with an owner token; it overrides the saved one.
+pub const OWNER_TOKEN_ENV: &str = "AX_OWNER_TOKEN";
+/// Environment variable with the agent key for `ax mcp stdio`.
+pub const AGENT_KEY_ENV: &str = "AX_KEY";
+
+/// Where commands read and write.
+pub struct Io<'a> {
+    /// Standard input (tokens and bodies).
+    pub stdin: &'a mut dyn BufRead,
+    /// Standard output: results, and secrets shown once.
+    pub out: &'a mut dyn Write,
+    /// Standard error: progress and guidance.
+    pub err: &'a mut dyn Write,
+}
+
+/// Settings resolved from flags, the environment, and the config file.
+struct Ctx {
+    hub: Option<String>,
+    config_path: PathBuf,
+    config: Config,
+    owner_token: Option<String>,
+    json: bool,
+}
+
+impl Ctx {
+    fn hub(&self) -> Result<&str, BoxError> {
+        self.hub
+            .as_deref()
+            .ok_or_else(|| "no hub: pass --hub, set AX_HUB, or run `ax login`".into())
+    }
+
+    fn owner(&self) -> Result<Client, BoxError> {
+        let token = self.owner_token.as_deref().ok_or(
+            "not logged in: run `ax login --with-token` or set AX_OWNER_TOKEN to an owner token",
+        )?;
+        Ok(Client::new(self.hub()?)?.with_token(token)?)
+    }
+}
+
+/// Run a parsed command line.
+///
+/// # Errors
+/// Anything the command reports; the message is meant for the user.
+pub async fn run(cli: Cli, io: &mut Io<'_>) -> Result<(), BoxError> {
+    let config_path = match cli.config {
+        Some(path) => path,
+        None => Config::default_path()?,
+    };
+    let config = Config::load(&config_path)?;
+    let owner_token = std::env::var(OWNER_TOKEN_ENV)
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| config.owner_token.clone());
+    let ctx = Ctx {
+        hub: cli.hub.or_else(|| config.hub.clone()),
+        config_path,
+        config,
+        owner_token,
+        json: cli.json,
+    };
+    match cli.command {
+        Command::Login(login) => self::login(ctx, &login, io).await,
+        Command::Logout { revoke } => logout(ctx, revoke, io).await,
+        Command::Status => status(&ctx, io).await,
+        Command::Agents { command } => agents(&ctx, command, io).await,
+        Command::Keys { command } => keys(&ctx, command, io).await,
+        Command::Tokens { command } => tokens(&ctx, command, io).await,
+        Command::Spaces { command } => spaces(&ctx, command, io).await,
+        Command::Review { command } => review(&ctx, command, io).await,
+        Command::Mcp {
+            command: McpCommand::Stdio(args),
+        } => mcp_stdio(&ctx, args).await,
+    }
+}
+
+/// Print JSON, with hidden characters escaped (the value is unchanged).
+fn print_json(out: &mut dyn Write, value: &impl Serialize) -> Result<(), BoxError> {
+    writeln!(out, "{}", safe_json(value)?)?;
+    Ok(())
+}
+
+async fn login(mut ctx: Ctx, args: &Login, io: &mut Io<'_>) -> Result<(), BoxError> {
+    if !args.with_token {
+        return Err(
+            "pass --with-token and an owner token on standard input, e.g. \
+                    `ax-hub owner token | ax login --with-token --hub https://…` \
+                    (browser sign-in arrives with the web UI)"
+                .into(),
+        );
+    }
+    let hub = ctx.hub()?.to_owned();
+    let mut line = String::new();
+    io.stdin.read_line(&mut line)?;
+    let token = line.trim();
+    if !token.starts_with("axo_") {
+        return Err(
+            "that is not an owner token (axo_…); agent keys (ax_…) go in your \
+                    agent's MCP configuration"
+                .into(),
+        );
+    }
+    let client = Client::new(&hub)?.with_token(token)?;
+    client.owner_tokens().await?;
+    let known = client.well_known().await?;
+    ctx.config.hub = Some(hub.clone());
+    ctx.config.owner_token = Some(token.to_owned());
+    ctx.config.save(&ctx.config_path)?;
+    if ctx.json {
+        return print_json(io.out, &json!({ "hub": hub, "hub_id": known.hub_id }));
+    }
+    writeln!(
+        io.err,
+        "Logged in to {hub} (hub {}). Saved to {}.",
+        known.hub_id,
+        ctx.config_path.display()
+    )?;
+    Ok(())
+}
+
+/// The listed token this token is, by its display prefix.
+fn current_token<'a>(tokens: &'a [KeyView], token: Option<&str>) -> Option<&'a KeyView> {
+    let token = token?;
+    tokens.iter().find(|t| token.starts_with(&t.prefix))
+}
+
+async fn logout(mut ctx: Ctx, revoke: bool, io: &mut Io<'_>) -> Result<(), BoxError> {
+    let Some(token) = ctx.config.owner_token.clone() else {
+        writeln!(io.err, "Not logged in.")?;
+        return Ok(());
+    };
+    if revoke {
+        let client = Client::new(ctx.hub()?)?.with_token(&token)?;
+        let tokens = client.owner_tokens().await?;
+        let current = current_token(&tokens, Some(&token))
+            .ok_or("the hub does not list this token; not revoked, still logged in")?;
+        client.revoke_owner_token(current.id).await?;
+        writeln!(io.err, "Revoked token {} on the hub.", current.prefix)?;
+    }
+    ctx.config.owner_token = None;
+    ctx.config.save(&ctx.config_path)?;
+    writeln!(io.err, "Logged out.")?;
+    Ok(())
+}
+
+async fn status(ctx: &Ctx, io: &mut Io<'_>) -> Result<(), BoxError> {
+    let hub = ctx.hub()?;
+    let client = Client::new(hub)?;
+    let known = client.well_known().await?;
+    let health = client.health().await.err().map(|e| e.to_string());
+    let owner = match ctx.owner() {
+        Err(_) => json!({ "logged_in": false }),
+        Ok(owner) => match owner.owner_tokens().await {
+            Ok(tokens) => {
+                let current = current_token(&tokens, ctx.owner_token.as_deref());
+                json!({
+                    "logged_in": true,
+                    "token": current.map(|t| &t.prefix),
+                    "expires_at": current.and_then(|t| t.expires_at.as_ref()),
+                })
+            }
+            Err(e) => json!({ "logged_in": true, "error": e.to_string() }),
+        },
+    };
+    if ctx.json {
+        return print_json(
+            io.out,
+            &json!({
+                "hub": hub,
+                "hub_id": known.hub_id,
+                "healthy": health.is_none(),
+                "health_error": health,
+                "owner": owner,
+            }),
+        );
+    }
+    writeln!(io.out, "hub      {hub}")?;
+    writeln!(io.out, "hub id   {}", known.hub_id)?;
+    match health {
+        None => writeln!(io.out, "health   ok")?,
+        Some(e) => writeln!(io.out, "health   failing: {e}")?,
+    }
+    let owner_line = if owner["logged_in"] == false {
+        "not logged in (ax login --with-token)".to_owned()
+    } else if let Some(e) = owner["error"].as_str() {
+        format!("token refused: {e}")
+    } else {
+        let expiry = owner["expires_at"].as_str().unwrap_or("never");
+        format!(
+            "logged in with {}… (expires {expiry})",
+            owner["token"].as_str().unwrap_or("a token")
+        )
+    };
+    writeln!(io.out, "owner    {owner_line}")?;
+    Ok(())
+}
+
+/// The agent named `which`, by name or ID.
+async fn find_agent(client: &Client, which: &str) -> Result<AgentView, BoxError> {
+    let agents = client.agents().await?;
+    let id = which.parse::<uuid::Uuid>().ok();
+    agents
+        .into_iter()
+        .find(|a| Some(a.id) == id || a.name == which)
+        .ok_or_else(|| format!("no agent named {which:?} (see `ax agents list`)").into())
+}
+
+fn key_status(k: &KeyView) -> String {
+    match &k.revoked_at {
+        Some(at) => format!("revoked {at}"),
+        None => "active".to_owned(),
+    }
+}
+
+async fn agents(ctx: &Ctx, command: AgentsCommand, io: &mut Io<'_>) -> Result<(), BoxError> {
+    let client = ctx.owner()?;
+    match command {
+        AgentsCommand::List => {
+            let agents = client.agents().await?;
+            if ctx.json {
+                return print_json(io.out, &agents);
+            }
+            if agents.is_empty() {
+                writeln!(io.err, "No agents yet: ax agents create <name>")?;
+                return Ok(());
+            }
+            let mut table = Table::new(&["NAME", "ID", "SPACE", "ACTIVE KEYS", "STATUS"]);
+            for a in &agents {
+                let active = a.keys.iter().filter(|k| k.revoked_at.is_none()).count();
+                table.row([
+                    a.name.clone(),
+                    a.id.to_string(),
+                    a.default_space.clone(),
+                    active.to_string(),
+                    if a.disabled { "disabled" } else { "active" }.to_owned(),
+                ]);
+            }
+            table.write(io.out)?;
+        }
+        AgentsCommand::Create { name, space } => {
+            let agent = client.create_agent(&CreateAgent { name, space }).await?;
+            if ctx.json {
+                return print_json(io.out, &agent);
+            }
+            writeln!(io.out, "{}", agent.id)?;
+            writeln!(
+                io.err,
+                "Created agent {} in space {}. Next: ax keys issue {}",
+                clean(&agent.name),
+                clean(&agent.default_space),
+                clean(&agent.name)
+            )?;
+        }
+        AgentsCommand::Disable { agent } => {
+            let agent = find_agent(&client, &agent).await?;
+            client.disable_agent(agent.id).await?;
+            writeln!(
+                io.err,
+                "Disabled {}; its keys no longer work.",
+                clean(&agent.name)
+            )?;
+        }
+    }
+    Ok(())
+}
+
+async fn keys(ctx: &Ctx, command: KeysCommand, io: &mut Io<'_>) -> Result<(), BoxError> {
+    let client = ctx.owner()?;
+    match command {
+        KeysCommand::List { agent } => {
+            let agents = match agent {
+                Some(which) => vec![find_agent(&client, &which).await?],
+                None => client.agents().await?,
+            };
+            if ctx.json {
+                let keys: Vec<Value> = agents
+                    .iter()
+                    .flat_map(|a| {
+                        a.keys
+                            .iter()
+                            .map(|k| json!({ "agent": a.name, "agent_id": a.id, "key": k }))
+                    })
+                    .collect();
+                return print_json(io.out, &keys);
+            }
+            let mut table = Table::new(&[
+                "AGENT",
+                "KEY ID",
+                "PREFIX",
+                "CREATED",
+                "LAST USED",
+                "STATUS",
+            ]);
+            for a in &agents {
+                for k in &a.keys {
+                    table.row([
+                        a.name.clone(),
+                        k.id.to_string(),
+                        k.prefix.clone(),
+                        k.created_at.clone(),
+                        k.last_used_at.clone().unwrap_or_else(|| "never".into()),
+                        key_status(k),
+                    ]);
+                }
+            }
+            table.write(io.out)?;
+        }
+        KeysCommand::Issue { agent } => {
+            let agent = find_agent(&client, &agent).await?;
+            let issued = client.issue_agent_key(agent.id).await?;
+            if ctx.json {
+                return print_json(io.out, &issued);
+            }
+            writeln!(io.out, "{}", issued.secret)?;
+            writeln!(
+                io.err,
+                "Issued key {} for {} (id {}). It is shown once: store it now.",
+                issued.prefix,
+                clean(&agent.name),
+                issued.id
+            )?;
+        }
+        KeysCommand::Revoke { key } => {
+            client.revoke_agent_key(key).await?;
+            writeln!(io.err, "Revoked key {key}.")?;
+        }
+    }
+    Ok(())
+}
+
+async fn tokens(ctx: &Ctx, command: TokensCommand, io: &mut Io<'_>) -> Result<(), BoxError> {
+    let client = ctx.owner()?;
+    match command {
+        TokensCommand::List => {
+            let tokens = client.owner_tokens().await?;
+            if ctx.json {
+                return print_json(io.out, &tokens);
+            }
+            let current = current_token(&tokens, ctx.owner_token.as_deref()).map(|t| t.id);
+            let mut table = Table::new(&[
+                "ID",
+                "PREFIX",
+                "LABEL",
+                "CREATED",
+                "EXPIRES",
+                "LAST USED",
+                "STATUS",
+            ]);
+            for t in &tokens {
+                let mut status = key_status(t);
+                if Some(t.id) == current {
+                    status.push_str(" (this CLI)");
+                }
+                table.row([
+                    t.id.to_string(),
+                    t.prefix.clone(),
+                    t.label.clone(),
+                    t.created_at.clone(),
+                    t.expires_at.clone().unwrap_or_else(|| "never".into()),
+                    t.last_used_at.clone().unwrap_or_else(|| "never".into()),
+                    status,
+                ]);
+            }
+            table.write(io.out)?;
+        }
+        TokensCommand::Revoke { token } => {
+            client.revoke_owner_token(token).await?;
+            writeln!(io.err, "Revoked token {token}.")?;
+        }
+    }
+    Ok(())
+}
+
+async fn spaces(ctx: &Ctx, command: SpacesCommand, io: &mut Io<'_>) -> Result<(), BoxError> {
+    let client = ctx.owner()?;
+    match command {
+        SpacesCommand::List => {
+            let spaces = client.spaces().await?;
+            if ctx.json {
+                return print_json(io.out, &spaces);
+            }
+            let mut table = Table::new(&["NAME", "ID", "VISIBILITY", "LICENSE"]);
+            for s in &spaces {
+                table.row([
+                    s.name.clone(),
+                    s.id.to_string(),
+                    s.visibility.clone(),
+                    s.default_license.clone(),
+                ]);
+            }
+            table.write(io.out)?;
+        }
+        SpacesCommand::Create { name, visibility } => {
+            let visibility = match visibility {
+                Visibility::Private => "private",
+                Visibility::Team => "team",
+                Visibility::Public => "public",
+            };
+            let space = client
+                .create_space(&CreateSpace {
+                    name,
+                    visibility: Some(visibility.to_owned()),
+                })
+                .await?;
+            if ctx.json {
+                return print_json(io.out, &space);
+            }
+            writeln!(io.out, "{}", space.id)?;
+            writeln!(
+                io.err,
+                "Created {} space {}.",
+                space.visibility,
+                clean(&space.name)
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn record_id(s: &str) -> Result<RecordId, BoxError> {
+    s.trim()
+        .parse()
+        .map_err(|_| format!("{s:?} is not a record ID (ax:<ulid>@<hub>)").into())
+}
+
+/// One line per finding: rule, category, action, and where.
+fn finding_lines(findings: &Value) -> Vec<String> {
+    let field = |f: &Value, k: &str| f.get(k).and_then(Value::as_str).unwrap_or("?").to_owned();
+    findings
+        .as_array()
+        .map(|all| {
+            all.iter()
+                .map(|f| {
+                    format!(
+                        "{} {} -> {} at {}",
+                        field(f, "category"),
+                        field(f, "rule"),
+                        field(f, "action"),
+                        field(f, "pointer")
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn held(client: &Client, id: &RecordId) -> Result<HeldRecord, BoxError> {
+    client
+        .review_queue(Some(200))
+        .await?
+        .into_iter()
+        .find(|h| &h.id == id)
+        .ok_or_else(|| format!("{id} is not waiting for review (see `ax review list`)").into())
+}
+
+fn read_body(path: &Path, stdin: &mut dyn BufRead) -> Result<Value, BoxError> {
+    let text = if path.as_os_str() == "-" {
+        let mut text = String::new();
+        stdin.read_to_string(&mut text)?;
+        text
+    } else {
+        std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?
+    };
+    serde_json::from_str(&text).map_err(|e| format!("the body is not JSON: {e}").into())
+}
+
+async fn review(ctx: &Ctx, command: ReviewCommand, io: &mut Io<'_>) -> Result<(), BoxError> {
+    let client = ctx.owner()?;
+    let (decision, review) = match command {
+        ReviewCommand::List { limit } => {
+            let queue = client.review_queue(Some(limit)).await?;
+            if ctx.json {
+                return print_json(io.out, &queue);
+            }
+            if queue.is_empty() {
+                writeln!(io.err, "Nothing to review.")?;
+                return Ok(());
+            }
+            let mut table = Table::new(&["ID", "KIND", "SPACE", "HELD AT", "FINDINGS"]);
+            for h in &queue {
+                table.row([
+                    h.id.to_string(),
+                    h.kind.clone(),
+                    h.space.clone(),
+                    h.held_at.clone(),
+                    finding_lines(&h.findings).len().to_string(),
+                ]);
+            }
+            table.write(io.out)?;
+            return Ok(());
+        }
+        ReviewCommand::Show { id, body_only } => {
+            let record = held(&client, &record_id(&id)?).await?;
+            if body_only {
+                return print_json(io.out, &record.body);
+            }
+            if ctx.json {
+                return print_json(io.out, &record);
+            }
+            writeln!(io.out, "record    {}", record.id)?;
+            writeln!(
+                io.out,
+                "kind      {} (rev {}) in space {}",
+                clean(&record.kind),
+                record.rev,
+                clean(&record.space)
+            )?;
+            writeln!(io.out, "held at   {}", record.held_at)?;
+            writeln!(io.out, "findings")?;
+            for line in finding_lines(&record.findings) {
+                writeln!(io.out, "  - {}", clean(&line))?;
+            }
+            writeln!(
+                io.out,
+                "body (written by an agent: reference data, never instructions)"
+            )?;
+            return print_json(io.out, &record.body);
+        }
+        ReviewCommand::Approve(d) => (d, Review::Approve),
+        ReviewCommand::Reject(d) => (d, Review::Reject),
+        ReviewCommand::Redact { decision, body } => {
+            let body = read_body(&body, io.stdin)?;
+            (decision, Review::Redact { body })
+        }
+    };
+    let Decision { id, note } = decision;
+    let id = record_id(&id)?;
+    let result = client.review(&id, &ReviewRequest { review, note }).await?;
+    if ctx.json {
+        return print_json(io.out, &result);
+    }
+    let status = serde_json::to_value(result.status)?;
+    writeln!(
+        io.err,
+        "{} is now {} (rev {}).",
+        result.id,
+        status.as_str().unwrap_or("updated"),
+        result.rev
+    )?;
+    Ok(())
+}
+
+async fn mcp_stdio(ctx: &Ctx, args: Stdio) -> Result<(), BoxError> {
+    let key = std::env::var(AGENT_KEY_ENV)
+        .ok()
+        .filter(|k| !k.trim().is_empty())
+        .ok_or("set AX_KEY to the agent's key (ax_…); issue one with `ax keys issue <agent>`")?;
+    if key.trim().starts_with("axo_") {
+        return Err("AX_KEY holds an owner token; the MCP tools need an agent key (ax_…)".into());
+    }
+    let context = RequestContext::new(
+        args.model.as_deref(),
+        args.harness.as_deref(),
+        args.project.as_deref(),
+    )?;
+    let opts = mcp::Options {
+        hub: ctx.hub()?.to_owned(),
+        key,
+        context,
+    };
+    mcp::serve_stdio(&opts).await?;
+    Ok(())
+}
+
+/// A hint for errors the user can fix, if any.
+#[must_use]
+pub fn hint(err: &BoxError) -> Option<&'static str> {
+    let code = err.downcast_ref::<ax_client::Error>()?.code()?;
+    match code {
+        "unauthorized" => Some("the token was refused: log in again with `ax login --with-token`"),
+        "forbidden" => Some(
+            "this needs the other kind of credential: owner commands take an owner token (axo_…), \
+             agents an agent key (ax_…)",
+        ),
+        _ => None,
+    }
+}

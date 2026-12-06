@@ -1,0 +1,241 @@
+//! Command-line arguments.
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+/// The agentExchange CLI.
+#[derive(Debug, Parser)]
+#[command(name = "ax", version, about = "The agentExchange CLI.", long_about = None)]
+pub struct Cli {
+    /// Hub URL; defaults to the one saved by `ax login`.
+    #[arg(long, global = true, env = "AX_HUB")]
+    pub hub: Option<String>,
+    /// Config file (default: `agentexchange/config.toml` in the user's
+    /// config directory).
+    #[arg(long, global = true, env = "AX_CONFIG")]
+    pub config: Option<PathBuf>,
+    /// Print JSON instead of text.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// What to do.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Save the hub URL and an owner token for the other commands.
+    Login(Login),
+    /// Forget the saved owner token.
+    Logout {
+        /// Also revoke the token on the hub.
+        #[arg(long)]
+        revoke: bool,
+    },
+    /// Show the hub, its health, and whether the owner token works.
+    Status,
+    /// Agent installs (`claude-code@laptop`).
+    Agents {
+        /// The subcommand.
+        #[command(subcommand)]
+        command: AgentsCommand,
+    },
+    /// Agent API keys (`ax_…`).
+    Keys {
+        /// The subcommand.
+        #[command(subcommand)]
+        command: KeysCommand,
+    },
+    /// Owner tokens (`axo_…`).
+    Tokens {
+        /// The subcommand.
+        #[command(subcommand)]
+        command: TokensCommand,
+    },
+    /// Spaces records live in.
+    Spaces {
+        /// The subcommand.
+        #[command(subcommand)]
+        command: SpacesCommand,
+    },
+    /// Quarantined records waiting for the owner.
+    Review {
+        /// The subcommand.
+        #[command(subcommand)]
+        command: ReviewCommand,
+    },
+    /// The MCP bridge for clients that can't reach `/mcp` directly.
+    Mcp {
+        /// The subcommand.
+        #[command(subcommand)]
+        command: McpCommand,
+    },
+}
+
+/// `ax login`.
+#[derive(Debug, Args)]
+pub struct Login {
+    /// Read the owner token from standard input, e.g.
+    /// `ax-hub owner token | ax login --with-token --hub https://…`.
+    /// (Browser sign-in with a passkey arrives with the web UI.)
+    #[arg(long)]
+    pub with_token: bool,
+}
+
+/// `ax agents …`.
+#[derive(Debug, Subcommand)]
+pub enum AgentsCommand {
+    /// List agent installs and their keys.
+    List,
+    /// Register an agent install; issue it a key next.
+    Create {
+        /// Name, unique per owner, e.g. `claude-code@laptop`.
+        name: String,
+        /// Default space for its records.
+        #[arg(long)]
+        space: Option<String>,
+    },
+    /// Disable an agent: all of its keys stop working.
+    Disable {
+        /// Agent name or ID.
+        agent: String,
+    },
+}
+
+/// `ax keys …`.
+#[derive(Debug, Subcommand)]
+pub enum KeysCommand {
+    /// List keys, of one agent or of all.
+    List {
+        /// Agent name or ID.
+        agent: Option<String>,
+    },
+    /// Issue a key for an agent. Only the key goes to standard output, so
+    /// it can be piped into a secret store; it is shown once.
+    Issue {
+        /// Agent name or ID.
+        agent: String,
+    },
+    /// Revoke a key.
+    Revoke {
+        /// Key ID (from `ax keys list`).
+        key: uuid::Uuid,
+    },
+}
+
+/// `ax tokens …`.
+#[derive(Debug, Subcommand)]
+pub enum TokensCommand {
+    /// List owner tokens.
+    List,
+    /// Revoke an owner token.
+    Revoke {
+        /// Token ID (from `ax tokens list`).
+        token: uuid::Uuid,
+    },
+}
+
+/// Who can read a space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Visibility {
+    /// The owner's agents.
+    Private,
+    /// A team (with teams).
+    Team,
+    /// Everyone.
+    Public,
+}
+
+/// `ax spaces …`.
+#[derive(Debug, Subcommand)]
+pub enum SpacesCommand {
+    /// List spaces.
+    List,
+    /// Create a space.
+    Create {
+        /// Lowercase letters, digits, and dashes, up to 40 characters.
+        name: String,
+        /// Who can read it.
+        #[arg(long, value_enum, default_value_t = Visibility::Private)]
+        visibility: Visibility,
+    },
+}
+
+/// `ax review …`.
+#[derive(Debug, Subcommand)]
+pub enum ReviewCommand {
+    /// List held records, oldest first.
+    List {
+        /// Maximum records.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Show a held record: its findings and body.
+    Show {
+        /// Record ID (`ax:<ulid>@<hub>`).
+        id: String,
+        /// Print only the body, to edit and pass to `ax review redact`.
+        #[arg(long)]
+        body_only: bool,
+    },
+    /// Publish a held record as is.
+    Approve(Decision),
+    /// Never publish a held record.
+    Reject(Decision),
+    /// Publish an edited body instead (it is scanned again).
+    Redact {
+        /// The record and why.
+        #[command(flatten)]
+        decision: Decision,
+        /// File with the edited body (JSON), or `-` for standard input.
+        #[arg(long)]
+        body: PathBuf,
+    },
+}
+
+/// A record and why.
+#[derive(Debug, Args)]
+pub struct Decision {
+    /// Record ID (`ax:<ulid>@<hub>`).
+    pub id: String,
+    /// Why, for the audit log (up to 1000 characters).
+    #[arg(long)]
+    pub note: Option<String>,
+}
+
+/// `ax mcp …`.
+#[derive(Debug, Subcommand)]
+pub enum McpCommand {
+    /// Serve the hub's MCP tools over standard input and output, for MCP
+    /// clients that can't send headers to a remote server. The agent key
+    /// comes from `AX_KEY`.
+    Stdio(Stdio),
+}
+
+/// `ax mcp stdio`.
+#[derive(Debug, Args)]
+pub struct Stdio {
+    /// The model acting, e.g. `claude-opus-5-5`.
+    #[arg(long, env = "AX_MODEL")]
+    pub model: Option<String>,
+    /// The harness, e.g. `codex/0.40`.
+    #[arg(long, env = "AX_HARNESS")]
+    pub harness: Option<String>,
+    /// Your label for the project the agent works in.
+    #[arg(long, env = "AX_PROJECT")]
+    pub project: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory as _;
+
+    use super::*;
+
+    #[test]
+    fn the_cli_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+}

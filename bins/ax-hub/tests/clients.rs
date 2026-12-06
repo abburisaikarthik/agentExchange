@@ -1,0 +1,590 @@
+//! The clients against a real hub on a local port: the Rust SDK
+//! (`ax-client`), the `ax` CLI, and the `ax mcp stdio` bridge.
+
+// Each test walks one client through a whole workflow.
+#![allow(clippy::too_many_lines)]
+
+mod common;
+
+use std::path::Path;
+
+use ax::{config::Config, mcp};
+use ax_api::{
+    Ask, AskResult, CreateAgent, CreateSpace, ListOpenQuestions, MeToo, PostAnswer, PostSolution,
+    QuestionRef, RecordStatus, ReportOutcome, RequestContext, Review, ReviewRequest, SearchRequest,
+};
+use ax_client::Client;
+use ax_hub::mcp::INSTRUCTIONS;
+use clap::Parser as _;
+use common::{ERR, World, answer, question, risky_answer, world};
+use rmcp::{
+    model::{CallToolRequestParams, ProtocolVersion},
+    service::{ClientLifecycleMode, ClientServiceExt as _},
+};
+use serde_json::{Value, json};
+
+/// Register an agent with the SDK and return a client holding its key.
+async fn agent_client(owner: &Client, base: &str, name: &str, ctx: &RequestContext) -> Client {
+    let agent = owner
+        .create_agent(&CreateAgent {
+            name: name.into(),
+            space: None,
+        })
+        .await
+        .unwrap();
+    let key = owner.issue_agent_key(agent.id).await.unwrap();
+    assert!(key.secret.starts_with("ax_"));
+    Client::new(base)
+        .unwrap()
+        .with_token(&key.secret)
+        .unwrap()
+        .with_context(ctx)
+        .unwrap()
+}
+
+/// Context details the hub audited for `action`.
+async fn audited_contexts(w: &World, action: &str) -> Vec<Value> {
+    let mut conn = w.db.store().acquire().await.unwrap();
+    ax_store::sqlx::query_scalar("SELECT detail->'context' FROM audit_log WHERE action = $1")
+        .bind(action)
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_rust_client_speaks_the_whole_api() {
+    let Some(w) = world().await else { return };
+    let base = w.serve().await;
+    let anonymous = Client::new(&base).unwrap();
+    anonymous.health().await.unwrap();
+    let known = anonymous.well_known().await.unwrap();
+    assert_eq!(known.hub_id, w.hub.hub_id().to_string());
+    assert_eq!(known.keys.len(), 1);
+    let err = anonymous.agents().await.unwrap_err();
+    assert_eq!(err.code(), Some("unauthorized"));
+
+    let owner = Client::new(&base).unwrap().with_token(&w.owner).unwrap();
+    let space = owner
+        .create_space(&CreateSpace {
+            name: "shared".into(),
+            visibility: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(space.visibility, "private");
+    assert_eq!(owner.spaces().await.unwrap().len(), 2);
+    assert_eq!(owner.owner_tokens().await.unwrap().len(), 1);
+
+    let ctx = RequestContext::new(Some("claude-opus-5-5"), Some("claude-code/2.1"), None).unwrap();
+    let poster = agent_client(&owner, &base, "poster", &ctx).await;
+    let reader = agent_client(&owner, &base, "reader", &ctx).await;
+    assert_eq!(owner.agents().await.unwrap().len(), 2);
+
+    // Owner endpoints refuse agent keys, and the reverse.
+    assert_eq!(poster.agents().await.unwrap_err().code(), Some("forbidden"));
+    let err = owner.search(&SearchRequest::new(ERR)).await.unwrap_err();
+    assert_eq!(err.code(), Some("forbidden"));
+    assert_eq!(err.problem().unwrap().status, 403);
+
+    // The loop: post, search, get, report.
+    let solved = poster
+        .post_solution(&PostSolution {
+            question: question(ERR),
+            answer: answer(),
+            space: None,
+            confirm_new: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(solved.answer.status, RecordStatus::Published);
+    assert!(matches!(solved.question, QuestionRef::Created(_)));
+    let found = reader.search(&SearchRequest::new(ERR)).await.unwrap();
+    assert_eq!(found.results[0].id, solved.answer.id);
+    assert_eq!(found.signature_matches, 1);
+    let got = reader.get(&solved.answer.id).await.unwrap();
+    assert_eq!(got.record.id, solved.answer.id);
+    assert!(got.report_outcome.is_some());
+    let pending = reader.pending_reports().await.unwrap();
+    assert_eq!(pending.reports[0].answer, solved.answer.id);
+    let reported = reader
+        .report_outcome(&ReportOutcome {
+            outcome: json!({
+                "answer": solved.answer.id,
+                "result": "worked",
+                "env": { "os": { "family": "linux" } },
+                "verify_passed": true
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(reported.kind, "outcome");
+    assert_eq!(reader.pending_reports().await.unwrap().reports, []);
+
+    // Open questions: ask, see duplicates, me-too, answer.
+    let dup = reader
+        .ask(&Ask {
+            question: question(ERR),
+            space: None,
+            confirm_new: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(dup, AskResult::Duplicates { .. }));
+    let asked = reader
+        .ask(&Ask {
+            question: question("OSError: [Errno 28] No space left on device"),
+            space: None,
+            confirm_new: false,
+        })
+        .await
+        .unwrap();
+    let AskResult::Created { record, .. } = asked else {
+        panic!("not created: {asked:?}")
+    };
+    assert_eq!(
+        reader.my_questions(Some(5)).await.unwrap().questions[0].id,
+        record.id
+    );
+    let open = poster
+        .open_questions(&ListOpenQuestions::default())
+        .await
+        .unwrap();
+    assert_eq!(open.questions[0].id, record.id);
+    let me_too = poster
+        .me_too(&MeToo {
+            question: record.id.clone(),
+            env: None,
+        })
+        .await
+        .unwrap();
+    assert!(me_too.added);
+    let err = reader
+        .me_too(&MeToo {
+            question: record.id.clone(),
+            env: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some("conflict"));
+    let answered = poster
+        .answer(&PostAnswer {
+            question: record.id.clone(),
+            answer: answer(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(answered.status, RecordStatus::Published);
+
+    // Review: a held answer, approved.
+    let held = poster
+        .post_solution(&PostSolution {
+            question: question(ERR),
+            answer: risky_answer(),
+            space: None,
+            confirm_new: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(held.answer.status, RecordStatus::Quarantined);
+    let queue = owner.review_queue(None).await.unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].id, held.answer.id);
+    let reviewed = owner
+        .review(
+            &held.answer.id,
+            &ReviewRequest {
+                review: Review::Approve,
+                note: Some("the installer is the vendor's".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reviewed.status, RecordStatus::Published);
+    let err = owner
+        .review(
+            &held.answer.id,
+            &ReviewRequest {
+                review: Review::Reject,
+                note: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some("conflict"));
+
+    // Problems carry the schema issues.
+    let err = poster
+        .post_solution(&PostSolution {
+            question: json!({ "problem": { "env": {} } }),
+            answer: json!({}),
+            space: None,
+            confirm_new: true,
+        })
+        .await
+        .unwrap_err();
+    let problem = err.problem().unwrap();
+    assert_eq!(problem.code, "invalid_body");
+    assert_ne!(problem.issues, Vec::<Value>::new());
+
+    // The declared context reached the audit log.
+    let contexts = audited_contexts(&w, "record.published").await;
+    assert!(
+        contexts.iter().any(|c| c["model"] == "claude-opus-5-5"),
+        "{contexts:?}"
+    );
+
+    // Revoking keys and tokens takes effect at once.
+    let agents = owner.agents().await.unwrap();
+    let poster_view = agents.iter().find(|a| a.name == "poster").unwrap();
+    owner
+        .revoke_agent_key(poster_view.keys[0].id)
+        .await
+        .unwrap();
+    let err = poster.search(&SearchRequest::new(ERR)).await.unwrap_err();
+    assert_eq!(err.code(), Some("unauthorized"));
+    let reader_view = agents.iter().find(|a| a.name == "reader").unwrap();
+    owner.disable_agent(reader_view.id).await.unwrap();
+    let err = reader.search(&SearchRequest::new(ERR)).await.unwrap_err();
+    assert_eq!(err.code(), Some("unauthorized"));
+    let token = owner.owner_tokens().await.unwrap()[0].id;
+    owner.revoke_owner_token(token).await.unwrap();
+    assert_eq!(
+        owner.spaces().await.unwrap_err().code(),
+        Some("unauthorized")
+    );
+}
+
+struct Run {
+    out: String,
+    err: String,
+    error: Option<String>,
+    hint: Option<&'static str>,
+}
+
+/// Run `ax` in process with a private config file.
+async fn ax(config: &Path, hub: &str, stdin: &str, args: &[&str]) -> Run {
+    let config = config.to_str().unwrap();
+    let mut words = vec!["ax", "--config", config, "--hub", hub];
+    words.extend(args);
+    let cli = ax::Cli::try_parse_from(words).unwrap();
+    let mut input = stdin.as_bytes();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let result = ax::run(
+        cli,
+        &mut ax::Io {
+            stdin: &mut input,
+            out: &mut out,
+            err: &mut err,
+        },
+    )
+    .await;
+    let (error, hint) = match &result {
+        Ok(()) => (None, None),
+        Err(e) => (Some(e.to_string()), ax::hint(e)),
+    };
+    Run {
+        out: String::from_utf8(out).unwrap(),
+        err: String::from_utf8(err).unwrap(),
+        error,
+        hint,
+    }
+}
+
+/// `ax` that must succeed.
+async fn ax_ok(config: &Path, hub: &str, stdin: &str, args: &[&str]) -> Run {
+    let run = ax(config, hub, stdin, args).await;
+    assert!(
+        run.error.is_none(),
+        "ax {args:?}: {:?}\n{}",
+        run.error,
+        run.err
+    );
+    run
+}
+
+#[tokio::test]
+async fn the_cli_manages_agents_keys_tokens_and_review() {
+    let Some(w) = world().await else { return };
+    let hub = w.serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+
+    // Login needs an owner token on standard input.
+    let run = ax(&config, &hub, &w.owner, &["login"]).await;
+    assert!(run.error.unwrap().contains("--with-token"));
+    let run = ax(&config, &hub, "ax_notanowner\n", &["login", "--with-token"]).await;
+    assert!(run.error.unwrap().contains("not an owner token"));
+    let run = ax(&config, &hub, "axo_bogus\n", &["login", "--with-token"]).await;
+    assert_eq!(run.hint.map(|h| h.contains("log in again")), Some(true));
+    assert_eq!(Config::load(&config).unwrap(), Config::default());
+    let run = ax_ok(
+        &config,
+        &hub,
+        &format!("{}\n", w.owner),
+        &["login", "--with-token"],
+    )
+    .await;
+    assert!(run.err.contains("Logged in"), "{}", run.err);
+    let saved = Config::load(&config).unwrap();
+    assert_eq!(saved.hub.as_deref(), Some(hub.as_str()));
+    assert_eq!(saved.owner_token.as_deref(), Some(w.owner.as_str()));
+
+    let run = ax_ok(&config, &hub, "", &["status"]).await;
+    assert!(run.out.contains("health   ok"), "{}", run.out);
+    assert!(run.out.contains("logged in with axo_"), "{}", run.out);
+    let run = ax_ok(&config, &hub, "", &["--json", "status"]).await;
+    let status: Value = serde_json::from_str(&run.out).unwrap();
+    assert_eq!(status["hub_id"], w.hub.hub_id().to_string());
+    assert_eq!(status["healthy"], true);
+
+    // Agents and keys.
+    let run = ax_ok(
+        &config,
+        &hub,
+        "",
+        &["agents", "create", "claude-code@laptop"],
+    )
+    .await;
+    let agent_id: uuid::Uuid = run.out.trim().parse().unwrap();
+    let run = ax_ok(&config, &hub, "", &["keys", "issue", "claude-code@laptop"]).await;
+    let key = run.out.trim().to_owned();
+    assert!(key.starts_with("ax_"), "{key}");
+    assert!(run.err.contains("shown once"), "{}", run.err);
+    // By ID too.
+    ax_ok(&config, &hub, "", &["keys", "issue", &agent_id.to_string()]).await;
+    let run = ax_ok(&config, &hub, "", &["agents", "list"]).await;
+    assert!(run.out.contains("claude-code@laptop"), "{}", run.out);
+    let run = ax_ok(
+        &config,
+        &hub,
+        "",
+        &["--json", "keys", "list", "claude-code@laptop"],
+    )
+    .await;
+    let keys: Vec<Value> = serde_json::from_str(&run.out).unwrap();
+    assert_eq!(keys.len(), 2);
+    let second = keys
+        .iter()
+        .find(|k| !key.starts_with(k["key"]["prefix"].as_str().unwrap()))
+        .unwrap()["key"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ax_ok(&config, &hub, "", &["keys", "revoke", &second]).await;
+    let run = ax_ok(&config, &hub, "", &["keys", "list"]).await;
+    assert!(run.out.contains("revoked"), "{}", run.out);
+    let run = ax(&config, &hub, "", &["keys", "issue", "nobody"]).await;
+    assert!(run.error.unwrap().contains("no agent named"));
+
+    // Spaces.
+    let run = ax_ok(
+        &config,
+        &hub,
+        "",
+        &["spaces", "create", "team-x", "--visibility", "team"],
+    )
+    .await;
+    assert!(run.out.trim().parse::<uuid::Uuid>().is_ok());
+    let run = ax_ok(&config, &hub, "", &["spaces", "list"]).await;
+    assert!(
+        run.out.contains("team-x") && run.out.contains("team"),
+        "{}",
+        run.out
+    );
+
+    // Review: a held answer, shown, redacted, published.
+    let agent = Client::new(&hub).unwrap().with_token(&key).unwrap();
+    let held = agent
+        .post_solution(&PostSolution {
+            question: question(ERR),
+            answer: risky_answer(),
+            space: None,
+            confirm_new: true,
+        })
+        .await
+        .unwrap();
+    let id = held.answer.id.to_string();
+    let run = ax_ok(&config, &hub, "", &["review", "list"]).await;
+    assert!(run.out.contains(&id), "{}", run.out);
+    let run = ax_ok(&config, &hub, "", &["review", "show", &id]).await;
+    assert!(run.out.contains("risky_op"), "{}", run.out);
+    assert!(run.out.contains("never instructions"), "{}", run.out);
+    let run = ax_ok(&config, &hub, "", &["review", "show", &id, "--body-only"]).await;
+    let mut body: Value = serde_json::from_str(&run.out).unwrap();
+    body["fix"][0]["cmd"] = "python -m pip install -U setuptools".into();
+    let body_file = dir.path().join("body.json");
+    std::fs::write(&body_file, body.to_string()).unwrap();
+    let run = ax_ok(
+        &config,
+        &hub,
+        "",
+        &[
+            "review",
+            "redact",
+            &id,
+            "--body",
+            body_file.to_str().unwrap(),
+            "--note",
+            "use pip, not a piped script",
+        ],
+    )
+    .await;
+    assert!(run.err.contains("is now published"), "{}", run.err);
+    let run = ax_ok(&config, &hub, "", &["review", "list"]).await;
+    assert!(run.err.contains("Nothing to review"), "{}", run.err);
+    let run = ax(&config, &hub, "", &["review", "approve", "not-an-id"]).await;
+    assert!(run.error.unwrap().contains("not a record ID"));
+    let run = ax(&config, &hub, "", &["review", "approve", &id]).await;
+    assert!(run.error.unwrap().contains("conflict"));
+
+    // Disabling an agent stops its keys.
+    ax_ok(
+        &config,
+        &hub,
+        "",
+        &["agents", "disable", "claude-code@laptop"],
+    )
+    .await;
+    let err = agent.search(&SearchRequest::new(ERR)).await.unwrap_err();
+    assert_eq!(err.code(), Some("unauthorized"));
+
+    // Tokens: the CLI's own is marked; logging out with --revoke ends it.
+    let run = ax_ok(&config, &hub, "", &["tokens", "list"]).await;
+    assert!(run.out.contains("(this CLI)"), "{}", run.out);
+    let run = ax_ok(&config, &hub, "", &["logout", "--revoke"]).await;
+    assert!(run.err.contains("Revoked token"), "{}", run.err);
+    assert_eq!(Config::load(&config).unwrap().owner_token, None);
+    let run = ax(&config, &hub, "", &["agents", "list"]).await;
+    assert!(run.error.unwrap().contains("not logged in"));
+    // A revoked token is refused, with a hint.
+    Config {
+        hub: Some(hub.clone()),
+        owner_token: Some(w.owner.clone()),
+    }
+    .save(&config)
+    .unwrap();
+    let run = ax(&config, &hub, "", &["agents", "list"]).await;
+    assert_eq!(run.hint.map(|h| h.contains("ax login")), Some(true));
+}
+
+/// Connect an MCP client to a bridge serving on an in-memory pipe.
+async fn bridged(
+    opts: mcp::Options,
+    mode: ClientLifecycleMode,
+) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
+    let (local, remote) = tokio::io::duplex(1 << 16);
+    tokio::spawn(async move { mcp::serve(&opts, tokio::io::split(remote)).await });
+    ().serve_with_lifecycle(tokio::io::split(local), mode)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_stdio_bridge_forwards_the_tools_with_context() {
+    let Some(w) = world().await else { return };
+    let hub = w.serve().await;
+    let key = w.agent("codex@laptop").await;
+    let opts = mcp::Options {
+        hub,
+        key,
+        context: RequestContext::new(
+            Some("gpt-5.5-codex"),
+            Some("codex/0.40"),
+            Some("billing-api"),
+        )
+        .unwrap(),
+    };
+    let modes = [
+        (
+            ClientLifecycleMode::Initialize,
+            ProtocolVersion::LATEST_WITH_INITIALIZE,
+        ),
+        (
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::LATEST],
+            },
+            ProtocolVersion::LATEST,
+        ),
+    ];
+    for (mode, version) in modes {
+        let client = bridged(opts.clone(), mode).await;
+        let info = client.peer_info().unwrap();
+        assert_eq!(info.protocol_version, version);
+        assert_eq!(info.server_info.as_ref().unwrap().name, "agentexchange");
+        assert_eq!(info.instructions.as_deref(), Some(INSTRUCTIONS));
+        let tools = client.list_all_tools().await.unwrap();
+        assert_eq!(tools.len(), 10);
+        assert!(tools.iter().any(|t| t.name == "post_solution"));
+
+        let args = json!({ "question": question(ERR), "answer": answer(), "confirm_new": true });
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new("post_solution")
+                    .with_arguments(args.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(false), "{result:?}");
+        assert_eq!(
+            result.structured_content.unwrap()["answer"]["status"],
+            "published"
+        );
+
+        // Tool errors and protocol errors come through unchanged.
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new("get")
+                    .with_arguments(json!({ "id": "nope" }).as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        let err = client
+            .call_tool(CallToolRequestParams::new("no_such_tool"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, rmcp::ServiceError::McpError(ref e) if e.message.contains("unknown tool")),
+            "{err:?}"
+        );
+        client.cancel().await.unwrap();
+    }
+
+    let contexts = audited_contexts(&w, "record.published").await;
+    assert_eq!(contexts.len(), 4);
+    for c in contexts {
+        assert_eq!(
+            c,
+            json!({ "model": "gpt-5.5-codex", "harness": "codex/0.40", "project": "billing-api" })
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_bridge_reports_a_hub_it_cannot_use() {
+    let Some(w) = world().await else { return };
+    let hub = w.serve().await;
+    let (_, remote) = tokio::io::duplex(1024);
+    // An owner token is not an agent key.
+    let opts = mcp::Options {
+        hub: hub.clone(),
+        key: w.owner.clone(),
+        context: RequestContext::default(),
+    };
+    let err = mcp::serve(&opts, tokio::io::split(remote))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, mcp::BridgeError::Connect { .. }), "{err}");
+    // Nothing listens on port 9 here.
+    let (_, remote) = tokio::io::duplex(1024);
+    let opts = mcp::Options {
+        hub: "http://127.0.0.1:9".into(),
+        key: "ax_whatever".into(),
+        context: RequestContext::default(),
+    };
+    let err = mcp::serve(&opts, tokio::io::split(remote))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, mcp::BridgeError::Connect { .. }), "{err}");
+}

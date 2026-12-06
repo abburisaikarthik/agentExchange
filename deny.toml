@@ -39,7 +39,7 @@ wildcards = "deny"
 # (publish = false), so their missing version requirement is fine.
 allow-wildcard-paths = true
 # The license split: AGPL crates may only be used by other AGPL crates.
-# Permissive crates (ax, ax-client, ax-schema, ax-sig, ax-scan, ax-crypto)
+# Permissive crates (ax, ax-api, ax-client, ax-schema, ax-sig, ax-scan, ax-crypto)
 # must never depend on them. ax-store lists itself because its tests
 # enable its own `testing` feature through a dev-dependency on itself.
 deny = [
