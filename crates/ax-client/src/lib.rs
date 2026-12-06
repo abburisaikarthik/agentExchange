@@ -27,11 +27,11 @@
 use std::time::Duration;
 
 use ax_api::{
-    AgentView, Ask, AskResult, ContextError, CreateAgent, CreateSpace, GetResponse, HeldRecord,
-    IssuedSecret, KeyView, ListOpenQuestions, MeToo, MeTooResult, MyQuestions, OpenQuestions,
-    PendingReports, PostAnswer, PostSolution, PostSolutionResult, Posted, Problem, ReportOutcome,
-    RequestContext, ReviewRequest, ReviewResult, SearchRequest, SearchResponse, SpaceView,
-    WellKnown,
+    AgentView, Ask, AskResult, ContextError, CreateAgent, CreateSpace, EXPORT_MEDIA_TYPE,
+    GetResponse, HeldRecord, ImportSummary, IssuedSecret, KeyView, ListOpenQuestions,
+    MAX_IMPORT_BYTES, MeToo, MeTooResult, MyQuestions, OpenQuestions, PendingReports, PostAnswer,
+    PostSolution, PostSolutionResult, Posted, Problem, ReportOutcome, RequestContext,
+    ReviewRequest, ReviewResult, SearchRequest, SearchResponse, SpaceView, WellKnown,
 };
 use ax_schema::RecordId;
 use reqwest::{
@@ -46,6 +46,9 @@ pub use ax_api as api;
 
 /// Default time limit for one request (the hub gives up after 30 s).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Time limit for an export or import (the hub gives up after 15 min).
+pub const BULK_TIMEOUT: Duration = Duration::from_mins(16);
 
 /// Longest error body kept in [`Error::Unexpected`].
 const MAX_DETAIL: usize = 512;
@@ -231,25 +234,31 @@ impl Client {
         self.http.request(method, url).headers(self.headers.clone())
     }
 
-    async fn send<T: DeserializeOwned>(&self, req: RequestBuilder) -> Result<T> {
+    /// Send and read a successful body of at most `limit` bytes.
+    async fn send_bytes(&self, req: RequestBuilder, limit: usize) -> Result<(u16, Vec<u8>)> {
         let res = checked(req.send().await.map_err(Error::Transport)?).await?;
         let status = res.status();
         let too_large = || Error::Unexpected {
             status: status.as_u16(),
-            detail: format!("the response is larger than {} MiB", MAX_BODY >> 20),
+            detail: format!("the response is larger than {} MiB", limit >> 20),
         };
         if res
             .content_length()
-            .is_some_and(|n| usize::try_from(n).map_or(true, |n| n > MAX_BODY))
+            .is_some_and(|n| usize::try_from(n).map_or(true, |n| n > limit))
         {
             return Err(too_large());
         }
-        let (bytes, cut) = read_capped(res, MAX_BODY).await?;
+        let (bytes, cut) = read_capped(res, limit).await?;
         if cut {
             return Err(too_large());
         }
+        Ok((status.as_u16(), bytes))
+    }
+
+    async fn send<T: DeserializeOwned>(&self, req: RequestBuilder) -> Result<T> {
+        let (status, bytes) = self.send_bytes(req, MAX_BODY).await?;
         serde_json::from_slice(&bytes).map_err(|e| Error::Unexpected {
-            status: status.as_u16(),
+            status,
             detail: format!("not the expected JSON: {e}"),
         })
     }
@@ -495,6 +504,53 @@ impl Client {
     pub async fn held_record(&self, id: &RecordId) -> Result<HeldRecord> {
         self.get_json(self.url(&["v1", "owner", "review", &id.to_string()]))
             .await
+    }
+
+    /// Export one of the owner's spaces: the raw export file (a header
+    /// line, then one signed revision per line; `fed/v1` section 8). The
+    /// bytes come from the hub as sent: check them before showing them.
+    ///
+    /// # Errors
+    /// Transport errors, problem documents (`not_found` for an unknown
+    /// space), and exports larger than [`api::MAX_IMPORT_BYTES`], which no
+    /// hub would import.
+    pub async fn export_space(&self, space: &str) -> Result<Vec<u8>> {
+        let url = self.url(&["v1", "owner", "spaces", space, "export"]);
+        let req = self
+            .request(Method::GET, url)
+            .header(header::ACCEPT, EXPORT_MEDIA_TYPE)
+            .timeout(BULK_TIMEOUT);
+        Ok(self.send_bytes(req, MAX_IMPORT_BYTES).await?.1)
+    }
+
+    /// Import an export file into one of the owner's spaces (by default the
+    /// one its header names).
+    ///
+    /// # Errors
+    /// Transport errors and problem documents: `too_large` past the
+    /// limits, `bad_request` for a missing or untrustworthy header,
+    /// `not_found` for an unknown space. A file over
+    /// [`api::MAX_IMPORT_BYTES`] is refused before sending.
+    pub async fn import(&self, file: Vec<u8>, space: Option<&str>) -> Result<ImportSummary> {
+        if file.len() > MAX_IMPORT_BYTES {
+            return Err(Error::Unexpected {
+                status: 413,
+                detail: format!(
+                    "the file is larger than {} MiB, the most a hub imports",
+                    MAX_IMPORT_BYTES >> 20
+                ),
+            });
+        }
+        let mut url = self.url(&["v1", "owner", "import"]);
+        if let Some(space) = space {
+            url.query_pairs_mut().append_pair("space", space);
+        }
+        let req = self
+            .request(Method::POST, url)
+            .header(header::CONTENT_TYPE, EXPORT_MEDIA_TYPE)
+            .timeout(BULK_TIMEOUT)
+            .body(file);
+        self.send(req).await
     }
 
     /// Approve, redact, or reject a held record.

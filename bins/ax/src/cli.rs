@@ -66,6 +66,26 @@ pub enum Command {
         #[command(subcommand)]
         command: ReviewCommand,
     },
+    /// Export a space as signed JSON Lines, to import into another hub.
+    /// The file holds the records this hub created in the space, with
+    /// every revision as signed. With `-o`, `--json` prints a summary.
+    Export {
+        /// The space.
+        space: String,
+        /// Write the export to this file instead of standard output.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Import an export file. Every revision is verified against the
+    /// exporting hub's key and scanned again here; flagged ones wait for
+    /// `ax review`. Importing the same file twice changes nothing.
+    Import {
+        /// The export file, or `-` for standard input.
+        file: PathBuf,
+        /// Put new records in this space instead of the one the file names.
+        #[arg(long)]
+        space: Option<String>,
+    },
     /// The MCP bridge for clients that can't reach `/mcp` directly.
     Mcp {
         /// The subcommand.

@@ -1,11 +1,14 @@
 //! What each subcommand does.
 
 use std::{
-    io::{BufRead, Write},
+    io::{BufRead, Read as _, Write},
     path::{Path, PathBuf},
 };
 
-use ax_api::{AgentView, CreateAgent, CreateSpace, KeyView, RequestContext, Review, ReviewRequest};
+use ax_api::{
+    AgentView, CreateAgent, CreateSpace, ExportHeader, ImportSummary, KeyView, MAX_IMPORT_BYTES,
+    RequestContext, Review, ReviewRequest,
+};
 use ax_client::Client;
 use ax_schema::RecordId;
 use serde::Serialize;
@@ -19,7 +22,7 @@ use crate::{
     },
     config::Config,
     mcp,
-    output::{Table, clean, safe_json},
+    output::{Table, clean, safe_json, safe_json_line},
 };
 
 /// Environment variable with an owner token; it overrides the saved one.
@@ -132,6 +135,8 @@ pub async fn run_with_env(
         Command::Tokens { command } => tokens(&ctx, command, io).await,
         Command::Spaces { command } => spaces(&ctx, command, io).await,
         Command::Review { command } => review(&ctx, command, io).await,
+        Command::Export { space, output } => export(&ctx, &space, output.as_deref(), io).await,
+        Command::Import { file, space } => import(&ctx, &file, space.as_deref(), io).await,
         Command::Mcp {
             command: McpCommand::Stdio(args),
         } => mcp_stdio(&ctx, args).await,
@@ -704,6 +709,190 @@ async fn review(ctx: &Ctx, command: ReviewCommand, io: &mut Io<'_>) -> Result<()
     Ok(())
 }
 
+/// The non-blank lines of an export file, `\r\n` endings included.
+fn export_lines(file: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    file.split(|b| *b == b'\n')
+        .enumerate()
+        .map(|(i, line)| (i + 1, line.strip_suffix(b"\r").unwrap_or(line)))
+        .filter(|(_, line)| !line.iter().all(u8::is_ascii_whitespace))
+}
+
+/// Check an export file's header.
+fn export_header(file: &[u8], whose: &str) -> Result<ExportHeader, BoxError> {
+    let (_, first) = export_lines(file)
+        .next()
+        .ok_or_else(|| format!("{whose} is empty"))?;
+    let header: ExportHeader = serde_json::from_slice(first)
+        .map_err(|_| format!("{whose} is not an agentExchange export (no header line)"))?;
+    if !header.is_supported() {
+        return Err(format!(
+            "{whose} is in an export format this ax does not read ({:?} version {})",
+            clean(&header.format),
+            header.version
+        )
+        .into());
+    }
+    Ok(header)
+}
+
+/// Re-emit an export from the hub line by line, each line checked to be a
+/// JSON object and written with hidden characters escaped, so the file is
+/// safe to view in a terminal. The values, and so the signatures, are
+/// unchanged. Returns the text and the number of revisions.
+fn checked_export(raw: &[u8]) -> Result<(ExportHeader, String, usize), BoxError> {
+    let header = export_header(raw, "the hub's export")?;
+    let mut text = String::with_capacity(raw.len());
+    let mut revisions = 0;
+    for (i, (n, line)) in export_lines(raw).enumerate() {
+        let value: Value = serde_json::from_slice(line)
+            .ok()
+            .filter(Value::is_object)
+            .ok_or_else(|| format!("the hub sent a malformed export (line {n})"))?;
+        text.push_str(&safe_json_line(&value)?);
+        text.push('\n');
+        if i > 0 {
+            revisions += 1;
+        }
+    }
+    Ok((header, text, revisions))
+}
+
+async fn export(
+    ctx: &Ctx,
+    space: &str,
+    output: Option<&Path>,
+    io: &mut Io<'_>,
+) -> Result<(), BoxError> {
+    let raw = ctx.owner()?.export_space(space).await?;
+    let (header, text, revisions) = checked_export(&raw)?;
+    let what = format!(
+        "{revisions} revisions of space {} (hub {})",
+        clean(&header.space),
+        clean(&header.hub_id)
+    );
+    let Some(path) = output else {
+        io.out.write_all(text.as_bytes())?;
+        io.out.flush()?;
+        writeln!(io.err, "Exported {what}.")?;
+        return Ok(());
+    };
+    // Write the whole file or nothing.
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    tmp.write_all(text.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)
+        .map_err(|e| format!("{}: {}", path.display(), e.error))?;
+    if ctx.json {
+        return print_json(
+            io.out,
+            &json!({
+                "hub_id": header.hub_id,
+                "space": header.space,
+                "revisions": revisions,
+                "bytes": text.len(),
+                "file": path.display().to_string(),
+            }),
+        );
+    }
+    writeln!(io.err, "Exported {what} to {}.", path.display())?;
+    Ok(())
+}
+
+/// Read an export file (or standard input), refusing one past the import
+/// limit before reading it all.
+fn read_export(path: &Path, stdin: &mut dyn BufRead) -> Result<Vec<u8>, BoxError> {
+    let cap = u64::try_from(MAX_IMPORT_BYTES).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    if path.as_os_str() == "-" {
+        stdin.take(cap + 1).read_to_end(&mut bytes)?;
+    } else {
+        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        file.take(cap + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    if bytes.len() > MAX_IMPORT_BYTES {
+        return Err(format!(
+            "{} is larger than {} MiB, the most a hub imports",
+            path.display(),
+            MAX_IMPORT_BYTES >> 20
+        )
+        .into());
+    }
+    Ok(bytes)
+}
+
+fn import_report(s: &ImportSummary, out: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "Imported from hub {} into space {}: {} new, {} held for review, {} already here, {} refused.",
+        clean(&s.hub_id),
+        clean(&s.space),
+        s.imported,
+        s.held,
+        s.skipped,
+        s.rejected
+    )?;
+    if !s.rejections.is_empty() {
+        writeln!(out, "Refused:")?;
+        for r in &s.rejections {
+            let what = match (&r.id, r.rev) {
+                (Some(id), Some(rev)) => format!(" {id}#{rev}"),
+                (Some(id), None) => format!(" {id}"),
+                _ => String::new(),
+            };
+            writeln!(
+                out,
+                "  line {}{what}: {}: {}",
+                r.line,
+                clean(&r.code),
+                clean(&r.reason)
+            )?;
+        }
+        if s.rejected > s.rejections.len() {
+            writeln!(out, "  … and {} more", s.rejected - s.rejections.len())?;
+        }
+    }
+    if !s.held_records.is_empty() {
+        writeln!(out, "Held for review (see `ax review list`):")?;
+        for id in &s.held_records {
+            writeln!(out, "  {id}")?;
+        }
+    }
+    Ok(())
+}
+
+async fn import(
+    ctx: &Ctx,
+    path: &Path,
+    space: Option<&str>,
+    io: &mut Io<'_>,
+) -> Result<(), BoxError> {
+    let client = ctx.owner()?;
+    let file = read_export(path, io.stdin)?;
+    // A clear error before uploading anything that isn't an export.
+    export_header(&file, &path.display().to_string())?;
+    let summary = client.import(file, space).await?;
+    if ctx.json {
+        print_json(io.out, &summary)?;
+    } else {
+        import_report(&summary, io.err)?;
+    }
+    if summary.rejected > 0 {
+        return Err(format!(
+            "{} of the file's revisions were refused; the rest were imported",
+            summary.rejected
+        )
+        .into());
+    }
+    Ok(())
+}
+
 async fn mcp_stdio(ctx: &Ctx, args: Stdio) -> Result<(), BoxError> {
     let key = ctx
         .agent_key
@@ -737,5 +926,48 @@ pub fn hint(err: &BoxError) -> Option<&'static str> {
              agents an agent key (ax_…)",
         ),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEADER: &str = r#"{"format":"agentexchange-export","version":1,"hub_id":"h_x","space":"default","exported_at":"2026-12-06T00:00:00.000Z","keys":[]}"#;
+
+    #[test]
+    fn exports_from_the_hub_are_rewritten_safe_for_a_terminal() {
+        // Raw bidi and C1 characters inside strings, an escaped ESC, CRLF
+        // endings, and a blank line.
+        let raw = format!(
+            "{HEADER}\r\n\n{{\"body\":{{\"cmd\":\"ls \u{202e}txt.exe \\u001b[31m \u{9b}\"}}}}\n"
+        );
+        let (header, text, revisions) = checked_export(raw.as_bytes()).unwrap();
+        assert_eq!((header.space.as_str(), revisions), ("default", 1));
+        assert!(!text.chars().any(ax_scan::is_hidden), "{text:?}");
+        assert!(text.is_ascii(), "{text:?}");
+        let back: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            back[1]["body"]["cmd"], "ls \u{202e}txt.exe \u{1b}[31m \u{9b}",
+            "the values are unchanged"
+        );
+    }
+
+    #[test]
+    fn malformed_exports_are_refused() {
+        for bad in [
+            String::new(),
+            "not json\n".to_owned(),
+            format!("{HEADER}\n[1,2]\n"),
+            format!("{HEADER}\n{{\"cut\": \n"),
+            HEADER.replace("\"version\":1", "\"version\":9"),
+            // A raw control character is not JSON.
+            format!("{HEADER}\n{{\"x\":\"\u{1b}[2J\"}}\n"),
+        ] {
+            assert!(checked_export(bad.as_bytes()).is_err(), "{bad:?}");
+        }
     }
 }
