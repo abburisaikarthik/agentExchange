@@ -26,11 +26,13 @@ pub struct Cli {
 /// Subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Save the hub URL and an owner token for the other commands.
+    /// Sign in to a hub: approve this CLI in the browser with your passkey
+    /// (or pass an owner token with --with-token). Saves the hub URL and the
+    /// credentials for the other commands.
     Login(Login),
-    /// Forget the saved owner token.
+    /// Forget the saved owner credentials.
     Logout {
-        /// Also revoke the token on the hub.
+        /// Also end them on the hub.
         #[arg(long)]
         revoke: bool,
     },
@@ -105,11 +107,14 @@ pub enum Command {
 /// `ax login`.
 #[derive(Debug, Args)]
 pub struct Login {
-    /// Read the owner token from standard input, e.g.
+    /// Read an owner token from standard input instead of signing in in
+    /// the browser, for automation and recovery, e.g.
     /// `ax-hub owner token | ax login --with-token --hub https://…`.
-    /// (Browser sign-in with a passkey arrives with the web UI.)
     #[arg(long)]
     pub with_token: bool,
+    /// What the approval page and the hub's sign-in list call this CLI.
+    #[arg(long, conflicts_with = "with_token")]
+    pub label: Option<String>,
 }
 
 /// `ax agents …`.
@@ -156,12 +161,31 @@ pub enum KeysCommand {
 /// `ax tokens …`.
 #[derive(Debug, Subcommand)]
 pub enum TokensCommand {
-    /// List owner tokens.
+    /// List owner tokens (not the short-lived ones of `ax login` sign-ins:
+    /// see `ax tokens logins`).
     List,
+    /// Create an owner token, e.g. for CI. Only the token goes to standard
+    /// output; it is shown once. Needs `ax login --with-token`: a browser
+    /// sign-in's short-lived token can't mint one.
+    Create {
+        /// What it is for.
+        #[arg(long)]
+        label: String,
+        /// Lifetime in hours (default: no expiry).
+        #[arg(long)]
+        hours: Option<u32>,
+    },
     /// Revoke an owner token.
     Revoke {
         /// Token ID (from `ax tokens list`).
         token: uuid::Uuid,
+    },
+    /// List CLIs signed in with `ax login`.
+    Logins,
+    /// End an `ax login` sign-in and its tokens.
+    EndLogin {
+        /// Sign-in ID (from `ax tokens logins`).
+        login: uuid::Uuid,
     },
 }
 

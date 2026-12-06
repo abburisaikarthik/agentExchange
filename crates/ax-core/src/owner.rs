@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{CoreError, Hub, Result, events};
+use crate::{CoreError, Hub, OwnerCredential, Result, events};
 
 /// Tries before giving up on a display-prefix collision (40 random bits,
 /// so a second try is already vanishingly rare).
@@ -27,6 +27,8 @@ pub struct OwnerCaller {
     pub owner: Owner,
     /// The owner's own spaces (review and settings reach only these).
     pub spaces: Vec<Uuid>,
+    /// How this request authenticated.
+    pub credential: OwnerCredential,
 }
 
 fn rfc3339(t: OffsetDateTime) -> String {
@@ -61,7 +63,8 @@ impl Hub {
     /// Storage errors.
     pub async fn authenticate_owner(&self, token_hash: &[u8; 32]) -> Result<Option<OwnerCaller>> {
         let mut conn = self.store.acquire().await?;
-        let Some(owner) = identity::owner_by_token_hash(&mut conn, token_hash).await? else {
+        let Some((owner, token)) = identity::owner_by_token_hash(&mut conn, token_hash).await?
+        else {
             return Ok(None);
         };
         let spaces = identity::spaces_of(&mut conn, owner.id)
@@ -69,7 +72,16 @@ impl Hub {
             .into_iter()
             .map(|s| s.id)
             .collect();
-        Ok(Some(OwnerCaller { owner, spaces }))
+        Ok(Some(OwnerCaller {
+            owner,
+            spaces,
+            credential: OwnerCredential::Token {
+                id: token.id,
+                prefix: token.prefix,
+                expires_at: token.expires_at,
+                grant_id: token.grant_id,
+            },
+        }))
     }
 
     /// The hub's first owner, created with a private `default` space if
@@ -101,8 +113,9 @@ impl Hub {
         Ok((owner, true))
     }
 
-    /// Mint an owner token. Run by the hub operator (`ax-hub owner token`)
-    /// until the passkey device flow issues them (M4).
+    /// Mint an owner token, for the hub operator (`ax-hub owner token`):
+    /// automation and recovery. Signed-in owners use
+    /// [`Hub::create_owner_token`] or the device flow.
     ///
     /// # Errors
     /// [`CoreError::BadRequest`] for a bad label or lifetime; storage
@@ -112,6 +125,19 @@ impl Hub {
         owner_id: Uuid,
         label: &str,
         lifetime: Option<time::Duration>,
+    ) -> Result<IssuedSecret> {
+        self.issue_owner_token_as(owner_id, label, lifetime, None)
+            .await
+    }
+
+    /// Mint an owner token, audited as the hub's (`actor` `None`) or the
+    /// owner's own.
+    pub(crate) async fn issue_owner_token_as(
+        &self,
+        owner_id: Uuid,
+        label: &str,
+        lifetime: Option<time::Duration>,
+        actor: Option<&OwnerCaller>,
     ) -> Result<IssuedSecret> {
         if label.is_empty() || label.chars().count() > 100 {
             return Err(CoreError::BadRequest(
@@ -127,17 +153,32 @@ impl Hub {
         let mut tx = self.store.begin().await?;
         identity::get_owner(&mut tx, owner_id).await?;
         let issued = mint(&mut tx, TokenKind::Owner, owner_id, label, expires_at).await?;
-        audit::append(
-            &mut tx,
-            NewEntry {
-                actor_kind: ActorKind::System,
-                actor_id: "hub",
-                action: events::audit::OWNER_TOKEN_ISSUED,
-                target: Some(&owner_id.to_string()),
-                detail: &json!({ "token": issued.id, "prefix": issued.prefix, "label": label }),
-            },
-        )
-        .await?;
+        let detail = json!({ "token": issued.id, "prefix": issued.prefix, "label": label });
+        match actor {
+            Some(owner) => {
+                owner_audit(
+                    &mut tx,
+                    owner,
+                    events::audit::OWNER_TOKEN_ISSUED,
+                    &owner_id.to_string(),
+                    &detail,
+                )
+                .await?;
+            }
+            None => {
+                audit::append(
+                    &mut tx,
+                    NewEntry {
+                        actor_kind: ActorKind::System,
+                        actor_id: "hub",
+                        action: events::audit::OWNER_TOKEN_ISSUED,
+                        target: Some(&owner_id.to_string()),
+                        detail: &detail,
+                    },
+                )
+                .await?;
+            }
+        }
         tx.commit().await?;
         Ok(issued)
     }
@@ -155,19 +196,20 @@ impl Hub {
             .collect())
     }
 
-    /// Revoke one of the owner's tokens (the one in use included).
+    /// Revoke one of the owner's tokens (the one in use included). A device
+    /// grant's access token ends its grant too.
     ///
     /// # Errors
     /// [`CoreError::NotFound`] if the owner has no such token.
     pub async fn revoke_owner_token(&self, owner: &OwnerCaller, token_id: Uuid) -> Result<()> {
         let mut tx = self.store.begin().await?;
-        identity::revoke_owner_token(&mut tx, owner.owner.id, token_id).await?;
+        let grant = identity::revoke_owner_token(&mut tx, owner.owner.id, token_id).await?;
         owner_audit(
             &mut tx,
             owner,
             events::audit::OWNER_TOKEN_REVOKED,
             &token_id.to_string(),
-            &json!({}),
+            &json!({ "grant": grant }),
         )
         .await?;
         tx.commit().await?;
@@ -326,9 +368,11 @@ impl Hub {
         Ok(())
     }
 
-    /// Issue an API key for one of the owner's agents.
+    /// Issue an API key for one of the owner's agents. A browser session
+    /// must have re-authenticated in the last 5 minutes.
     ///
     /// # Errors
+    /// [`crate::AuthError::ReauthRequired`] for a stale session;
     /// [`CoreError::NotFound`] if the owner has no such agent;
     /// [`CoreError::Conflict`] if it is disabled.
     pub async fn issue_agent_key(
@@ -336,6 +380,7 @@ impl Hub {
         owner: &OwnerCaller,
         agent_id: Uuid,
     ) -> Result<IssuedSecret> {
+        owner.require_fresh()?;
         let mut tx = self.store.begin().await?;
         let agent = owned_agent(&mut tx, owner, agent_id).await?;
         if agent.disabled_at.is_some() {
@@ -452,6 +497,11 @@ async fn mint(
             TokenKind::Owner => {
                 identity::insert_owner_token(&mut sp, holder, &prefix, &hash, label, expires_at)
                     .await
+            }
+            other => {
+                return Err(CoreError::Internal(format!(
+                    "mint stores agent keys and owner tokens, not {other:?}"
+                )));
             }
         };
         match stored {

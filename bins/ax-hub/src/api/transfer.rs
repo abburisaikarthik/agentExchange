@@ -143,7 +143,7 @@ fn lines(
          body = ax_api::Problem, content_type = "application/problem+json"),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn export_space(
     State(hub): State<Arc<Hub>>,
@@ -199,7 +199,7 @@ pub async fn export_space(
          body = ax_api::Problem, content_type = "application/problem+json"),
         (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
     ),
-    security(("owner_token" = []))
+    security(("owner_token" = []), ("session" = []))
 )]
 pub async fn import(
     State(hub): State<Arc<Hub>>,

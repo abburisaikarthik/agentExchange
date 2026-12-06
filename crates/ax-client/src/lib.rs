@@ -27,12 +27,13 @@
 use std::time::Duration;
 
 use ax_api::{
-    AgentView, Ask, AskResult, ContextError, CreateAgent, CreateSpace, CreateWebhook, DeliveryView,
-    EXPORT_MEDIA_TYPE, GetResponse, HeldRecord, ImportSummary, IssuedSecret, KeyView,
-    ListOpenQuestions, MAX_IMPORT_BYTES, MeToo, MeTooResult, MyQuestions, OpenQuestions,
-    PendingReports, PostAnswer, PostSolution, PostSolutionResult, Posted, Problem, ReportOutcome,
-    RequestContext, ReviewRequest, ReviewResult, SearchRequest, SearchResponse, SpaceView,
-    UpdateWebhook, WebhookView, WebhookWithSecret, WellKnown,
+    AgentView, Ask, AskResult, ContextError, CreateAgent, CreateOwnerToken, CreateSpace,
+    CreateWebhook, DeliveryView, DeviceAuthorization, DeviceRequest, DeviceTokenRequest,
+    DeviceTokens, EXPORT_MEDIA_TYPE, GetResponse, GrantView, HeldRecord, ImportSummary,
+    IssuedSecret, KeyView, ListOpenQuestions, MAX_IMPORT_BYTES, MeToo, MeTooResult, MyQuestions,
+    OpenQuestions, PendingReports, PostAnswer, PostSolution, PostSolutionResult, Posted, Problem,
+    RefreshRequest, ReportOutcome, RequestContext, ReviewRequest, ReviewResult, SearchRequest,
+    SearchResponse, SpaceView, UpdateWebhook, WebhookView, WebhookWithSecret, WellKnown, WhoAmI,
 };
 use ax_schema::RecordId;
 use reqwest::{
@@ -482,6 +483,95 @@ impl Client {
     pub async fn revoke_owner_token(&self, token: Uuid) -> Result<()> {
         let url = self.url(&["v1", "owner", "tokens", &token.to_string()]);
         self.send_empty(self.request(Method::DELETE, url)).await
+    }
+
+    /// Mint an owner token (shown once).
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn create_owner_token(&self, req: &CreateOwnerToken) -> Result<IssuedSecret> {
+        self.post_json(self.url(&["v1", "owner", "tokens"]), req)
+            .await
+    }
+
+    /// Who this owner credential is, and how it authenticated.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn whoami(&self) -> Result<WhoAmI> {
+        self.get_json(self.url(&["v1", "owner", "whoami"])).await
+    }
+
+    /// The owner's device grants (CLIs signed in with `ax login`).
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn grants(&self) -> Result<Vec<GrantView>> {
+        self.get_json(self.url(&["v1", "owner", "grants"])).await
+    }
+
+    /// End a device grant and its owner tokens.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn revoke_grant(&self, grant: Uuid) -> Result<()> {
+        let url = self.url(&["v1", "owner", "grants", &grant.to_string()]);
+        self.send_empty(self.request(Method::DELETE, url)).await
+    }
+
+    // ----- sign-in (device flow, ADR-0025) ------------------------------------
+    //
+    // Call these on a client without a token: a stale owner token would be
+    // refused before the hub reads the request.
+
+    /// Ask for a device-flow code for `ax login` (RFC 8628 §3.1).
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn device_start(&self, req: &DeviceRequest) -> Result<DeviceAuthorization> {
+        self.post_json(self.url(&["v1", "auth", "device"]), req)
+            .await
+    }
+
+    /// Poll for a device code's tokens (RFC 8628 §3.4). Until the owner
+    /// approves, a problem with code `authorization_pending` (or
+    /// `slow_down`, `access_denied`, `expired_token`).
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn device_token(&self, device_code: &str) -> Result<DeviceTokens> {
+        let req = DeviceTokenRequest {
+            device_code: device_code.to_owned(),
+        };
+        self.post_json(self.url(&["v1", "auth", "device", "token"]), &req)
+            .await
+    }
+
+    /// Renew a device grant: a new owner token and a new refresh token
+    /// (store both; the old refresh token stops working).
+    ///
+    /// # Errors
+    /// Transport errors and problem documents (`invalid_grant` when the
+    /// sign-in ended, `refresh_raced` when another process just refreshed).
+    pub async fn refresh(&self, refresh_token: &str) -> Result<DeviceTokens> {
+        let req = RefreshRequest {
+            refresh_token: refresh_token.to_owned(),
+        };
+        self.post_json(self.url(&["v1", "auth", "token", "refresh"]), &req)
+            .await
+    }
+
+    /// End a device grant by its refresh token.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn revoke_refresh(&self, refresh_token: &str) -> Result<()> {
+        let req = RefreshRequest {
+            refresh_token: refresh_token.to_owned(),
+        };
+        let url = self.url(&["v1", "auth", "token", "revoke"]);
+        self.send_empty(self.request(Method::POST, url).json(&req))
+            .await
     }
 
     /// Held revisions waiting for review, oldest first.

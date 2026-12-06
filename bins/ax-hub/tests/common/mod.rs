@@ -2,6 +2,8 @@
 
 #![allow(dead_code, reason = "each test file uses a subset")]
 
+pub mod passkey;
+
 use std::sync::Arc;
 
 use ax_core::Hub;
@@ -43,7 +45,27 @@ pub async fn world_with(options: Options) -> Option<World> {
     })
 }
 
+/// The public URL of the hubs in these tests.
+pub const PUBLIC_URL: &str = "https://hub.test";
+
+/// A hub with no owner yet (first boot), at [`PUBLIC_URL`].
+pub async fn first_boot(options: Options) -> Option<World> {
+    let db = TestDb::new().await?;
+    let mut hub = Hub::new(db.store().clone(), SigningKey::generate().unwrap())
+        .with_public_url(PUBLIC_URL)
+        .unwrap();
+    hub.bootstrap().await.unwrap();
+    let hub = Arc::new(hub);
+    Some(World {
+        db,
+        app: ax_hub::app_with(Arc::clone(&hub), options),
+        hub,
+        owner: String::new(),
+    })
+}
+
 pub struct Reply {
+    pub headers: header::HeaderMap,
     pub status: StatusCode,
     pub content_type: String,
     pub www_authenticate: Option<String>,
@@ -72,10 +94,12 @@ impl World {
         let content_type = header_str(header::CONTENT_TYPE).unwrap_or_default();
         let www_authenticate = header_str(header::WWW_AUTHENTICATE);
         let retry_after = header_str(header::RETRY_AFTER);
+        let headers = res.headers().clone();
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         let body = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
         Reply {
+            headers,
             status,
             content_type,
             www_authenticate,

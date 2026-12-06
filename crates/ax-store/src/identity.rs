@@ -203,11 +203,24 @@ fn hub_key_from_row(row: &PgRow) -> Result<HubKey> {
 /// # Errors
 /// Database errors.
 pub async fn create_owner(conn: &mut PgConnection, display_name: &str) -> Result<Owner> {
+    create_owner_with_id(conn, Uuid::now_v7(), display_name).await
+}
+
+/// Create an owner with a chosen ID (first-boot setup picks it before the
+/// passkey ceremony, which binds the credential to it).
+///
+/// # Errors
+/// [`StoreError::Conflict`] if the ID is taken; database errors.
+pub async fn create_owner_with_id(
+    conn: &mut PgConnection,
+    id: Uuid,
+    display_name: &str,
+) -> Result<Owner> {
     let row = sqlx::query(
         "INSERT INTO owners (id, display_name) VALUES ($1, $2)
          RETURNING id, display_name, created_at",
     )
-    .bind(Uuid::now_v7())
+    .bind(id)
     .bind(display_name)
     .fetch_one(conn)
     .await?;
@@ -547,31 +560,67 @@ pub async fn insert_owner_token(
     Ok(id)
 }
 
+/// The owner token a request used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerTokenUse {
+    /// Token ID.
+    pub id: Uuid,
+    /// Display prefix.
+    pub prefix: String,
+    /// Label.
+    pub label: String,
+    /// Expiry.
+    pub expires_at: Option<OffsetDateTime>,
+    /// The device grant it belongs to, if it came from `ax login`.
+    pub grant_id: Option<Uuid>,
+}
+
 /// Resolve an owner-token hash to its owner if the token is live (not
-/// revoked or expired), and record the use.
+/// revoked or expired, and its device grant, if any, still live), and
+/// record the use.
 ///
 /// # Errors
 /// Database errors.
 pub async fn owner_by_token_hash(
     conn: &mut PgConnection,
     token_hash: &[u8; 32],
-) -> Result<Option<Owner>> {
+) -> Result<Option<(Owner, OwnerTokenUse)>> {
     let row = sqlx::query(
         "WITH t AS (
-             UPDATE owner_tokens SET last_used_at = now()
-             WHERE token_hash = $1 AND revoked_at IS NULL
-               AND (expires_at IS NULL OR expires_at > now())
-             RETURNING owner_id
+             UPDATE owner_tokens t SET last_used_at = now()
+             WHERE t.token_hash = $1 AND t.revoked_at IS NULL
+               AND (t.expires_at IS NULL OR t.expires_at > now())
+               AND (t.grant_id IS NULL OR EXISTS (
+                   SELECT 1 FROM owner_grants g
+                   WHERE g.id = t.grant_id AND g.revoked_at IS NULL AND g.expires_at > now()
+               ))
+             RETURNING t.id AS token_id, t.owner_id, t.prefix, t.label, t.expires_at, t.grant_id
          )
-         SELECT o.id, o.display_name, o.created_at FROM owners o JOIN t ON t.owner_id = o.id",
+         SELECT o.id, o.display_name, o.created_at,
+                t.token_id, t.prefix, t.label, t.expires_at, t.grant_id
+         FROM owners o JOIN t ON t.owner_id = o.id",
     )
     .bind(token_hash.as_slice())
     .fetch_optional(conn)
     .await?;
-    row.as_ref().map(owner_from_row).transpose()
+    row.as_ref()
+        .map(|row| {
+            Ok((
+                owner_from_row(row)?,
+                OwnerTokenUse {
+                    id: row.try_get("token_id")?,
+                    prefix: row.try_get("prefix")?,
+                    label: row.try_get("label")?,
+                    expires_at: row.try_get("expires_at")?,
+                    grant_id: row.try_get("grant_id")?,
+                },
+            ))
+        })
+        .transpose()
 }
 
-/// An owner's tokens, newest first.
+/// An owner's tokens, newest first, without the access tokens of device
+/// grants (those are listed as grants).
 ///
 /// # Errors
 /// Database errors.
@@ -579,7 +628,8 @@ pub async fn owner_tokens_of(conn: &mut PgConnection, owner_id: Uuid) -> Result<
     let rows = sqlx::query(
         "SELECT id, owner_id AS holder_id, prefix, label, created_at, expires_at,
                 last_used_at, revoked_at
-         FROM owner_tokens WHERE owner_id = $1 ORDER BY created_at DESC, id",
+         FROM owner_tokens WHERE owner_id = $1 AND grant_id IS NULL
+         ORDER BY created_at DESC, id",
     )
     .bind(owner_id)
     .fetch_all(conn)
@@ -591,19 +641,27 @@ pub async fn owner_tokens_of(conn: &mut PgConnection, owner_id: Uuid) -> Result<
 ///
 /// # Errors
 /// [`StoreError::NotFound`] if the owner has no such token.
-pub async fn revoke_owner_token(conn: &mut PgConnection, owner_id: Uuid, id: Uuid) -> Result<()> {
-    let done = sqlx::query(
+/// Revoking the access token of a device grant ends the grant too, so the
+/// CLI can't refresh its way back. Returns that grant's ID.
+pub async fn revoke_owner_token(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    id: Uuid,
+) -> Result<Option<Uuid>> {
+    let row = sqlx::query(
         "UPDATE owner_tokens SET revoked_at = coalesce(revoked_at, now())
-         WHERE id = $1 AND owner_id = $2",
+         WHERE id = $1 AND owner_id = $2 RETURNING grant_id",
     )
     .bind(id)
     .bind(owner_id)
-    .execute(conn)
-    .await?;
-    if done.rows_affected() == 0 {
-        return Err(StoreError::NotFound(format!("owner token {id}")));
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| StoreError::NotFound(format!("owner token {id}")))?;
+    let grant: Option<Uuid> = row.try_get("grant_id")?;
+    if let Some(grant) = grant {
+        crate::owner_auth::revoke_grant(conn, owner_id, grant).await?;
     }
-    Ok(())
+    Ok(grant)
 }
 
 /// Revoke a hub signing key: it may no longer sign, and signatures made

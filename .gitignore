@@ -36,3 +36,7 @@ eval-report.json
 
 # Hub data (signing key, model cache) from local runs
 ax-data/
+
+# Web UI test output
+web/playwright-report/
+web/test-results/
