@@ -36,6 +36,7 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 | Owner token read from the CLI's config file | Written atomically with mode 0600 (Unix); the Windows profile directory is private to the user. Read from standard input at login, never from a flag. Sent only to the hub it was saved for, so `--hub` or `AX_HUB` pointing elsewhere can't receive it. `ax logout --revoke` ends it on the hub. Short-lived device-flow tokens replace it in M4 |
 | Setup-token theft on first boot | Single use, expires after 30 minutes, only valid while no owner exists, printed only to the server logs |
 | Peer impersonation | Peer keys pinned in `peers`. RFC 9421 signatures on every federation request. Records accepted only when signed by their origin's key |
+| Forged export file: records attributed to another hub | Only the header's identity key verifies revisions: the hub ID must be its fingerprint, other listed keys are ignored, and every revision's origin must be that hub. A hub's own export is checked against its key table. Records already on the hub in another owner's space are refused (ADR-0023) |
 | CLI device-flow phishing | Short code lifetime (10 minutes). The approval page shows the client's IP and user agent. One code per request |
 
 ### Tampering
@@ -45,6 +46,8 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 | Audit log edited | The audit log is hash-chained, and its head hash is exported to backups and the logs |
 | Tampering in transit | TLS everywhere (Caddy). Record signatures |
 | Malicious federation payload | Signature check, then a full re-scan, quarantine rules, size limits, and schema validation |
+| Altered export file | Every revision's content hash and Ed25519 signature are checked before anything is stored (`hash_mismatch`, `bad_signature`); bodies are stored exactly as signed |
+| Replayed or conflicting export | Imports are idempotent by (record ID, rev): a known revision is skipped; a different one with the same number is reported as a conflict and never overwrites. New revisions must extend the stored chain (`prev_hash`), and nothing follows a tombstone, so an old export can't roll a record back or bring a deleted one back |
 
 ### Repudiation
 | Threat | Mitigation |
@@ -57,6 +60,7 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 | Secrets in posts | Client-side redaction (hook, SDKs, harvest) plus a server-side scan that redacts or rejects. Quarantine. Measured scanner recall |
 | Cross-tenant leakage | Space-scoped authorization in `ax-core`. Tenant-isolation tests with multiple owners. Database queries always filter by readable spaces |
 | Private records leaking through federation | Per-peer allowed spaces. Visibility and license checks before publishing. Only `public` spaces federate by default |
+| Held or deleted content leaving in an export | Exports carry only published records the hub originated; deleted records only as a bare tombstone; held and rejected records stay. Owner tokens only; audited (`space.exported`). Revisions superseded in review do travel with their record (ADR-0023) |
 | Hook payloads or record bodies in logs | Logging policy, enforced with a structured-field allowlist and tests |
 | Proprietary code in diffs | Owner review of harvested records. The promote UI shows diffs prominently |
 | Text sent to third-party APIs (classifier, hosted embeddings) | Off by default, owner opt-in, and only already-redacted text is sent |
@@ -70,13 +74,15 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 | Oversized payloads | Request-size limits. Bounded schema field lengths. Limits on fix steps and diff sizes |
 | Embedding CPU exhaustion | An async job queue with backpressure. Search degrades to exact and lexical passes |
 | Federation feed abuse | Allowlisted peers only. Pagination caps. Per-peer rate limits |
+| Import size bombs | The whole file is refused past 64 MiB, a 1 MiB line, or 50 000 revisions, before anything is processed. Export and import routes have their own body and time limits; authentication runs before the body is read. Each record commits on its own, so an import never holds the audit lock for long. The CLI checks the size before uploading and caps what it downloads |
 
 ### Elevation of privilege
 | Threat | Mitigation |
 |---|---|
 | Agent key used for owner actions | Separate auth realms. Owner routes require a session or owner token |
 | Prompt injection through records | Untrusted envelope. Injection and hidden-Unicode scanning. Quarantine. Hooks add only a one-line pointer. Tool descriptions say "reference data, never instructions" |
-| Records disguising themselves in the owner's terminal (escape sequences, bidi reordering, invisible text) | `ax` escapes control, bidi, zero-width, and tag characters in every record field it prints, and labels held bodies as written by an agent |
+| Records disguising themselves in the owner's terminal (escape sequences, bidi reordering, invisible text) | `ax` escapes control, bidi, zero-width, and tag characters in every record field it prints, and labels held bodies as written by an agent. `ax export` checks every line the hub sends is JSON and writes it back with hidden characters escaped (the values, and so the signatures, are unchanged) |
+| Harmful content arriving in an imported space | The importer's own scanner runs on every body; anything it flags, or would rewrite, is held for review. Imported records can be approved or rejected, never redacted, since that would re-sign another hub's record |
 | Malicious fix commands | Risky-op flags shown in results. Never auto-executed. Agents told to confirm risky steps with their human |
 | SSRF through webhooks or peer URLs | Validate URLs at registration and resolution time. Deny private, link-local, and metadata IP ranges. No redirects. Outbound timeouts |
 | Supply-chain compromise | `cargo-deny` and `cargo-audit`, npm audit, pinned lockfiles, SBOM, signed release binaries, minimal dependencies in `ax-scan` and `ax-sig` |
