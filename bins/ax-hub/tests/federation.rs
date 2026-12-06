@@ -1032,13 +1032,22 @@ async fn an_owner_pull_stops_in_time_and_always_releases_the_peer() {
             .await
             .is_err()
     );
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let r = b
-        .owner(Method::POST, &format!("/v1/owner/peers/{peer}/pull"), None)
-        .await;
+    // Busy while the dropped pull runs out its deadline, then free again
+    // (never for the 15 minutes of a stranded lease).
+    let mut r = b.owner(Method::POST, &uri, None).await;
+    for _ in 0..40 {
+        if r.status != StatusCode::SERVICE_UNAVAILABLE {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        r = b.owner(Method::POST, &uri, None).await;
+    }
     assert_eq!(r.status, StatusCode::OK, "not still leased: {:?}", r.body);
     let r = b
         .owner(Method::GET, &format!("/v1/owner/peers/{peer}"), None)
         .await;
-    assert_eq!(r.body["pull"]["consecutive_failures"], 3, "{:?}", r.body);
+    // The first pull and the last one failed; the dropped one too, if it
+    // got as far as leasing.
+    let failures = r.body["pull"]["consecutive_failures"].as_u64().unwrap();
+    assert!((2..=3).contains(&failures), "{:?}", r.body);
 }

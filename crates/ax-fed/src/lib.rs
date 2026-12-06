@@ -1320,25 +1320,29 @@ impl Federation {
     /// [`CoreError::Busy`] if a pull from it is already running. A failed
     /// pull is reported in the summary's `error`.
     pub async fn pull_now(self: &Arc<Self>, owner: &OwnerCaller, id: Uuid) -> Result<PullSummary> {
-        let lease = {
-            let mut conn = self.hub.store().acquire().await?;
-            let p = federation::get(&mut conn, owner.owner.id, id).await?;
-            if !p.enabled {
-                return Err(bad("the peer is disabled; enable it first"));
-            }
-            if p.pull_space_id.is_none() {
-                return Err(bad("set a space to pull into first (--pull-space)"));
-            }
-            federation::lease_one(&mut conn, owner.owner.id, id, td(self.timing.lease))
-                .await?
-                .ok_or_else(|| CoreError::Busy("a pull from this peer is already running".into()))?
-        };
-        // In a task of its own, so the lease is released and the pull
-        // recorded even if the request is dropped (a timeout, a client
-        // that went away); the deadline keeps it inside the request's time.
+        // In a task of its own, from taking the lease to releasing it, so a
+        // request that is dropped (a timeout, a client that went away) can
+        // never strand the lease; the deadline keeps the pull inside the
+        // request's time.
         let fed = Arc::clone(self);
+        let owner_id = owner.owner.id;
         let deadline = Instant::now() + self.timing.owner_pull;
         tokio::spawn(async move {
+            let lease = {
+                let mut conn = fed.hub.store().acquire().await?;
+                let p = federation::get(&mut conn, owner_id, id).await?;
+                if !p.enabled {
+                    return Err(bad("the peer is disabled; enable it first"));
+                }
+                if p.pull_space_id.is_none() {
+                    return Err(bad("set a space to pull into first (--pull-space)"));
+                }
+                federation::lease_one(&mut conn, owner_id, id, td(fed.timing.lease))
+                    .await?
+                    .ok_or_else(|| {
+                        CoreError::Busy("a pull from this peer is already running".into())
+                    })?
+            };
             let pulled = fed
                 .pull_leased(&lease, OWNER_PULL_PAGES, Some(deadline))
                 .await;
