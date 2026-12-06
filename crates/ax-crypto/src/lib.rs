@@ -8,12 +8,14 @@
 //!   signature on a revision can never be confused with any other use of the key.
 //! - [`Token`]: agent API keys (`ax_…`) and owner tokens (`axo_…`), stored as
 //!   BLAKE3 hashes.
+//! - [`webhook`]: Standard Webhooks signatures and derived webhook secrets.
 
 mod encoding;
 mod hash;
 mod ids;
 mod keys;
 mod token;
+pub mod webhook;
 
 pub use hash::{ContentHash, canonicalize, hash_json};
 pub use ids::{HubId, KeyId};

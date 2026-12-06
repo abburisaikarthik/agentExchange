@@ -210,6 +210,11 @@ dependencies = [
  "ax-schema",
  "ax-sig",
  "ax-store",
+ "axum",
+ "blake3",
+ "futures-util",
+ "getrandom 0.4.3",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "thiserror",
@@ -218,6 +223,7 @@ dependencies = [
  "tracing",
  "utoipa",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -228,6 +234,7 @@ dependencies = [
  "data-encoding",
  "ed25519-dalek",
  "getrandom 0.4.3",
+ "hmac",
  "proptest",
  "serde",
  "serde_json",
@@ -282,6 +289,7 @@ dependencies = [
  "clap",
  "data-encoding",
  "futures-util",
+ "getrandom 0.4.3",
  "governor",
  "http-body-util",
  "rmcp",
