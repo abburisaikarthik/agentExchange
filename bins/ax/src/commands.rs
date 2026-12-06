@@ -153,7 +153,7 @@ async fn login(mut ctx: Ctx, args: &Login, io: &mut Io<'_>) -> Result<(), BoxErr
     writeln!(
         io.err,
         "Logged in to {hub} (hub {}). Saved to {}.",
-        known.hub_id,
+        clean(&known.hub_id),
         ctx.config_path.display()
     )?;
     Ok(())
@@ -282,7 +282,7 @@ async fn status(ctx: &Ctx, io: &mut Io<'_>) -> Result<(), BoxError> {
         );
     }
     writeln!(io.out, "hub      {hub}")?;
-    writeln!(io.out, "hub id   {}", known.hub_id)?;
+    writeln!(io.out, "hub id   {}", clean(&known.hub_id))?;
     match health {
         None => writeln!(io.out, "health   ok")?,
         Some(e) => writeln!(io.out, "health   failing: {}", clean(&e))?,
@@ -425,11 +425,12 @@ async fn keys(ctx: &Ctx, command: KeysCommand, io: &mut Io<'_>) -> Result<(), Bo
             if ctx.json {
                 return print_json(io.out, &issued);
             }
-            writeln!(io.out, "{}", issued.secret)?;
+            // A real key is printable ASCII: escaping leaves it as is.
+            writeln!(io.out, "{}", clean(&issued.secret))?;
             writeln!(
                 io.err,
                 "Issued key {} for {} (id {}). It is shown once: store it now.",
-                issued.prefix,
+                clean(&issued.prefix),
                 clean(&agent.name),
                 issued.id
             )?;
@@ -529,7 +530,7 @@ async fn spaces(ctx: &Ctx, command: SpacesCommand, io: &mut Io<'_>) -> Result<()
             writeln!(
                 io.err,
                 "Created {} space {}.",
-                space.visibility,
+                clean(&space.visibility),
                 clean(&space.name)
             )?;
         }
@@ -616,7 +617,7 @@ async fn review(ctx: &Ctx, command: ReviewCommand, io: &mut Io<'_>) -> Result<()
                 record.rev,
                 clean(&record.space)
             )?;
-            writeln!(io.out, "held at   {}", record.held_at)?;
+            writeln!(io.out, "held at   {}", clean(&record.held_at))?;
             writeln!(io.out, "findings")?;
             for line in finding_lines(&record.findings) {
                 writeln!(io.out, "  - {}", clean(&line))?;
