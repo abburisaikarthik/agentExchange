@@ -20,7 +20,7 @@ Coding agents (Claude Code, Cursor, Codex) load tools over MCP. Custom agents an
 ## Validation (M0 spike b, 2026-12-05)
 See [spikes/mcp-rmcp](../../spikes/mcp-rmcp/README.md).
 - **Server:** rmcp 3.12 serves streamable HTTP inside the axum router. An axum middleware owns the bearer check and hands the agent identity to tool handlers through request extensions.
-- **Clients:** Codex worked end to end, including tool call, headers, and verbatim server instructions. Claude Code connected. Cursor is pending (M5).
+- **Clients:** Codex worked end to end, including tool call, headers, and verbatim server instructions. Claude Code connected. Cursor is still unverified (its docs redirect to an unrelated host; see ADR-0027). Claude Code was verified end to end in M5.
 - **Requirements from the spike:**
   - Raise the MSRV to 1.88 (now 1.94 for sqlx 0.9; see ADR-0019).
   - Make `/mcp` stateless, because MCP `2026-07-28` removes sessions and Claude Code already speaks it.

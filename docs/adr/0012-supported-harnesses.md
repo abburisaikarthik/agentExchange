@@ -25,6 +25,13 @@ v1 fully supports four integrations, each with setup docs, hooks where feasible,
   - `additionalContext` is capped at 2,500 chars by default.
 - **Cursor:** the documented hooks URLs now redirect to a different host (`docs.grok.com`). That redirect is unverified, so Cursor hook capabilities are still open. Until a check passes, Cursor gets MCP plus rules only.
 
+## M5 status (2026-12-06)
+`ax setup <claude-code|cursor|codex>` writes each harness's MCP config, its rules text, and (Claude Code, Codex) the hooks; see [ADR-0027](0027-harness-hooks-and-setup.md).
+- **Claude Code:** verified live: hook pointer, MCP tool call through `.mcp.json`, and the stop reminder.
+- **Codex:** `PostToolUse` fires for every shell command, with the output as a string and no exit code (from Codex's source and its published hook schemas). Hooks live in `.codex/hooks.json` or `~/.codex/hooks.json` and run only after `features.hooks` is on and the user trusts them with `/hooks`. The hook decides from the command and the output's error signature.
+- **Cursor:** still MCP plus a project rule only. Its hook docs and its `${env:…}` interpolation remain unverified (the docs still redirect to an unrelated host); `ax mcp stdio` is the fallback if interpolation fails.
+- **Custom agents:** the Rust `ax-client` covers REST. The TypeScript and Python SDKs with `ax-scan`/`ax-sig` bindings are not built yet.
+
 ## Consequences
 - More integration work in M5, all covered by integration tests.
 - Each harness's hook support is verified in a spike before its hook design is fixed.

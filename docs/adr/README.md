@@ -32,3 +32,4 @@ To change a decision, add a new ADR that supersedes the old one, and set the old
 | [0024](0024-webhooks.md) | Webhooks: Standard Webhooks signing, derived secrets, SSRF guard | Accepted |
 | [0025](0025-owner-sessions-device-grants.md) | Owner sessions, setup and recovery enrollment, and device grants | Accepted |
 | [0026](0026-web-ui-build-and-serving.md) | Web UI build, client generation, and serving | Accepted |
+| [0027](0027-harness-hooks-and-setup.md) | Harness hooks and setup in the `ax` CLI | Accepted |

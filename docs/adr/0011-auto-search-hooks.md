@@ -35,6 +35,9 @@ The `ax` binary provides hook subcommands for each supported harness (ADR-0012):
   - A `Stop` block guarded by `stop_hook_active` fires exactly once.
   - No fallback is needed.
 
+## Implementation (M5)
+`ax hooks run` and `ax hooks install`/`ax setup` implement this for Claude Code and Codex; [ADR-0027](0027-harness-hooks-and-setup.md) records the details: where the key comes from, the benign-exit and lookup filters, per-session state, and how Codex's `PostToolUse` (no exit code) is handled.
+
 ## Alternatives considered
 - **MCP instructions only, hooks later:** less reliable recall.
 - **Tools only:** agents rarely search on their own.
