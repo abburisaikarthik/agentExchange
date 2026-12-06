@@ -1343,7 +1343,9 @@ impl Hub {
     /// Check a new record's parent (it must be here, readable by the owner,
     /// and of the right kind), and say whether the revision must wait for
     /// review because of it: a child of a held or rejected parent waits,
-    /// and so does a new revision of a record the owner rejected.
+    /// and so does a new revision of a record that is held or that the
+    /// owner rejected (so every later revision waits too, in this import
+    /// or the next, until the owner decides).
     async fn held_by_parent(
         &self,
         conn: &mut PgConnection,
@@ -1381,8 +1383,12 @@ impl Hub {
         Ok(Ok(matches!(
             parent_status,
             Some(RecordStatus::Quarantined | RecordStatus::Rejected)
-        ) || row
-            .is_some_and(|r| r.status == RecordStatus::Rejected)))
+        ) || row.is_some_and(|r| {
+            // The owner hasn't accepted the record as it stands: a new
+            // revision on top of a held or rejected one waits for review
+            // too, or it would publish the chain under it unreviewed.
+            matches!(r.status, RecordStatus::Quarantined | RecordStatus::Rejected)
+        })))
     }
 }
 

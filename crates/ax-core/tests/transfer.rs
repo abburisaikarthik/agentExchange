@@ -1199,3 +1199,125 @@ async fn exports_stay_within_what_an_import_takes() {
     // Refused exports aren't audited as exports.
     assert_eq!(count(&hub, audited).await, before + 1);
 }
+
+#[tokio::test]
+async fn new_revisions_of_held_or_rejected_records_wait_for_review() {
+    let Some(b) = side().await else { return };
+    let origin = Origin::new();
+    let header = origin.header(&[]);
+    let mut risky = question("E: Unable to locate package foo");
+    risky["problem"]["trigger"] = json!(RISKY);
+    let clean = |n: u32| question(&format!("{ERR} ({n})"));
+
+    // The owner rejects a held record.
+    let r = RecordId::generate(&origin.hub);
+    let r1 = origin.seal(origin.unsigned(&r, 1, KindName::question(), None, None, risky.clone()));
+    let s = b
+        .hub
+        .import_file(&b.owner, None, &file_of(&header, &[r1.to_json()]))
+        .await
+        .unwrap();
+    assert_eq!(s.held, 1, "{s:?}");
+    b.hub
+        .review(b.owner.owner.id, &r, Review::Reject, None)
+        .await
+        .unwrap();
+
+    // Two clean revisions in one import: both wait, not just the first.
+    let r2 = origin.seal(origin.unsigned(
+        &r,
+        2,
+        KindName::question(),
+        None,
+        Some(&r1.content_hash),
+        clean(2),
+    ));
+    let r3 = origin.seal(origin.unsigned(
+        &r,
+        3,
+        KindName::question(),
+        None,
+        Some(&r2.content_hash),
+        clean(3),
+    ));
+    let s = b
+        .hub
+        .import_file(
+            &b.owner,
+            None,
+            &file_of(&header, &[r2.to_json(), r3.to_json()]),
+        )
+        .await
+        .unwrap();
+    assert_eq!((s.imported, s.held, s.rejected), (0, 2, 0), "{s:?}");
+    assert_eq!(status_of(&b.hub, &r).await, RecordStatus::Quarantined);
+    assert!(b.hub.get(&b.agent, &r).await.is_err());
+
+    // And one more in a later import waits as well; the queue shows the
+    // record at its newest revision.
+    let r4 = origin.seal(origin.unsigned(
+        &r,
+        4,
+        KindName::question(),
+        None,
+        Some(&r3.content_hash),
+        clean(4),
+    ));
+    let s = b
+        .hub
+        .import_file(&b.owner, None, &file_of(&header, &[r4.to_json()]))
+        .await
+        .unwrap();
+    assert_eq!((s.imported, s.held), (0, 1), "{s:?}");
+    assert_eq!(status_of(&b.hub, &r).await, RecordStatus::Quarantined);
+    let queue = b.hub.review_queue(&b.owner, 50).await.unwrap();
+    assert_eq!(
+        queue.iter().map(|h| (&h.id, h.rev)).collect::<Vec<_>>(),
+        vec![(&r, 4)]
+    );
+
+    // A held record that was never rejected: a clean revision on top waits
+    // too, since publishing it would publish the held one under it.
+    let h = RecordId::generate(&origin.hub);
+    let h1 = origin.seal(origin.unsigned(&h, 1, KindName::question(), None, None, risky));
+    let h2 = origin.seal(origin.unsigned(
+        &h,
+        2,
+        KindName::question(),
+        None,
+        Some(&h1.content_hash),
+        clean(5),
+    ));
+    let s = b
+        .hub
+        .import_file(
+            &b.owner,
+            None,
+            &file_of(&header, &[h1.to_json(), h2.to_json()]),
+        )
+        .await
+        .unwrap();
+    assert_eq!((s.imported, s.held), (0, 2), "{s:?}");
+    assert_eq!(status_of(&b.hub, &h).await, RecordStatus::Quarantined);
+
+    // Once the owner approves, later revisions publish as usual.
+    b.hub
+        .review(b.owner.owner.id, &h, Review::Approve, None)
+        .await
+        .unwrap();
+    let h3 = origin.seal(origin.unsigned(
+        &h,
+        3,
+        KindName::question(),
+        None,
+        Some(&h2.content_hash),
+        clean(6),
+    ));
+    let s = b
+        .hub
+        .import_file(&b.owner, None, &file_of(&header, &[h3.to_json()]))
+        .await
+        .unwrap();
+    assert_eq!((s.imported, s.held), (1, 0), "{s:?}");
+    assert_eq!(status_of(&b.hub, &h).await, RecordStatus::Published);
+}
