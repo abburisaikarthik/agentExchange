@@ -697,6 +697,44 @@ async fn the_device_flow_issues_refreshable_owner_tokens() {
         .await;
     assert_eq!(r.body["via"], "device");
     assert_eq!(r.body["grant_id"], grant.as_str());
+    // A grant token can't mint credentials that would outlive the grant.
+    let passkey = browser.call(Method::GET, "/v1/owner/passkeys", None).await;
+    let passkey = passkey.body[0]["id"].as_str().unwrap().to_owned();
+    for (method, path, body) in [
+        (
+            Method::POST,
+            "/v1/owner/tokens".to_owned(),
+            Some(json!({ "label": "forever" })),
+        ),
+        (Method::POST, "/v1/owner/recovery-codes".to_owned(), None),
+        (Method::POST, "/v1/owner/passkeys/start".to_owned(), None),
+        (
+            Method::POST,
+            "/v1/owner/passkeys/finish".to_owned(),
+            Some(json!({ "challenge_id": uuid::Uuid::new_v4(), "credential": {} })),
+        ),
+        (
+            Method::DELETE,
+            format!("/v1/owner/passkeys/{passkey}"),
+            None,
+        ),
+    ] {
+        let r = w.call(method, &path, Some(&access), body).await;
+        assert_problem(&r, StatusCode::FORBIDDEN, "forbidden");
+    }
+    let r = browser.call(Method::GET, "/v1/owner/tokens", None).await;
+    assert!(
+        r.body
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["label"] != "forever")
+    );
+    // Ordinary owner work still runs on it.
+    let r = w
+        .call(Method::GET, "/v1/owner/agents", Some(&access), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
     let r = browser.call(Method::GET, "/v1/owner/grants", None).await;
     assert_eq!(r.body[0]["id"], grant.as_str());
     assert_eq!(r.body[0]["client_ip"], "203.0.113.9");

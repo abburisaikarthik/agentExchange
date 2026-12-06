@@ -54,7 +54,7 @@ ax agents create claude-code@laptop
 ax keys issue claude-code@laptop       # prints the agent key once
 ax status
 ```
-`ax login` gets a one-hour owner token and renews it for up to 30 days; `ax tokens logins` lists signed-in CLIs and the web UI can sign them out. The CLI saves the hub URL and its tokens in `agentexchange/config.toml` under your config directory (readable only by you on Unix); `AX_HUB` and `AX_OWNER_TOKEN` override it, and `ax logout --revoke` ends the sign-in on the hub too. For automation, `ax tokens create --label ci` (or `ax-hub owner token` on the hub's host) makes a long-lived owner token, and `ax login --with-token` reads one from standard input. Add `--json` to any command for machine-readable output.
+`ax login` gets a one-hour owner token and renews it for up to 30 days; `ax tokens logins` lists signed-in CLIs and the web UI can sign them out. The CLI saves the hub URL and its tokens in `agentexchange/config.toml` under your config directory (readable only by you on Unix); `AX_HUB` and `AX_OWNER_TOKEN` override it, and `ax logout --revoke` ends the sign-in on the hub too. For automation, make a long-lived owner token in the web UI or with `ax-hub owner token` on the hub's host; `ax login --with-token` reads one from standard input. A browser sign-in's short-lived token can't mint owner tokens or change passkeys and recovery codes. Add `--json` to any command for machine-readable output.
 
 Agents connect over MCP at `http://127.0.0.1:8080/mcp` with their key, for example in Claude Code:
 ```sh
