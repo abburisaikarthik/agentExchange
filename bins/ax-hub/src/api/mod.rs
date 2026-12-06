@@ -35,7 +35,12 @@ pub struct Body<T>(pub T);
 
 impl From<JsonRejection> for Problem {
     fn from(r: JsonRejection) -> Self {
-        Self::new(r.status(), "bad_request", r.body_text())
+        // 413 (body limit) and 415 (no JSON content type) keep their codes.
+        Self::new(
+            r.status(),
+            crate::problem::code_for(r.status()),
+            r.body_text(),
+        )
     }
 }
 

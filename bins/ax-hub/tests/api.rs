@@ -474,7 +474,22 @@ async fn bad_requests_are_problem_documents() {
             Some(json!({ "query": "x".repeat(ax_hub::MAX_BODY + 1) })),
         )
         .await;
-    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_problem(&r, StatusCode::PAYLOAD_TOO_LARGE, "too_large");
+    let r = w.call(Method::GET, "/v1/search", Some(&key), None).await;
+    assert_problem(&r, StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/search")
+        .header(header::AUTHORIZATION, format!("Bearer {key}"))
+        .header(header::CONTENT_LENGTH, ax_hub::MAX_BODY + 1)
+        .body(Body::from(vec![b' '; ax_hub::MAX_BODY + 1]))
+        .unwrap();
+    // A declared length over the limit is refused by the limit layer itself.
+    assert_problem(
+        &w.raw(req).await,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "too_large",
+    );
 
     let r = w
         .call(

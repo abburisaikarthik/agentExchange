@@ -25,7 +25,7 @@ use crate::problem::Problem;
 /// Largest request body (records are small; error text is trimmed by
 /// clients).
 pub const MAX_BODY: usize = 1024 * 1024;
-/// Longest a request may run.
+/// Longest a request may run; past it the hub answers 503 `timeout`.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn not_found() -> Response {
@@ -47,9 +47,12 @@ pub fn app_with(hub: Arc<Hub>, rate: RateLimit) -> Router {
         ))
         .layer(RequestBodyLimitLayer::new(MAX_BODY))
         .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::SERVICE_UNAVAILABLE,
             REQUEST_TIMEOUT,
         ))
+        // Outside the limit and timeout layers, so their bare errors leave
+        // as problem documents too.
+        .layer(middleware::map_response(problem::normalize))
         .layer(TraceLayer::new_for_http())
         .with_state(hub)
 }

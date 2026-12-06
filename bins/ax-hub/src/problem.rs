@@ -103,3 +103,85 @@ impl IntoResponse for Problem {
 
 /// Handler result.
 pub type ApiResult<T> = Result<T, Problem>;
+
+/// Turn an error response that is not a problem document (the body-limit
+/// and timeout layers, axum's 405) into one with the same status, keeping
+/// headers such as `Allow` and `Retry-After`.
+#[must_use]
+pub fn as_problem(res: Response) -> Response {
+    let status = res.status();
+    let is_problem = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|v| v == PROBLEM_JSON);
+    if is_problem || !(status.is_client_error() || status.is_server_error()) {
+        return res;
+    }
+    let detail = match status {
+        StatusCode::NOT_FOUND => "no such endpoint",
+        StatusCode::METHOD_NOT_ALLOWED => "method not allowed here",
+        StatusCode::PAYLOAD_TOO_LARGE => "the request body is too large",
+        StatusCode::SERVICE_UNAVAILABLE => "the request took too long",
+        s if s.is_server_error() => "internal error",
+        _ => "the request was refused",
+    };
+    let code = code_for(status);
+    let (mut parts, _) = res.into_parts();
+    parts.headers.remove(header::CONTENT_TYPE);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    let mut out = Problem::new(status, code, detail).into_response();
+    out.headers_mut().extend(parts.headers);
+    out
+}
+
+/// The stable `code` for an error status that has no more specific one.
+#[must_use]
+pub fn code_for(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::METHOD_NOT_ALLOWED => "method_not_allowed",
+        StatusCode::PAYLOAD_TOO_LARGE => "too_large",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported_media_type",
+        StatusCode::SERVICE_UNAVAILABLE => "timeout",
+        s if s.is_server_error() => "internal",
+        _ => "bad_request",
+    }
+}
+
+/// [`as_problem`] as middleware.
+pub async fn normalize(res: Response) -> Response {
+    as_problem(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+
+    use super::*;
+
+    #[test]
+    fn bare_error_responses_become_problems() {
+        let res = Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(header::RETRY_AFTER, "5")
+            .header(header::CONTENT_LENGTH, "0")
+            .body(Body::empty())
+            .unwrap();
+        let res = as_problem(res);
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(res.headers()[header::CONTENT_TYPE], PROBLEM_JSON);
+        assert_eq!(res.headers()[header::RETRY_AFTER], "5");
+        assert_eq!(
+            res.headers().get_all(header::CONTENT_TYPE).iter().count(),
+            1
+        );
+
+        // Successes and existing problems pass through untouched.
+        let ok = as_problem(Response::new(Body::from("ok")));
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers().get(header::CONTENT_TYPE), None);
+        let p = Problem::new(StatusCode::CONFLICT, "conflict", "x").into_response();
+        let p = as_problem(p);
+        assert_eq!(p.status(), StatusCode::CONFLICT);
+    }
+}
