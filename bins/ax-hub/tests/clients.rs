@@ -349,9 +349,7 @@ async fn the_cli_manages_agents_keys_tokens_and_review() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
 
-    // Login needs an owner token on standard input.
-    let run = ax(&config, &hub, &w.owner, &["login"]).await;
-    assert!(run.error.unwrap().contains("--with-token"));
+    // `--with-token` reads an owner token from standard input.
     let run = ax(&config, &hub, "ax_notanowner\n", &["login", "--with-token"]).await;
     assert!(run.error.unwrap().contains("not an owner token"));
     let run = ax(&config, &hub, "axo_bogus\n", &["login", "--with-token"]).await;
@@ -602,6 +600,7 @@ async fn the_cli_manages_agents_keys_tokens_and_review() {
     Config {
         hub: Some(hub.clone()),
         owner_token: Some(w.owner.clone()),
+        ..Config::default()
     }
     .save(&config)
     .unwrap();
@@ -614,6 +613,184 @@ async fn the_cli_manages_agents_keys_tokens_and_review() {
     assert_eq!(status["owner"]["state"], "token_refused");
     let run = ax_ok(&config, &hub, "", &["status"]).await;
     assert!(run.out.contains("token refused"), "{}", run.out);
+}
+
+/// Approve the first pending device code as the browser would, once the
+/// CLI has asked for one; returns its user code, label, and user agent.
+async fn approve_when_asked(w: &World) -> (String, String, Option<String>) {
+    use ax_store::sqlx::Row as _;
+    for _ in 0..200 {
+        let mut conn = w.hub.store().acquire().await.unwrap();
+        let row = ax_store::sqlx::query(
+            "UPDATE device_codes SET approved_at = now(),
+                    owner_id = (SELECT id FROM owners LIMIT 1)
+             WHERE approved_at IS NULL
+             RETURNING user_code, label, user_agent",
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .unwrap();
+        if let Some(row) = row {
+            return (row.get(0), row.get(1), row.get(2));
+        }
+        drop(conn);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the CLI never asked for a code");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cli_signs_in_with_the_device_flow() {
+    let Some(w) = world().await else { return };
+    let hub = w.serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+
+    // `ax login` shows the code and the page, and waits for the approval.
+    let (run, (user_code, label, user_agent)) = tokio::join!(
+        ax(&config, &hub, "", &["login", "--label", "test laptop"]),
+        approve_when_asked(&w),
+    );
+    assert!(run.error.is_none(), "{:?}", run.error);
+    let shown = format!("{}-{}", &user_code[..4], &user_code[4..]);
+    assert!(run.err.contains(&shown), "{}", run.err);
+    assert!(run.err.contains("/device?code="), "{}", run.err);
+    assert!(run.err.contains("Logged in"), "{}", run.err);
+    assert_eq!(label, "test laptop");
+    assert!(user_agent.unwrap().starts_with("ax-client/"));
+    let saved = Config::load(&config).unwrap();
+    let access = saved.owner_token.clone().unwrap();
+    let refresh = saved.refresh_token.clone().unwrap();
+    assert!(access.starts_with("axo_") && refresh.starts_with("axr_"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expires = saved.owner_token_expires.unwrap();
+    assert!(expires > now + 3000 && expires <= now + 3600, "{expires}");
+
+    // The token works, and status says how the CLI signed in.
+    ax_ok(&config, &hub, "", &["agents", "list"]).await;
+    let run = ax_ok(&config, &hub, "", &["--json", "status"]).await;
+    let status: Value = serde_json::from_str(&run.out).unwrap();
+    assert_eq!(status["owner"]["state"], "logged_in");
+    assert_eq!(status["owner"]["via"], "device");
+    let run = ax_ok(&config, &hub, "", &["tokens", "logins"]).await;
+    assert!(run.out.contains("test laptop"), "{}", run.out);
+    // Device tokens are not owner tokens to manage one by one.
+    let run = ax_ok(&config, &hub, "", &["--json", "tokens", "list"]).await;
+    let tokens: Value = serde_json::from_str(&run.out).unwrap();
+    assert!(
+        tokens
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| !access.starts_with(t["prefix"].as_str().unwrap())),
+        "{tokens}"
+    );
+    // A device sign-in can mint a long-lived token for automation.
+    let run = ax_ok(
+        &config,
+        &hub,
+        "",
+        &["tokens", "create", "--label", "ci", "--hours", "24"],
+    )
+    .await;
+    let ci = run.out.trim().to_owned();
+    assert!(ci.starts_with("axo_"), "{}", run.out);
+    Client::new(&hub)
+        .unwrap()
+        .with_token(&ci)
+        .unwrap()
+        .owner_tokens()
+        .await
+        .unwrap();
+
+    // Near its expiry the CLI renews the token before using it.
+    Config {
+        owner_token_expires: Some(now),
+        ..saved.clone()
+    }
+    .save(&config)
+    .unwrap();
+    ax_ok(&config, &hub, "", &["agents", "list"]).await;
+    let renewed = Config::load(&config).unwrap();
+    assert_ne!(renewed.owner_token, saved.owner_token);
+    assert_ne!(renewed.refresh_token, saved.refresh_token);
+    assert!(renewed.owner_token_expires.unwrap() > now + 3000);
+    // Another process that still holds the old refresh token rereads the
+    // config file instead of failing.
+    let stale = dir.path().join("stale.toml");
+    Config {
+        owner_token_expires: Some(now),
+        ..saved.clone()
+    }
+    .save(&stale)
+    .unwrap();
+    let racer = tokio::spawn({
+        let renewed = renewed.clone();
+        let stale = stale.clone();
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            renewed.save(&stale).unwrap();
+        }
+    });
+    let run = ax_ok(&stale, &hub, "", &["agents", "list"]).await;
+    racer.await.unwrap();
+    assert!(!run.err.contains("warning"), "{}", run.err);
+    assert_eq!(Config::load(&stale).unwrap(), renewed);
+
+    // Logging out with --revoke ends the sign-in on the hub.
+    let run = ax_ok(&config, &hub, "", &["logout", "--revoke"]).await;
+    assert!(run.err.contains("Revoked token"), "{}", run.err);
+    let left = Config::load(&config).unwrap();
+    assert_eq!(left.owner_token, None);
+    assert_eq!(left.refresh_token, None);
+    assert_eq!(left.owner_token_expires, None);
+    let old = Client::new(&hub)
+        .unwrap()
+        .with_token(renewed.owner_token.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(old.agents().await.unwrap_err().code(), Some("unauthorized"));
+    let err = Client::new(&hub)
+        .unwrap()
+        .refresh(renewed.refresh_token.as_deref().unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some("invalid_grant"));
+    // An ended sign-in can't renew: the CLI says to log in again.
+    Config {
+        owner_token_expires: Some(now),
+        ..renewed
+    }
+    .save(&config)
+    .unwrap();
+    let run = ax(&config, &hub, "", &["agents", "list"]).await;
+    assert!(run.err.contains("run `ax login`"), "{}", run.err);
+    assert_eq!(run.hint.map(|h| h.contains("ax login")), Some(true));
+
+    // A denied code stops the CLI.
+    let deny = async {
+        for _ in 0..200 {
+            let mut conn = w.hub.store().acquire().await.unwrap();
+            let done = ax_store::sqlx::query(
+                "UPDATE device_codes SET denied_at = now(),
+                        owner_id = (SELECT id FROM owners LIMIT 1)
+                 WHERE approved_at IS NULL AND denied_at IS NULL",
+            )
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+            if done.rows_affected() > 0 {
+                return;
+            }
+            drop(conn);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the CLI never asked for a code");
+    };
+    let (run, ()) = tokio::join!(ax(&config, &hub, "", &["login"]), deny);
+    assert!(run.error.unwrap().contains("denied"));
 }
 
 #[tokio::test]
