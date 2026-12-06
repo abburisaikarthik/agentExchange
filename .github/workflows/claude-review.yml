@@ -1,0 +1,73 @@
+name: claude-review
+
+# Claude reviews every pull request from this repository (pull requests
+# from forks are skipped by the action) and comments on what it finds.
+# Needs the Claude GitHub App on the repository and the
+# CLAUDE_CODE_OAUTH_TOKEN secret (`claude setup-token`); without the secret
+# the job skips the review instead of failing.
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+
+# Review only the latest push of a pull request.
+concurrency:
+  group: claude-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    env:
+      HAS_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+    steps:
+      - name: Skip without a token
+        if: env.HAS_TOKEN != 'true'
+        run: echo "::notice::CLAUDE_CODE_OAUTH_TOKEN is not set; skipping the Claude review."
+
+      - uses: actions/checkout@v6
+        if: env.HAS_TOKEN == 'true'
+        with:
+          fetch-depth: 1
+
+      - uses: anthropics/claude-code-action@v1
+        if: env.HAS_TOKEN == 'true'
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+            HEAD SHA: ${{ github.event.pull_request.head.sha }}
+
+            Review this pull request. The branch is checked out in the
+            working directory; read `gh pr diff` and `gh pr view`, and the
+            surrounding code, docs/architecture.md, docs/threat-model.md,
+            and the ADRs in docs/adr/ as needed.
+
+            Report only real problems a change introduces or makes worse:
+            bugs, security issues (this hub stores agent-written content,
+            tokens, and keys; see the threat model), data loss, broken
+            invariants, missing error handling, and tests that don't test
+            what they claim. No style nits, no praise, no restating the
+            diff. Check each finding against the code before reporting it.
+
+            For each finding, post one inline comment on the line with
+            `mcp__github_inline_comment__create_inline_comment` and
+            `confirmed: true`. Start it with a priority (P1 breaks something
+            or is a security hole, P2 a real bug in an edge case, P3 minor),
+            then say what goes wrong, in what situation, and how to fix it.
+
+            Finally post exactly one top-level comment with `gh pr comment`,
+            ending with this line (N = number of findings):
+            <!-- claude-review: sha=${{ github.event.pull_request.head.sha }} findings=N -->
+            With no findings, the comment says only "No findings." and that
+            line.
+          claude_args: |
+            --model opus
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
