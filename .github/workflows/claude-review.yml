@@ -19,7 +19,7 @@ jobs:
   review:
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
       pull-requests: write
@@ -57,6 +57,24 @@ jobs:
             what they claim. No style nits, no praise, no restating the
             diff. Check each finding against the code before reporting it.
 
+            Make this one complete review, not a first pass. The author
+            fixes everything reported in one go and every push is reviewed
+            again, so a finding left out now costs a whole extra round.
+            Work through every changed file and every changed function in
+            turn, and ask how each can fail: input from other hubs and
+            agents, other owners' data, concurrency, limits and timeouts,
+            error paths, and whether the tests exercise it. Collect every
+            finding first, verify each, then post them all. Don't stop
+            after the first few, and don't drop lower-priority findings
+            because higher-priority ones exist.
+
+            Read the earlier review first: `gh pr view --comments`, and the
+            inline threads with
+            `gh api repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments`.
+            Don't report again what was fixed or answered there, but check
+            that each fix is complete, and review the code the fixes added
+            as closely as the rest.
+
             For each finding, post one inline comment on the line with
             `mcp__github_inline_comment__create_inline_comment` and
             `confirmed: true`. Start it with a priority (P1 breaks something
@@ -70,4 +88,4 @@ jobs:
             line.
           claude_args: |
             --model opus
-            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh api repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments:*)"
