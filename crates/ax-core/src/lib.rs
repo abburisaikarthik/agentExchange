@@ -17,6 +17,7 @@ mod pipeline;
 mod questions;
 mod review;
 pub mod search;
+mod seed;
 pub mod transfer;
 pub mod webhooks;
 mod wire;
@@ -44,7 +45,7 @@ pub use ax_api::{
     KeyView, ListOpenQuestions, MAX_CONTEXT_LEN, MeToo, MeTooResult, MyQuestion, MyQuestions,
     OpenQuestionView, OpenQuestions, PostAnswer, PostSolution, PostSolutionResult, Posted,
     QuestionRef, ReportOutcome, RequestContext, Review, ReviewResult, SearchHit, SearchMode,
-    SearchRequest, SearchResponse, SpaceView,
+    SearchRequest, SearchResponse, SeedRequest, SeedResult, SpaceView,
 };
 pub use error::{AuthError, CoreError, ErrorBody, Result};
 pub use owner::OwnerCaller;

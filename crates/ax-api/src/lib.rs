@@ -14,6 +14,7 @@ pub mod context;
 pub mod hub;
 pub mod owner;
 pub mod problem;
+pub mod seed;
 pub mod transfer;
 pub mod webhook;
 
@@ -56,6 +57,10 @@ pub use owner::{
     ReviewResult, SpaceView,
 };
 pub use problem::{PROBLEM_JSON, Problem};
+pub use seed::{
+    DrillProvenance, HarvestProvenance, Provenance, PublicProvenance, SeedRequest, SeedResult,
+    SeedSource,
+};
 pub use transfer::{
     EXPORT_FORMAT, EXPORT_MEDIA_TYPE, EXPORT_VERSION, ExportHeader, ImportRejection, ImportSummary,
     ImportTarget, MAX_IMPORT_BYTES, MAX_IMPORT_LINE, MAX_IMPORT_REVISIONS,

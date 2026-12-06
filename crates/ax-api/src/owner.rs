@@ -131,6 +131,25 @@ pub struct HeldRecord {
     /// The held body, as the scanner left it.
     #[cfg_attr(feature = "openapi", schema(value_type = Object))]
     pub body: Value,
+    /// Where the content came from: `live`, `harvested`, `drill`, or
+    /// `public`. Anything but `live` is held for review whatever the
+    /// scanner found (ADR-0028).
+    #[serde(default = "live")]
+    pub source: String,
+    /// The record's license (SPDX).
+    #[serde(default)]
+    pub license: String,
+    /// The page a `public` record's facts came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    /// How a seeded record was produced (harvest episode, drill run,
+    /// public import).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<crate::seed::Provenance>,
+}
+
+fn live() -> String {
+    "live".to_owned()
 }
 
 /// An owner's decision on a quarantined record.

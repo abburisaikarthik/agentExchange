@@ -473,6 +473,14 @@ async fn held_view(
             .unwrap_or_default(),
         held_at: rfc3339(p.created_at),
         findings: p.findings,
+        source: p.source,
+        license: p.license,
+        source_url: p.source_url,
+        // A row this hub wrote; one it can't read is left out rather than
+        // failing the whole queue.
+        provenance: p
+            .provenance
+            .and_then(|v| serde_json::from_value::<ax_api::Provenance>(v).ok()),
     })
 }
 

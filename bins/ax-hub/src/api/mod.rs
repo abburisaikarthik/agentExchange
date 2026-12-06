@@ -204,6 +204,7 @@ impl Modify for Security {
         owner::review_queue,
         owner::held_record,
         owner::review,
+        owner::seed,
         transfer::export_space,
         transfer::import,
         webhooks::list,
@@ -307,6 +308,7 @@ pub fn routes() -> Router<Arc<Hub>> {
         )
         .route("/v1/owner/tokens/{id}", delete(owner::revoke_token))
         .route("/v1/owner/review", get(owner::review_queue))
+        .route("/v1/owner/seeds", post(owner::seed))
         .route(
             "/v1/owner/review/{id}",
             get(owner::held_record).post(owner::review),

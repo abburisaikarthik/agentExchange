@@ -66,7 +66,7 @@ impl Hub {
 
     /// Published questions in `spaces` whose primary signature equals the
     /// new question's. Serializes concurrent writers of the same signature.
-    async fn duplicates(
+    pub(crate) async fn duplicates(
         conn: &mut PgConnection,
         prepared: &Prepared,
         spaces: &[Uuid],

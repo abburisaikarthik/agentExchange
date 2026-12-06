@@ -14,6 +14,7 @@ pub mod owner_auth;
 pub mod quarantine;
 pub mod records;
 pub mod search;
+pub mod seeds;
 pub mod signals;
 #[cfg(feature = "testing")]
 pub mod testing;
