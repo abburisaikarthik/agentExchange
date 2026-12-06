@@ -13,6 +13,8 @@ ax-client.workspace = true
 ax-crypto.workspace = true
 ax-scan.workspace = true
 ax-schema.workspace = true
+ax-sig.workspace = true
+blake3.workspace = true
 clap.workspace = true
 dirs.workspace = true
 reqwest.workspace = true
@@ -23,6 +25,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util"] }
 toml.workspace = true
+toml_edit.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true

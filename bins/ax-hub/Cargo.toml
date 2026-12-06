@@ -42,6 +42,7 @@ ax.workspace = true
 ax-client.workspace = true
 ax-store = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
+toml.workspace = true
 # A software passkey for the sign-in tests.
 p256.workspace = true
 sha2.workspace = true

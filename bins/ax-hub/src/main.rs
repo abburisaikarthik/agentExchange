@@ -265,7 +265,7 @@ async fn load_embedder(name: &str, cache: Option<PathBuf>) -> Result<Arc<dyn Emb
     Ok(Arc::new(embedder))
 }
 
-/// Federation settings from the command line (ADR-0027).
+/// Federation settings from the command line (ADR-0028).
 fn federation_options(args: &Serve) -> Result<ax_hub::FedOptions, BoxError> {
     // Peers sign their requests to the public URL; without one, to
     // `http://<Host>`.

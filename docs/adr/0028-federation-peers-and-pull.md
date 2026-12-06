@@ -1,4 +1,4 @@
-# ADR-0027: Federation: per-owner peers, pinned keys, a commit-ordered feed, and pulling
+# ADR-0028: Federation: per-owner peers, pinned keys, a commit-ordered feed, and pulling
 
 Status: Accepted (2026-12-06)
 

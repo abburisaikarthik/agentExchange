@@ -1,6 +1,6 @@
 //! The agentExchange hub server: `/v1` REST + OpenAPI and `/mcp` over
 //! `ax-core` (ADR-0010), owner sign-in (ADR-0025), the owner web UI
-//! (ADR-0026), and `/fed/v1` for peer hubs over `ax-fed` (ADR-0027).
+//! (ADR-0026), and `/fed/v1` for peer hubs over `ax-fed` (ADR-0028).
 //!
 //! [`app`] builds the router with its middleware, so tests drive the same
 //! stack the binary serves.

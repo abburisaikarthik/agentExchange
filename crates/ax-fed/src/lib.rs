@@ -1,4 +1,4 @@
-//! Federation protocol `fed/v1` (ADR-0018, ADR-0027): peers, the feed,
+//! Federation protocol `fed/v1` (ADR-0018, ADR-0028): peers, the feed,
 //! signed requests between hubs, and pulling.
 //!
 //! - **Peers** are per owner. Adding one pins the keys its

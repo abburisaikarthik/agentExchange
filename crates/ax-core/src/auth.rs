@@ -195,7 +195,7 @@ pub enum OwnerCredential {
         expires_at: OffsetDateTime,
     },
     /// The hub itself, working for the owner (pulling from the owner's
-    /// peers, ADR-0027). Never a request's credential, and never fresh.
+    /// peers, ADR-0028). Never a request's credential, and never fresh.
     System,
 }
 

@@ -1,4 +1,4 @@
--- Federation, M6 (ADR-0018, ADR-0027, fed/v1).
+-- Federation, M6 (ADR-0018, ADR-0028, fed/v1).
 --
 -- Peers are per owner: an owner pins another hub's keys, says which of
 -- their spaces it may read (public ones unless they list others; never
@@ -118,7 +118,7 @@ ORDER BY v.seq;
 -- Outcome reports that arrived as records from other hubs (federation or
 -- an export file). One counts per reporting agent of the origin hub and
 -- answer, the latest winning, weighted by the importing owner's trust in
--- the origin (ADR-0007, ADR-0027).
+-- the origin (ADR-0007, ADR-0028).
 CREATE TABLE peer_outcomes (
     answer_id         text NOT NULL REFERENCES records (id),
     origin            text NOT NULL CHECK (origin ~ '^h_[a-z2-7]{26}$'),

@@ -1,4 +1,4 @@
-//! Federation between hubs (`fed/v1`, ADR-0018, ADR-0027): the feed a
+//! Federation between hubs (`fed/v1`, ADR-0018, ADR-0028): the feed a
 //! peer reads, and the owner's peer settings.
 //!
 //! Every `/fed/v1` request is signed with RFC 9421 HTTP Message

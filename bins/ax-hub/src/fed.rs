@@ -1,4 +1,4 @@
-//! `/fed/v1`: what this hub serves its peers (ADR-0027). Every request is
+//! `/fed/v1`: what this hub serves its peers (ADR-0028). Every request is
 //! signed with RFC 9421 HTTP Message Signatures by a key the hub's owner
 //! pinned when adding the peer; anything else is 401. Each peer hub has its
 //! own request budget.

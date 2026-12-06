@@ -1,4 +1,4 @@
-//! Peer hubs (ADR-0027), for owner tokens: which hubs may read the
+//! Peer hubs (ADR-0028), for owner tokens: which hubs may read the
 //! owner's feed, with which keys, and which are pulled into which space.
 
 use std::sync::Arc;
