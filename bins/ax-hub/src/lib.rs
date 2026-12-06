@@ -14,6 +14,7 @@ use std::{sync::Arc, time::Duration};
 use ax_core::Hub;
 use axum::{
     Router,
+    extract::DefaultBodyLimit,
     http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
@@ -29,6 +30,11 @@ use crate::problem::Problem;
 pub const MAX_BODY: usize = 1024 * 1024;
 /// Longest a request may run; past it the hub answers 503 `timeout`.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest body of an import ([`ax_api::MAX_IMPORT_BYTES`]).
+pub const MAX_BULK_BODY: usize = ax_api::MAX_IMPORT_BYTES;
+/// Longest an export or import may take to answer. (An export's body
+/// streams after the answer starts.)
+pub const BULK_TIMEOUT: Duration = Duration::from_mins(15);
 
 async fn not_found() -> Response {
     Problem::new(StatusCode::NOT_FOUND, "not_found", "no such endpoint").into_response()
@@ -64,17 +70,27 @@ pub fn app(hub: Arc<Hub>) -> Router {
 pub fn app_with(hub: Arc<Hub>, options: Options) -> Router {
     let mcp = middleware::from_fn(mcp::require_agent)
         .layer(mcp::service(Arc::clone(&hub), options.allowed_hosts));
+    let bulk = api::bulk_routes()
+        .layer(DefaultBodyLimit::disable())
+        .layer(RequestBodyLimitLayer::new(MAX_BULK_BODY))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            BULK_TIMEOUT,
+        ));
     api::routes()
         .nest_service("/mcp", mcp)
-        .fallback(not_found)
-        .layer(middleware::from_fn_with_state(
-            auth::AuthState::new(Arc::clone(&hub), options.rate),
-            auth::authenticate,
-        ))
         .layer(RequestBodyLimitLayer::new(MAX_BODY))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::SERVICE_UNAVAILABLE,
             REQUEST_TIMEOUT,
+        ))
+        .merge(bulk)
+        .fallback(not_found)
+        // Authentication runs before any body is read, so an unknown token
+        // can't make the hub buffer an import.
+        .layer(middleware::from_fn_with_state(
+            auth::AuthState::new(Arc::clone(&hub), options.rate),
+            auth::authenticate,
         ))
         // Outside the limit and timeout layers, so their bare errors leave
         // as problem documents too.

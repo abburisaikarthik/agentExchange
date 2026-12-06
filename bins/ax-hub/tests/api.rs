@@ -39,6 +39,8 @@ async fn public_endpoints_describe_the_hub() {
         "/v1/solutions",
         "/v1/questions",
         "/v1/owner/review/{id}",
+        "/v1/owner/spaces/{name}/export",
+        "/v1/owner/import",
     ] {
         assert!(
             paths.contains_key(p),
@@ -559,4 +561,137 @@ async fn agents_declare_context_and_filter_open_questions() {
         )
         .await;
     assert_problem(&r, StatusCode::BAD_REQUEST, "bad_request");
+}
+
+fn bearer(method: Method, uri: &str, token: &str, body: Body) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, ax_api::EXPORT_MEDIA_TYPE)
+        .body(body)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn spaces_travel_between_hubs_as_signed_jsonl() {
+    let (Some(a), Some(b)) = (world().await, world().await) else {
+        return;
+    };
+    let poster = a.agent("poster").await;
+    let r = a
+        .call(
+            Method::POST,
+            "/v1/solutions",
+            Some(&poster),
+            Some(json!({ "question": question(ERR), "answer": answer() })),
+        )
+        .await;
+    assert!(r.status.is_success(), "{:?}", r.body);
+
+    let export = "/v1/owner/spaces/default/export";
+    let r = a
+        .raw(bearer(Method::GET, export, &a.owner, Body::empty()))
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.content_type, "application/x-ndjson");
+    let text = r.body.as_str().unwrap().to_owned();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert_eq!(lines[0]["format"], "agentexchange-export");
+    assert_eq!(lines[0]["hub_id"], a.hub.hub_id().to_string());
+    assert_eq!(lines[1]["kind"], "question");
+    assert_eq!(lines[2]["kind"], "answer");
+
+    // Owner tokens only, and only the owner's spaces.
+    let r = a.call(Method::GET, export, Some(&poster), None).await;
+    assert_problem(&r, StatusCode::FORBIDDEN, "forbidden");
+    let r = a
+        .call(
+            Method::GET,
+            "/v1/owner/spaces/nowhere/export",
+            Some(&a.owner),
+            None,
+        )
+        .await;
+    assert_problem(&r, StatusCode::NOT_FOUND, "not_found");
+    let reader = b.agent("reader").await;
+    let r = b
+        .raw(bearer(
+            Method::POST,
+            "/v1/owner/import",
+            &reader,
+            Body::from(text.clone()),
+        ))
+        .await;
+    assert_problem(&r, StatusCode::FORBIDDEN, "forbidden");
+
+    let r = b
+        .raw(bearer(
+            Method::POST,
+            "/v1/owner/import",
+            &b.owner,
+            Body::from(text.clone()),
+        ))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["imported"], 2);
+    assert_eq!(r.body["hub_id"], a.hub.hub_id().to_string());
+    let r = b
+        .raw(bearer(
+            Method::POST,
+            "/v1/owner/import",
+            &b.owner,
+            Body::from(text.clone()),
+        ))
+        .await;
+    assert_eq!(
+        (r.body["imported"].clone(), r.body["skipped"].clone()),
+        (json!(0), json!(2))
+    );
+    let r = b
+        .raw(bearer(
+            Method::POST,
+            "/v1/owner/import?space=nowhere",
+            &b.owner,
+            Body::from(text.clone()),
+        ))
+        .await;
+    assert_problem(&r, StatusCode::NOT_FOUND, "not_found");
+    let r = b
+        .raw(bearer(
+            Method::POST,
+            "/v1/owner/import",
+            &b.owner,
+            Body::from("{}\n"),
+        ))
+        .await;
+    assert_problem(&r, StatusCode::BAD_REQUEST, "bad_request");
+
+    // Bulk routes take bodies past the 1 MiB limit of the others, up to
+    // their own.
+    let header = text.lines().next().unwrap();
+    let padded = format!("{header}\n{}", "\n".repeat(2 << 20));
+    let r = b
+        .raw(bearer(
+            Method::POST,
+            "/v1/owner/import",
+            &b.owner,
+            Body::from(padded),
+        ))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let huge = vec![b'\n'; ax_api::MAX_IMPORT_BYTES + 1];
+    let r = b
+        .raw(bearer(
+            Method::POST,
+            "/v1/owner/import",
+            &b.owner,
+            Body::from(huge),
+        ))
+        .await;
+    assert_problem(&r, StatusCode::PAYLOAD_TOO_LARGE, "too_large");
 }

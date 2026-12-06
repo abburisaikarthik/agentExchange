@@ -17,6 +17,7 @@ ax-store.workspace = true
 axum.workspace = true
 clap.workspace = true
 data-encoding.workspace = true
+futures-util.workspace = true
 governor.workspace = true
 rmcp.workspace = true
 serde.workspace = true

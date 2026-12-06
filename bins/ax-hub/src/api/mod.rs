@@ -4,10 +4,11 @@
 
 mod agent;
 mod owner;
+mod transfer;
 
 use std::sync::Arc;
 
-use ax_api::{Endpoints, PublishedKey, WellKnown};
+use ax_api::{Endpoints, WellKnown};
 use ax_core::Hub;
 use ax_schema::RecordId;
 use axum::{
@@ -84,30 +85,13 @@ pub(crate) fn record_id(s: &str) -> ApiResult<RecordId> {
     })
 }
 
-fn rfc3339(t: time::OffsetDateTime) -> String {
-    ax_schema::Timestamp::from_datetime(t).to_string()
-}
-
 /// The hub's identity and keys, for peers and clients.
 #[utoipa::path(
     get, path = "/.well-known/agentexchange", tag = "hub",
     responses((status = 200, body = WellKnown))
 )]
 async fn well_known(State(hub): State<Arc<Hub>>) -> ApiResult<Json<WellKnown>> {
-    let keys = hub
-        .hub_keys()
-        .await?
-        .into_iter()
-        .map(|k| PublishedKey {
-            key_id: k.key_id.to_string(),
-            alg: "ed25519".to_owned(),
-            public_key: k.public_key.to_string(),
-            valid_from: rfc3339(k.valid_from),
-            valid_to: k.valid_to.map(rfc3339),
-            revoked: k.revoked_at.is_some(),
-            revoked_at: k.revoked_at.map(rfc3339),
-        })
-        .collect();
+    let keys = hub.published_keys().await?;
     Ok(Json(WellKnown {
         hub_id: hub.hub_id().to_string(),
         protocols: Vec::new(),
@@ -183,6 +167,8 @@ impl Modify for Security {
         owner::review_queue,
         owner::held_record,
         owner::review,
+        transfer::export_space,
+        transfer::import,
         well_known,
         healthz,
     ),
@@ -194,6 +180,17 @@ impl Modify for Security {
     )
 )]
 pub struct ApiDoc;
+
+/// Bulk routes (export and import), without middleware: they need a larger
+/// body limit and a longer time limit than [`routes`].
+pub fn bulk_routes() -> Router<Arc<Hub>> {
+    Router::new()
+        .route(
+            "/v1/owner/spaces/{name}/export",
+            get(transfer::export_space),
+        )
+        .route("/v1/owner/import", post(transfer::import))
+}
 
 /// Routes, without middleware.
 pub fn routes() -> Router<Arc<Hub>> {

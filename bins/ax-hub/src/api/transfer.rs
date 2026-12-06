@@ -1,0 +1,137 @@
+//! Export and import of one space as signed JSONL (`fed/v1` section 8).
+//! Owner tokens only. These routes get a larger body limit and a longer
+//! time limit than the rest of `/v1` (see [`crate::app_with`]).
+
+use std::sync::Arc;
+
+use ax_api::{EXPORT_MEDIA_TYPE, ImportSummary, ImportTarget};
+use ax_core::{ExportCursor, Hub};
+use axum::{
+    Json,
+    body::{Body as HttpBody, Bytes},
+    extract::{FromRequest, Request, State, rejection::BytesRejection},
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use futures_util::stream;
+
+use super::{Id, Params};
+use crate::{
+    auth::OwnerAuth,
+    problem::{ApiResult, Problem, code_for},
+};
+
+/// A raw request body whose rejections are problem documents.
+#[derive(Debug)]
+pub struct RawBody(pub Bytes);
+
+impl<S: Send + Sync> FromRequest<S> for RawBody {
+    type Rejection = Problem;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Problem> {
+        Bytes::from_request(req, state)
+            .await
+            .map(Self)
+            .map_err(|r: BytesRejection| {
+                Problem::new(r.status(), code_for(r.status()), r.body_text())
+            })
+    }
+}
+
+/// One line of JSON.
+fn line(value: &impl serde::Serialize) -> Result<Bytes, serde_json::Error> {
+    let mut out = serde_json::to_vec(value)?;
+    out.push(b'\n');
+    Ok(Bytes::from(out))
+}
+
+/// Stream the cursor's pages as JSON lines.
+fn lines(
+    cursor: ExportCursor,
+) -> impl futures_util::Stream<Item = Result<Bytes, ax_core::CoreError>> + Send + 'static {
+    stream::try_unfold(cursor, |mut cursor| async move {
+        let Some(page) = cursor.next_page().await? else {
+            return Ok(None);
+        };
+        let mut chunk = Vec::new();
+        for envelope in &page {
+            serde_json::to_writer(&mut chunk, envelope)
+                .map_err(|e| ax_core::CoreError::Internal(e.to_string()))?;
+            chunk.push(b'\n');
+        }
+        Ok(Some((Bytes::from(chunk), cursor)))
+    })
+}
+
+/// Export one of the owner's spaces: a header line, then every signed
+/// revision of the records this hub created there, in commit order.
+/// Deleted records contribute only their tombstone; held and rejected
+/// records nothing. The file is one consistent snapshot.
+#[utoipa::path(
+    get, path = "/v1/owner/spaces/{name}/export", tag = "owner",
+    params(("name" = String, Path, description = "Space name")),
+    responses(
+        (status = 200, description = "The export file: an `ExportHeader` line, then one signed revision envelope per line.",
+         content_type = "application/x-ndjson", body = String),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
+    ),
+    security(("owner_token" = []))
+)]
+pub async fn export_space(
+    State(hub): State<Arc<Hub>>,
+    OwnerAuth(owner): OwnerAuth,
+    Id(name): Id<String>,
+) -> ApiResult<Response> {
+    let export = hub.export_space(&owner, &name).await?;
+    let header = line(&export.header).map_err(|e| ax_core::CoreError::Internal(e.to_string()))?;
+    let first = stream::once(async move { Ok::<_, ax_core::CoreError>(header) });
+    let body = HttpBody::from_stream(futures_util::StreamExt::chain(
+        first,
+        lines(export.revisions),
+    ));
+    let mut res = (StatusCode::OK, body).into_response();
+    let headers = res.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(EXPORT_MEDIA_TYPE),
+    );
+    // Space names are lowercase letters, digits, and dashes.
+    if let Ok(v) = HeaderValue::from_str(&format!(
+        "attachment; filename=\"{}.axexport.jsonl\"",
+        export.header.space
+    )) {
+        headers.insert(header::CONTENT_DISPOSITION, v);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(res)
+}
+
+/// Import an export file into one of the owner's spaces. Each revision is
+/// verified against the exporting hub's identity key, validated against
+/// its kind's schema, and re-scanned by this hub; flagged revisions are
+/// held for review. Importing the same file again changes nothing.
+/// Revisions refused one by one are listed in the summary; a file past the
+/// size limits, or without a trustworthy header, is refused whole.
+#[utoipa::path(
+    post, path = "/v1/owner/import", tag = "owner",
+    params(ImportTarget),
+    request_body(content = String, content_type = "application/x-ndjson",
+                 description = "An export file (at most 64 MiB, lines of at most 1 MiB, 50 000 revisions)."),
+    responses(
+        (status = 200, body = ImportSummary),
+        (status = 413, body = ax_api::Problem, content_type = "application/problem+json"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
+    ),
+    security(("owner_token" = []))
+)]
+pub async fn import(
+    State(hub): State<Arc<Hub>>,
+    OwnerAuth(owner): OwnerAuth,
+    Params(target): Params<ImportTarget>,
+    RawBody(file): RawBody,
+) -> ApiResult<Json<ImportSummary>> {
+    Ok(Json(
+        hub.import_file(&owner, target.space.as_deref(), &file)
+            .await?,
+    ))
+}
