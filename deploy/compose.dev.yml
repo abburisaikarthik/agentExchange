@@ -1,6 +1,7 @@
 # Development stack: Postgres and the hub.
 # Start: docker compose -f deploy/compose.dev.yml up -d --build
-# The first boot prints a one-time owner token:
+# The first boot logs a one-time setup token; enter it at
+# http://localhost:8080/setup to create the owner's passkey:
 #   docker compose -f deploy/compose.dev.yml logs hub
 name: agentexchange-dev
 
@@ -36,7 +37,8 @@ services:
       # The hashing embedder needs no model download; set granite to try
       # real search quality (the model is cached in hub-data).
       AX_EMBEDDER: hash
-      AX_OWNER_NAME: dev
+      # Passkeys are bound to this origin: open the UI at exactly this URL.
+      AX_PUBLIC_URL: http://localhost:8080
       RUST_LOG: info,tower_http=debug
     ports:
       - "127.0.0.1:8080:8080"
