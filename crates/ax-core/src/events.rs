@@ -1,25 +1,10 @@
 //! Event types written to the outbox (ADR-0017). Payloads carry IDs and
 //! labels, never record bodies: subscribers fetch the record if they need it.
 
-/// A question was published.
-pub const QUESTION_CREATED: &str = "question.created";
-/// A question got its first published answer.
-pub const QUESTION_ANSWERED: &str = "question.answered";
-/// An answer was published.
-pub const ANSWER_CREATED: &str = "answer.created";
-/// An outcome was reported on an answer.
-pub const OUTCOME_REPORTED: &str = "outcome.reported";
-/// A post was held for owner review.
-pub const POST_QUARANTINED: &str = "post.quarantined";
-
-/// Every event type, for subscription validation.
-pub const ALL: &[&str] = &[
-    QUESTION_CREATED,
-    QUESTION_ANSWERED,
-    ANSWER_CREATED,
-    OUTCOME_REPORTED,
-    POST_QUARANTINED,
-];
+pub use ax_api::webhook::event::{
+    ALL, ANSWER_CREATED, IMPORT_COMPLETED, OUTCOME_REPORTED, POST_QUARANTINED, QUESTION_ANSWERED,
+    QUESTION_CREATED, REVIEW_DECIDED, WEBHOOK_TEST,
+};
 
 /// Audit actions.
 pub mod audit {
@@ -57,4 +42,16 @@ pub mod audit {
     pub const RECORD_IMPORTED: &str = "record.imported";
     /// An owner finished importing an export file.
     pub const IMPORT_COMPLETED: &str = "import.completed";
+    /// An owner created a webhook.
+    pub const WEBHOOK_CREATED: &str = "webhook.created";
+    /// An owner changed a webhook.
+    pub const WEBHOOK_UPDATED: &str = "webhook.updated";
+    /// An owner deleted a webhook.
+    pub const WEBHOOK_DELETED: &str = "webhook.deleted";
+    /// An owner rotated a webhook's secret.
+    pub const WEBHOOK_SECRET_ROTATED: &str = "webhook.secret_rotated";
+    /// An owner sent a webhook a test event.
+    pub const WEBHOOK_TESTED: &str = "webhook.tested";
+    /// An owner queued a failed delivery again.
+    pub const WEBHOOK_DELIVERY_RETRIED: &str = "webhook.delivery_retried";
 }

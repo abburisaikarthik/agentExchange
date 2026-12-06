@@ -6,6 +6,7 @@ use ax_schema::{Envelope, KindName, RecordId, Timestamp, UnsignedEnvelope};
 use ax_store::{
     audit::{self, ActorKind, NewEntry},
     identity,
+    outbox::{self, NewEvent},
     quarantine::{self, Decision},
     records::{self, RecordRow, RecordStatus},
 };
@@ -45,11 +46,7 @@ impl Hub {
         }
         let held_rev = row.head_rev;
         let actor = owner_id.to_string();
-        let (decision, action) = match &review {
-            Review::Approve => (Decision::Approved, events::audit::REVIEW_APPROVED),
-            Review::Redact { .. } => (Decision::Redacted, events::audit::REVIEW_REDACTED),
-            Review::Reject => (Decision::Rejected, events::audit::REVIEW_REJECTED),
-        };
+        let (decision, action, decided) = decision_of(&review);
         quarantine::decide(&mut tx, id, held_rev, decision, owner_id, note).await?;
 
         let row = match review {
@@ -109,6 +106,7 @@ impl Hub {
                 row
             }
         };
+        decided_event(&mut tx, owner_id, &row, decided, held_rev).await?;
         audit::append(
             &mut tx,
             NewEntry {
@@ -196,6 +194,57 @@ impl Hub {
         self.on_published(&mut *conn, &row, &body, credit).await?;
         Ok(row)
     }
+}
+
+/// The stored decision, its audit action, and its name in events.
+const fn decision_of(review: &Review) -> (Decision, &'static str, &'static str) {
+    match review {
+        Review::Approve => (
+            Decision::Approved,
+            events::audit::REVIEW_APPROVED,
+            "approved",
+        ),
+        Review::Redact { .. } => (
+            Decision::Redacted,
+            events::audit::REVIEW_REDACTED,
+            "redacted",
+        ),
+        Review::Reject => (
+            Decision::Rejected,
+            events::audit::REVIEW_REJECTED,
+            "rejected",
+        ),
+    }
+}
+
+/// Tell the owner's webhooks how a review went (`review.decided`).
+async fn decided_event(
+    conn: &mut ax_store::sqlx::PgConnection,
+    owner_id: Uuid,
+    row: &RecordRow,
+    decision: &str,
+    held_rev: u32,
+) -> Result<()> {
+    let record = row.id.to_string();
+    outbox::enqueue(
+        conn,
+        NewEvent {
+            event_type: events::REVIEW_DECIDED,
+            owner_id,
+            record_id: Some(&record),
+            payload: &json!({
+                "id": record,
+                "kind": row.kind,
+                "space": row.space_id,
+                "decision": decision,
+                "rev": held_rev,
+                "new_rev": row.head_rev,
+                "status": crate::wire::status(row.status),
+            }),
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 fn kind_of(row: &RecordRow) -> Result<KindName> {

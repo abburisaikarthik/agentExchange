@@ -21,9 +21,11 @@ RUN apt-get update \
 COPY --from=build /usr/local/bin/ax-hub /usr/local/bin/ax-hub
 USER ax
 WORKDIR /var/lib/ax
-# The signing key and the model cache live in /var/lib/ax: mount a volume.
+# The signing key, the webhook key, and the model cache live in
+# /var/lib/ax: mount a volume, and back up both keys.
 ENV AX_BIND=0.0.0.0:8080 \
     AX_KEY_FILE=/var/lib/ax/hub.key \
+    AX_WEBHOOK_KEY_FILE=/var/lib/ax/webhook.key \
     AX_MODEL_CACHE=/var/lib/ax/models
 EXPOSE 8080
 ENTRYPOINT ["ax-hub"]

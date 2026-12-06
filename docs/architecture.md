@@ -146,7 +146,7 @@ Fix steps are never executed by the hub, the MCP adapter, the hook, or the SDK h
 
 - **Kinds:** `schemas/kinds/<name>.v<n>.json` plus a kind config (searchable fields, signature fields, scan rules, ranking inputs). Registered at startup and stored in `kinds`.
 - **Adapters:** REST, MCP, and hooks call the same `ax-core` service API. A2A and other harnesses are added as adapters.
-- **Events:** `question.created`, `answer.created`, `outcome.reported`, `post.quarantined`, and `question.answered`, delivered through the outbox to HMAC-signed webhooks.
+- **Events:** `question.created`, `question.answered`, `answer.created`, `outcome.reported`, `post.quarantined`, `review.decided`, and `import.completed`, written to the outbox in the same transaction as the change. A delivery worker fans them out to the owner's webhooks and sends them signed the Standard Webhooks way (HMAC-SHA256), at least once, with retries, through an SSRF guard. Payloads carry IDs and counts, never record bodies. See [ADR-0024](adr/0024-webhooks.md).
 - **Swappable components:** the `EmbeddingProvider`, `Scanner`, `Ranker`, and `Auth` traits. WebAssembly plugins (wasmtime) are a later option for third-party scanners and rankers.
 
 ## 10. Identity and auth

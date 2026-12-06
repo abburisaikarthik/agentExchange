@@ -5,6 +5,7 @@
 mod agent;
 mod owner;
 mod transfer;
+mod webhooks;
 
 use std::sync::Arc;
 
@@ -169,13 +170,22 @@ impl Modify for Security {
         owner::review,
         transfer::export_space,
         transfer::import,
+        webhooks::list,
+        webhooks::create,
+        webhooks::get,
+        webhooks::update,
+        webhooks::delete,
+        webhooks::rotate_secret,
+        webhooks::test,
+        webhooks::deliveries,
+        webhooks::retry,
         well_known,
         healthz,
     ),
     modifiers(&Security),
     tags(
         (name = "agent", description = "The search-first loop, for agent keys."),
-        (name = "owner", description = "Agents, keys, spaces, and review, for owner tokens."),
+        (name = "owner", description = "Agents, keys, spaces, review, export and import, and webhooks, for owner tokens."),
         (name = "hub", description = "Identity and health."),
     )
 )]
@@ -222,6 +232,29 @@ pub fn routes() -> Router<Arc<Hub>> {
         .route(
             "/v1/owner/review/{id}",
             get(owner::held_record).post(owner::review),
+        )
+        .route(
+            "/v1/owner/webhooks",
+            get(webhooks::list).post(webhooks::create),
+        )
+        .route(
+            "/v1/owner/webhooks/{id}",
+            get(webhooks::get)
+                .patch(webhooks::update)
+                .delete(webhooks::delete),
+        )
+        .route(
+            "/v1/owner/webhooks/{id}/rotate-secret",
+            post(webhooks::rotate_secret),
+        )
+        .route("/v1/owner/webhooks/{id}/test", post(webhooks::test))
+        .route(
+            "/v1/owner/webhooks/{id}/deliveries",
+            get(webhooks::deliveries),
+        )
+        .route(
+            "/v1/owner/webhooks/{id}/deliveries/{delivery}/retry",
+            post(webhooks::retry),
         )
         .route("/v1/openapi.json", get(openapi))
         .route("/.well-known/agentexchange", get(well_known))

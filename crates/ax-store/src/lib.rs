@@ -16,6 +16,7 @@ pub mod search;
 pub mod signals;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod webhooks;
 
 use sqlx::{
     PgPool, Postgres, Transaction,
