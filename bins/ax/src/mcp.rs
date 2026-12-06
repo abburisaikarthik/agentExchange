@@ -10,7 +10,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use ax_api::RequestContext;
+use ax_api::{ContextError, RequestContext};
 use rmcp::{
     ErrorData, RoleClient, RoleServer, ServerHandler, ServiceExt as _,
     model::{
@@ -39,6 +39,9 @@ pub enum BridgeError {
     /// The agent key can't be sent in a header.
     #[error("the agent key is not a valid header value")]
     Key,
+    /// A declared context value can't be sent.
+    #[error(transparent)]
+    Context(#[from] ContextError),
     /// Connecting to the hub's `/mcp` failed.
     #[error("could not connect to the hub's MCP endpoint {url}: {reason}")]
     Connect {
@@ -90,23 +93,29 @@ pub fn endpoint(hub: &str) -> Result<String, BridgeError> {
 /// Connect to the hub's `/mcp` as an MCP client.
 ///
 /// # Errors
-/// [`BridgeError`] if the URL, key, or connection fails.
+/// [`BridgeError`] if the URL, key, context, or connection fails.
 pub async fn connect(opts: &Options) -> Result<RunningService<RoleClient, ()>, BridgeError> {
     let url = endpoint(&opts.hub)?;
     let key = opts.key.trim();
     if HeaderValue::from_str(&format!("Bearer {key}")).is_err() {
         return Err(BridgeError::Key);
     }
-    let headers: HashMap<HeaderName, HeaderValue> = opts
-        .context
+    // The fields are public, so check them again rather than drop a value.
+    let context = RequestContext::new(
+        opts.context.model.as_deref(),
+        opts.context.harness.as_deref(),
+        opts.context.project.as_deref(),
+    )?;
+    let headers = context
         .headers()
-        .filter_map(|(name, value)| {
-            Some((
-                HeaderName::from_static(name),
-                HeaderValue::from_str(value).ok()?,
-            ))
+        .map(|(name, value)| {
+            // Validated: printable ASCII, so always a valid header value.
+            let value = HeaderValue::from_str(value).map_err(|_| ContextError {
+                field: name.trim_start_matches("x-ax-"),
+            })?;
+            Ok((HeaderName::from_static(name), value))
         })
-        .collect();
+        .collect::<Result<HashMap<_, _>, ContextError>>()?;
     let config = StreamableHttpClientTransportConfig::with_uri(url.clone())
         .auth_header(key.to_owned())
         .custom_headers(headers);
@@ -224,6 +233,23 @@ pub async fn serve_stdio(opts: &Options) -> Result<(), BridgeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn invalid_context_is_refused_not_dropped() {
+        let opts = Options {
+            hub: "http://127.0.0.1:9".into(),
+            key: "ax_testkey".into(),
+            context: RequestContext {
+                project: Some("billing\napi".into()),
+                ..RequestContext::default()
+            },
+        };
+        let err = connect(&opts).await.unwrap_err();
+        assert!(
+            matches!(err, BridgeError::Context(ContextError { field: "project" })),
+            "{err:?}"
+        );
+    }
 
     #[test]
     fn the_endpoint_is_under_the_base_path() {
