@@ -337,5 +337,8 @@ jobs:
           AX_VERSION=ci AX_HOSTNAME=hub.ax.test AX_PUBLIC_URL=https://hub.ax.test \
             AX_ENV_FILE=deploy/ci.env docker compose --env-file deploy/ci.env \
             -f deploy/compose.prod.yml --profile drill config --quiet
+          # `setup.sh --build` builds both images from the checkout.
+          AX_VERSION=ci AX_HOSTNAME=hub.ax.test AX_PUBLIC_URL=https://hub.ax.test             docker compose --env-file deploy/ci.env -f deploy/compose.prod.yml config --format json |
+            jq -e '.services.hub.build.dockerfile and .services.db.build.context' >/dev/null
           docker compose -f deploy/compose.dev.yml config --quiet
       - run: deploy/tests/stack-test.sh ${{ matrix.repo }}
