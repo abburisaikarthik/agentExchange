@@ -110,3 +110,12 @@ pre.json { background: var(--bg); padding: 0.75rem; border-radius: 6px; overflow
 .overlay { position: fixed; inset: 0; background: rgb(0 0 0 / 45%); display: grid; place-items: center; }
 .dialog { background: var(--card); border-radius: 10px; padding: 1.5rem; max-width: 28rem; box-shadow: 0 10px 40px rgb(0 0 0 / 30%); }
 .dialog h2 { margin-top: 0; }
+
+.badge.source { color: var(--fg); border-color: var(--accent); }
+.warning { border-left: 3px solid var(--danger); padding: 0.4rem 0.75rem; background: var(--bg); }
+.diff-block { margin: 0.5rem 0 1rem; }
+.diff-block figcaption { color: var(--muted); font-size: 0.9rem; margin-bottom: 0.25rem; }
+pre.diff { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.88rem; overflow-x: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 0.5rem; margin: 0; }
+.diff-add { color: var(--ok); }
+.diff-del { color: var(--danger); }
+.diff-hunk, .diff-file { color: var(--muted); }
