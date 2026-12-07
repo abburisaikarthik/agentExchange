@@ -120,10 +120,12 @@ It stops the hub, the backup scheduler, and Postgres, then rewrites the data dir
 On a new server, follow the manual steps of "First deploy" (not `setup.sh`, which starts an empty hub). Use the **same `deploy/secrets/`** (from your offline copy) and the same repository settings, skip `init-secrets.sh`, and run `restore.sh` before the first `up`. `restore.sh` starts the stack itself.
 
 ## Upgrades
-Take a backup, change `AX_VERSION` in `deploy/prod.env`, then pull and restart:
+Take a backup, update the checkout (its `deploy/` files go with the release), change `AX_VERSION` in `deploy/prod.env`, add any secret the new version needs, then pull and restart:
 ```sh
 axc exec backup ax-backup incr
-axc pull && axc up -d --wait
+git pull
+deploy/scripts/init-secrets.sh      # creates only missing secrets; keeps the rest
+axc pull && axc up -d --wait --remove-orphans
 deploy/scripts/smoke-test.sh
 ```
 The hub runs any new migrations at start. To roll back, set the old version again. If a migration ran, restore the backup taken before the upgrade.
