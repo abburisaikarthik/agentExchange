@@ -11,18 +11,14 @@ datasources:
     jsonData:
       timeInterval: 30s
       manageAlerts: false
-  - name: Alertmanager
-    uid: alertmanager
-    type: alertmanager
+  - name: Tempo
+    uid: tempo
+    type: tempo
     access: proxy
-    url: http://alertmanager:9093
+    url: http://tempo:3200
     editable: false
     jsonData:
-      implementation: prometheus
-      handleGrafanaManagedAlerts: false
-  - name: Jaeger
-    uid: jaeger
-    type: jaeger
-    access: proxy
-    url: http://jaeger:16686
-    editable: false
+      nodeGraph:
+        enabled: true
+      tracesToMetrics:
+        datasourceUid: prometheus

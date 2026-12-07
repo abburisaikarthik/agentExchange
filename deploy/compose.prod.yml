@@ -2,7 +2,7 @@
 # Caddy (TLS) -> the hub -> Postgres, with continuous WAL archiving and
 # daily backups by pgBackRest; and monitoring (ADR-0034): the
 # OpenTelemetry Collector, Prometheus with the alert rules, Alertmanager,
-# Jaeger for traces, and Grafana with the dashboard.
+# Tempo for traces, and Grafana with the dashboard.
 #
 #   cp deploy/prod.env.example deploy/prod.env      # then edit it
 #   deploy/scripts/init-secrets.sh                  # once
@@ -256,15 +256,16 @@ services:
       retries: 10
       start_period: 20s
 
-  jaeger:
+  tempo:
     <<: *locked
-    # jaegertracing/jaeger:2.23.0
-    image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
-    command: ["--config", "/etc/jaeger/config.yaml"]
+    # grafana/tempo:3.1.1
+    image: grafana/tempo:3.1.1@sha256:64e2fbd56d9c2b3412a4b430a58ea59e91a670b1e75f920a0c702213ad145044
+    command: ["-target=all", "-config.file=/etc/tempo.yaml", "-config.expand-env=true"]
     environment:
-      AX_TRACES_MAX: ${AX_TRACES_MAX:-20000}
+      AX_TRACES_RETENTION: ${AX_TRACES_RETENTION:-168h}
     volumes:
-      - ./monitoring/jaeger.yaml:/etc/jaeger/config.yaml:ro
+      - ./monitoring/tempo.yaml:/etc/tempo.yaml:ro
+      - tempo-data:/var/tempo
     networks: [monitoring]
     mem_limit: 512m
 
@@ -296,7 +297,7 @@ services:
       - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
       - grafana-data:/var/lib/grafana
     networks: [monitoring, grafana-ui]
-    depends_on: [prometheus, alertmanager, jaeger]
+    depends_on: [prometheus, alertmanager, tempo]
     mem_limit: 512m
     healthcheck:
       test: ["CMD", "wget", "-qO", "/dev/null", "http://localhost:3000/api/health"]
@@ -382,6 +383,7 @@ volumes:
   prometheus-data:
   alertmanager-data:
   grafana-data:
+  tempo-data:
 
 # Files in AX_SECRETS_DIR (default deploy/secrets), created by
 # deploy/scripts/init-secrets.sh.

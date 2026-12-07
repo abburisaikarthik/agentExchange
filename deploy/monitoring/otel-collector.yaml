@@ -4,7 +4,7 @@
 #        container (backup, WAL archive, and restore drill state); the
 #        host's CPU, memory, disk, and network; and HTTP checks of the hub
 #        and of the site through Caddy (status, latency, certificate expiry)
-#   out: metrics to Prometheus (its OTLP receiver), traces to Jaeger
+#   out: metrics to Prometheus (its OTLP receiver), traces to Tempo
 #
 # Settings come from the environment (compose.prod.yml).
 
@@ -18,7 +18,7 @@ receivers:
       http:
         endpoint: 0.0.0.0:4318
 
-  hostmetrics:
+  host_metrics:
     # The host's root, mounted read-only.
     root_path: /hostfs
     collection_interval: 30s
@@ -61,8 +61,8 @@ processors:
 exporters:
   otlp_http/prometheus:
     metrics_endpoint: http://prometheus:9090/api/v1/otlp/v1/metrics
-  otlp_grpc/jaeger:
-    endpoint: jaeger:4317
+  otlp_grpc/tempo:
+    endpoint: tempo:4317
     tls:
       insecure: true
 
@@ -70,13 +70,13 @@ service:
   extensions: [health_check]
   pipelines:
     metrics:
-      receivers: [otlp, hostmetrics, http_check]
+      receivers: [otlp, host_metrics, http_check]
       processors: [memory_limiter, batch]
       exporters: [otlp_http/prometheus]
     traces:
       receivers: [otlp]
       processors: [memory_limiter, batch]
-      exporters: [otlp_grpc/jaeger]
+      exporters: [otlp_grpc/tempo]
   telemetry:
     metrics:
       # The collector's own metrics (dropped or refused data), for

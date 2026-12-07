@@ -284,18 +284,29 @@ pub async fn record_http(State(metrics): State<Metrics>, req: Request, next: Nex
 }
 
 /// The span of a request (for `TraceLayer::make_span_with`): method and
-/// matched route only.
+/// matched route only. Health checks run every few seconds and would bury
+/// real traces, so their span is debug-level and not exported at the
+/// default filter; they are still counted in the request metrics.
 pub fn request_span(req: &Request) -> Span {
     let (method, route) = (method(req.method()), route(req));
-    tracing::info_span!(
-        "request",
-        otel.name = %format_args!("{method} {route}"),
-        otel.kind = "server",
-        http.request.method = method,
-        http.route = %route,
-        http.response.status_code = tracing::field::Empty,
-        otel.status_code = tracing::field::Empty,
-    )
+    macro_rules! span {
+        ($level:ident) => {
+            tracing::$level!(
+                "request",
+                otel.name = %format_args!("{method} {route}"),
+                otel.kind = "server",
+                http.request.method = method,
+                http.route = %route,
+                http.response.status_code = tracing::field::Empty,
+                otel.status_code = tracing::field::Empty,
+            )
+        };
+    }
+    if route == "/healthz" {
+        span!(debug_span)
+    } else {
+        span!(info_span)
+    }
 }
 
 /// Record the response on the request's span (for

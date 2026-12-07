@@ -186,7 +186,7 @@ groups:
           summary: The OpenTelemetry Collector is down.
           description: No metrics reach Prometheus, so the hub's, the backups', and the host's alerts can't fire. See `docker compose ... logs collector`.
       - alert: AxCollectorDroppingData
-        expr: sum(rate(otelcol_exporter_send_failed_metric_points_total[10m])) + sum(rate(otelcol_exporter_send_failed_spans_total[10m])) > 0
+        expr: sum(rate(otelcol_exporter_send_failed_metric_points[10m])) + sum(rate(otelcol_exporter_send_failed_spans[10m])) > 0
         for: 15m
         labels: {severity: warning}
         annotations:
