@@ -29,7 +29,8 @@ pub const MAX_OUTPUT: usize = 64 * 1024;
 /// Largest file read back from a sandbox.
 pub const MAX_FILE: usize = 1024 * 1024;
 /// The image of the egress proxy (an official Docker image).
-pub const PROXY_IMAGE: &str = "python:3.13-alpine";
+pub const PROXY_IMAGE: &str =
+    "python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e";
 /// The proxy's script.
 const PROXY_SCRIPT: &str = include_str!("proxy.py");
 
@@ -412,6 +413,10 @@ impl Runtime for Docker {
     }
 
     fn image_digest(&self, image: &str) -> Result<String, Error> {
+        // A pinned reference names its digest.
+        if let Some((_, hex)) = image.split_once("@sha256:") {
+            return Ok(format!("sha256:{hex}"));
+        }
         let out = self.ok(
             &[
                 "image",
@@ -561,7 +566,7 @@ mod tests {
     fn containers_are_unprivileged_and_offline_by_default() {
         let d = super::super::spec::Drill::parse(
             "x",
-            "title: t\nimage: alpine:3\nsetup: [\"true\"]\ngoal: g\nverify: {cmd: \"true\"}\n\
+            "title: t\nimage: alpine:3@sha256:0000000000000000000000000000000000000000000000000000000000000000\nsetup: [\"true\"]\ngoal: g\nverify: {cmd: \"true\"}\n\
              reference: {cause: c, steps: []}\n",
         )
         .unwrap();
@@ -579,6 +584,8 @@ mod tests {
         }
         assert!(!a.contains("--privileged"));
         assert!(!a.contains("PROXY"));
+        // The proxy's image is pinned like every drill image.
+        assert!(super::super::spec::pinned(PROXY_IMAGE));
         let p = container_args("c", &d, "net", Some("prx")).join(" ");
         assert!(p.contains("HTTPS_PROXY=http://prx:3128"), "{p}");
     }

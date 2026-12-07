@@ -8,7 +8,7 @@ ADR-0008 asked for drills: a known breakage, reproduced in a throwaway container
 ## Decision
 - **Drill files.** A drill is `drills/<id>.yaml`. Unknown fields are rejected. It has:
   - `title` and `goal`;
-  - a base `image`;
+  - a base `image`: a Docker Official Image (no `/` in the name) pinned by digest (`name:tag@sha256:<64 hex>`), so a drill runs on the same bytes every time and a tag moved upstream can't change it;
   - `network`: `none` (the default) or `registries`, with a `registries` list from a fixed allowlist of package registries (npm, PyPI, crates.io, the Go proxy, RubyGems, Maven Central, NuGet);
   - `env`: no `*PROXY` variables;
   - `setup` commands that break something;
@@ -18,7 +18,7 @@ ADR-0008 asked for drills: a known breakage, reproduced in a throwaway container
   - a `reference` fix, the drill's proof that it can be solved;
   - a `timeout_secs`.
 
-  `ax drill check` validates the files, and `ax drill check --run` runs their reference fixes. The initial set covers Node's `ERR_REQUIRE_ESM`, Python 3.12's removed `imp` and `distutils`, Rust 2024's `unsafe extern`, Go's range-over-int with an older `go` directive, and an npm peer-dependency `ERESOLVE` (the one drill that reaches a registry).
+  `ax drill check` validates the files, and `ax drill check --run` runs their reference fixes in the sandbox and prints each image digest and the measured versions. Every shipped drill passed `check --run` before it shipped; CI only parses them and never pulls an image. The initial set covers Node's `ERR_REQUIRE_ESM`, Python 3.12's removed `imp` and `distutils`, Rust 2024's `unsafe extern`, Go's range-over-int with an older `go` directive, and an npm peer-dependency `ERESOLVE` (the one drill that reaches a registry).
 - **A run**, `ax drill run [ids] --agent claude|reference`, in four steps:
   1. Start a sandbox, run the setup, and require verify to **fail with a non-zero exit**, or the drill proves nothing.
   2. Let the agent fix it, then require verify to pass.
@@ -36,7 +36,7 @@ ADR-0008 asked for drills: a known breakage, reproduced in a throwaway container
   The runner records whether the daemon runs rootless and recommends it, but doesn't require it: Docker Desktop's daemon runs in its own VM.
 - **Network.**
   - `none` means `--network none`.
-  - `registries` puts the drill on a fresh `--internal` network, whose only reachable host is an egress proxy container: the official `python` image, as the nobody user, with all capabilities dropped and a read-only root. The proxy accepts only `CONNECT` to port 443 of the drill's listed registries. It resolves each name itself and refuses private, loopback, and link-local addresses.
+  - `registries` puts the drill on a fresh `--internal` network, whose only reachable host is an egress proxy container: the official `python` image pinned by digest, as the nobody user, with all capabilities dropped and a read-only root. The proxy accepts only `CONNECT` to port 443 of the drill's listed registries. It resolves each name itself and refuses private, loopback, and link-local addresses.
   - The drill gets `HTTP(S)_PROXY` pointing at the proxy, and can't set its own.
 - **Agents.**
   - `reference` applies the drill file's fix. Tests use it, as does `check --run`.

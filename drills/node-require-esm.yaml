@@ -1,7 +1,7 @@
 # A CommonJS script requires a dependency whose new major version ships
 # only ES modules. Node before 20.19 refuses with ERR_REQUIRE_ESM.
 title: require() of an ESM-only package fails with ERR_REQUIRE_ESM
-image: node:20.18-alpine
+image: node:20.18-alpine@sha256:053c1d99e608fe9fa0db6821edd84276277c0a663cd181f4a3e59ee20f5f07ea
 network: none
 setup:
   - |

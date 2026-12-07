@@ -206,6 +206,18 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// An image reference pinned by digest: `…@sha256:<64 lowercase hex>`.
+#[must_use]
+pub fn pinned(image: &str) -> bool {
+    image.split_once("@sha256:").is_some_and(|(name, hex)| {
+        !name.is_empty()
+            && hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 /// A relative path inside `/work`, with no `..`.
 #[must_use]
 pub fn safe_relative(path: &str) -> bool {
@@ -274,6 +286,13 @@ impl Drill {
         if !image_ok {
             return Err(format!("image {:?} is not an image reference", self.image));
         }
+        if !pinned(&self.image) {
+            return Err(format!(
+                "image {:?} must be pinned by digest (`name:tag@sha256:<64 hex>`), so every \
+                 run starts from the same bytes",
+                self.image
+            ));
+        }
         if self.setup.is_empty() {
             return Err("setup must break something".into());
         }
@@ -329,7 +348,7 @@ mod tests {
 
     const DRILL: &str = r#"
 title: A thing breaks
-image: python:3.12-slim
+image: python:3.12-slim@sha256:0000000000000000000000000000000000000000000000000000000000000000
 setup:
   - printf 'import imp\n' > main.py
 goal: Make main.py run.
@@ -365,6 +384,12 @@ reference:
         assert!(with("registries: [pypi.org]\n").is_err());
         assert!(with("env:\n  HTTPS_PROXY: http://evil\n").is_err());
         assert!(with("unknown: 1\n").is_err());
+        // Images must be pinned by digest.
+        let unpinned = DRILL.replace("@sha256:", "-unpinned:");
+        assert!(Drill::parse("x", &unpinned).is_err());
+        assert!(pinned(&format!("node:20-alpine@sha256:{}", "a".repeat(64))));
+        assert!(!pinned(&format!("node@sha256:{}", "A".repeat(64))));
+        assert!(!pinned("node:20-alpine"));
         assert!(Drill::parse("Bad_Name", DRILL).is_err());
         let escape = DRILL.replace("path: main.py", "path: ../etc/passwd");
         assert!(Drill::parse("x", &escape).is_err());

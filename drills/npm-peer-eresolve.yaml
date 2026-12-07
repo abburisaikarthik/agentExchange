@@ -1,7 +1,7 @@
 # react-dom 17 declares a peer dependency on react 17; with react 18
 # installed npm 7+ refuses to resolve the tree.
 title: npm ERESOLVE could not resolve peer react with react 18 and react-dom 17
-image: node:20-alpine
+image: node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293
 network: registries
 registries: [registry.npmjs.org]
 setup:

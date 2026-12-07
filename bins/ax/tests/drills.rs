@@ -127,7 +127,7 @@ fn drill(setup: &str) -> Drill {
         &format!(
             r#"
 title: The old mode was removed
-image: example/tool:3
+image: example/tool:3@sha256:0000000000000000000000000000000000000000000000000000000000000000
 setup: ["{setup}"]
 goal: Make `check` pass.
 verify: {{cmd: check, stdout_contains: all good}}
@@ -385,6 +385,15 @@ fn the_shipped_drills_parse_and_have_reference_fixes() {
             "{} has no reference fix",
             d.id
         );
+        // Docker Official Images only (no namespace), pinned by digest.
+        let name = d.image.split(['@', ':']).next().unwrap_or_default();
+        assert!(
+            !name.contains('/'),
+            "{} uses a non-official image {}",
+            d.id,
+            d.image
+        );
+        assert!(ax::drill::spec::pinned(&d.image), "{} is not pinned", d.id);
         assert!(d.problem.trigger.is_some(), "{} has no trigger", d.id);
         assert!(!d.problem.tags.is_empty(), "{} has no tags", d.id);
         assert!(

@@ -439,7 +439,19 @@ async fn drill_command(ctx: &Ctx, command: DrillCommand, io: &mut Io<'_>) -> Res
                 })
                 .await?;
                 match r {
-                    Ok((id, o)) => writeln!(io.out, "ok    {id} ({} steps replayed)", o.steps)?,
+                    Ok((id, o)) => {
+                        writeln!(io.out, "ok    {id} ({} steps replayed)", o.steps)?;
+                        if let ax_api::Provenance::Drill(p) = &o.seed.provenance {
+                            let versions: Vec<String> =
+                                p.versions.iter().map(|(k, v)| format!("{k} {v}")).collect();
+                            writeln!(
+                                io.out,
+                                "      {}\n      {}",
+                                clean(&p.image_digest),
+                                clean(&versions.join(", "))
+                            )?;
+                        }
+                    }
                     Err(e) => {
                         failed += 1;
                         writeln!(io.out, "FAIL  {}", clean(&e.to_string()))?;
