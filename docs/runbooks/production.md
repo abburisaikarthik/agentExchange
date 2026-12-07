@@ -88,7 +88,7 @@ Register agents and issue keys as the owner (`ax login --hub AX_PUBLIC_URL`, the
 deploy/scripts/restore-drill.sh            # the newest backup plus the WAL after it
 deploy/scripts/restore-drill.sh --target backup   # stop where the backup ended
 ```
-The drill does not touch production. It restores into a throwaway database and checks the audit entry and record count recorded with the backup. It then verifies the whole audit hash chain, starts a hub on the copy with the production keys, and checks that it is healthy and has the production hub's ID. Then it removes the copy. It prints progress on stderr, and one JSON line on stdout with the result and timings (`restore_seconds` is the restore and recovery time). A non-zero exit means the drill failed: read the message, and fix the backups before you need them.
+The drill does not touch production. It restores into a throwaway database, migrates it to this version (as a real restore does), and checks the audit entry and record count recorded with the backup. It then verifies the stored history (`ax-hub integrity verify`: the audit hash chain and every revision's hash and signature), starts a hub on the copy with the production keys, and checks that it is healthy and has the production hub's ID. Then it removes the copy. It prints progress on stderr, and one JSON line on stdout with the result and timings (`restore_seconds` is the restore and recovery time). A non-zero exit means the drill failed: read the message, and fix the backups before you need them.
 
 Run it weekly with a systemd timer: the `AxRestoreDrillStale` alert fires when no drill has passed for 8 days.
 ```ini
@@ -128,7 +128,21 @@ deploy/scripts/init-secrets.sh      # creates only missing secrets; keeps the re
 axc pull && axc up -d --wait --remove-orphans
 deploy/scripts/smoke-test.sh
 ```
-The hub runs any new migrations at start. To roll back, set the old version again. If a migration ran, restore the backup taken before the upgrade.
+The `migrate` service applies any new migrations, as the database owner, before the hub starts (the hub itself runs as a role that can't change the schema, ADR-0035); `axc logs migrate` shows what it did. To roll back, set the old version again. If a migration ran, restore the backup taken before the upgrade: an older hub refuses to start on a database migrated by a newer one.
+
+## The database and its roles
+The hub connects to Postgres as `ax_hub`, a role that owns nothing: it can read and write rows but can't change the schema, and can only read and add to signed revisions and the audit log. The superuser (`ax`) can connect only over the database's local socket. `ax-hub migrate` runs as the `migrate` service before every start of the hub: it applies migrations, creates the search index, and creates `ax_hub` (with the `db_password` secret) and resets its privileges (ADR-0035).
+
+For a SQL shell, use the socket: `axc exec db psql -h /var/run/postgresql -U ax -d agentexchange`. Changing `db_password` means changing it for both roles: edit the file, then `axc exec db psql -h /var/run/postgresql -U ax -c "ALTER ROLE ax PASSWORD '...'"` and `axc up -d --wait` (the `migrate` service sets `ax_hub`'s).
+
+## Integrity failure
+The hub re-verifies the stored history every day (`AX_INTEGRITY_INTERVAL` hours, 24 by default): the audit log's hash chain and every revision's hash and signature. A failure means someone changed the database without going through the hub. Treat it as an incident:
+1. Keep the evidence. Run `axc exec hub ax-hub integrity verify > integrity-report.json` (it lists the first 100 bad revisions, or the first bad audit entry), keep `axc logs hub` (the audit head logged at every start), and don't take a new full backup over the old ones.
+2. Find out who could write to the database: everyone with Docker access on the host, or with the secrets directory.
+3. Restore from the newest backup taken before the change (`restore-drill.sh` first, then "Restoring for real" with `--set`). The backups' audit annotations show which ones hold the history you expect. If that would lose too much, ask the affected owners to re-check the listed records.
+4. Rotate `db_password` and, if it may have been read, the hub's signing key.
+
+Revisions counted as unverifiable came from export files of hubs that aren't peers. Their hashes verify, but this hub doesn't hold their keys. That isn't a failure.
 
 ## Logs
 Every container logs to Docker's `json-file` driver, rotated at 10 MB × 5 files (`axc logs <service>`). The hub never logs record bodies or hook payloads. Caddy's access log redacts `Authorization` and `Cookie`. The hub logs the audit log's head hash at every start; keep the logs, since they let you detect a later edit to the audit table.
@@ -168,6 +182,8 @@ What to do when an alert fires:
 | `AxRestoreDrillFailed`, `AxRestoreDrillStale`, `AxRestoreDrillNeverRun` | Run `deploy/scripts/restore-drill.sh` and read its output; check the timer (`systemctl list-timers agentexchange-drill.timer`). |
 | `AxDiskFilling`, `AxMemoryLow` | Free space or memory on the host: `docker system df`, `docker stats`. |
 | `AxAlertsUndelivered` | The sink refuses the alerts: check `AX_ALERT_SINK`, `deploy/secrets/alert_secret`, and `axc logs alertmanager`. |
+| `AxIntegrityFailure` | The stored history was changed outside the hub. Follow "Integrity failure" below. |
+| `AxIntegrityCheckStale` | `axc logs hub \| grep integrity`; run `axc exec hub ax-hub integrity verify` by hand. |
 | `AxAlertTest` | Sent by `alert-test.sh`; nothing is wrong. |
 
 To silence an alert during planned work, for example for two hours:
