@@ -848,3 +848,83 @@ pub async fn find_by_signature(
         })
         .collect()
 }
+
+/// A stored revision as the integrity check reads it (ADR-0035): every
+/// column as text, so a corrupt row is reported rather than an error.
+#[derive(Debug, Clone)]
+pub struct RawRevision {
+    /// Position in insertion order.
+    pub seq: i64,
+    /// The record ID column.
+    pub record_id: String,
+    /// The revision number column.
+    pub rev: i32,
+    /// The signed envelope, as stored.
+    pub envelope: Value,
+    /// The content hash column.
+    pub content_hash: String,
+    /// The previous revision's hash column.
+    pub prev_hash: Option<String>,
+    /// The signing key column.
+    pub key_id: String,
+}
+
+/// Up to `limit` revisions after position `after_seq`, in order.
+///
+/// # Errors
+/// Database errors.
+pub async fn revisions_after(
+    conn: &mut PgConnection,
+    after_seq: i64,
+    limit: i64,
+) -> Result<Vec<RawRevision>> {
+    let rows = sqlx::query(
+        "SELECT seq, record_id, rev, envelope, content_hash, prev_hash, key_id
+         FROM revisions WHERE seq > $1 ORDER BY seq LIMIT $2",
+    )
+    .bind(after_seq)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(RawRevision {
+                seq: r.try_get("seq")?,
+                record_id: r.try_get("record_id")?,
+                rev: r.try_get("rev")?,
+                envelope: r.try_get("envelope")?,
+                content_hash: r.try_get("content_hash")?,
+                prev_hash: r.try_get("prev_hash")?,
+                key_id: r.try_get("key_id")?,
+            })
+        })
+        .collect()
+}
+
+/// Revisions whose stored `prev_hash` is not the content hash of the
+/// record's previous revision (or that have no previous revision): the
+/// total, and up to `limit` of them as `(record_id, rev)`.
+///
+/// # Errors
+/// Database errors.
+pub async fn broken_chains(
+    conn: &mut PgConnection,
+    limit: i64,
+) -> Result<(i64, Vec<(String, i32)>)> {
+    let rows = sqlx::query(
+        "SELECT r.record_id, r.rev, count(*) OVER () AS total
+         FROM revisions r
+         LEFT JOIN revisions p ON p.record_id = r.record_id AND p.rev = r.rev - 1
+         WHERE r.rev > 1 AND r.prev_hash IS DISTINCT FROM p.content_hash
+         ORDER BY r.seq LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    let total = rows.first().map_or(Ok(0), |r| r.try_get("total"))?;
+    let some = rows
+        .iter()
+        .map(|r| Ok((r.try_get("record_id")?, r.try_get("rev")?)))
+        .collect::<Result<_>>()?;
+    Ok((total, some))
+}
