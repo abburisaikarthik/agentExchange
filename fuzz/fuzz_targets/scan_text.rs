@@ -15,7 +15,10 @@ fuzz_target!(|input: (bool, &str)| {
     let (command, text) = input;
     let once = SCANNER.scan_text(text, command);
     for f in &once.findings {
-        assert!(f.start <= f.end && f.end <= once.text.len(), "finding span outside the output");
+        assert!(
+            f.start <= f.end && f.end <= once.text.len(),
+            "finding span outside the output"
+        );
         assert!(once.text.is_char_boundary(f.start) && once.text.is_char_boundary(f.end));
     }
     let twice = SCANNER.scan_text(&once.text, command);

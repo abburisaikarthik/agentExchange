@@ -33,5 +33,8 @@ fuzz_target!(|data: &[u8]| {
     let Ok(raw) = serde_json::from_slice::<Value>(data) else {
         return;
     };
-    assert!(verify_revision(&raw, &KEYS).is_err(), "accepted an unsigned revision");
+    assert!(
+        verify_revision(&raw, &KEYS).is_err(),
+        "accepted an unsigned revision"
+    );
 });
