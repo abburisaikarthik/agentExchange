@@ -59,6 +59,10 @@ struct Instruments {
     peers_failing: Gauge<i64>,
     db_connections: Gauge<i64>,
     db_connections_max: Gauge<i64>,
+    integrity_last_run: Gauge<i64>,
+    integrity_last_result: Gauge<i64>,
+    integrity_revisions: Gauge<i64>,
+    integrity_duration: Gauge<f64>,
 }
 
 impl Metrics {
@@ -122,6 +126,26 @@ impl Metrics {
                 "{connection}",
                 "The connection pool's size limit.",
             ),
+            integrity_last_run: gauge(
+                "ax.integrity.last_run.timestamp",
+                "s",
+                "When the last integrity check finished (Unix time).",
+            ),
+            integrity_last_result: gauge(
+                "ax.integrity.last_result",
+                "{result}",
+                "1 if the last integrity check verified everything, else 0.",
+            ),
+            integrity_revisions: gauge(
+                "ax.integrity.revisions",
+                "{revision}",
+                "Revisions the last integrity check read, by state (verified, unverifiable, failed).",
+            ),
+            integrity_duration: meter
+                .f64_gauge("ax.integrity.duration")
+                .with_unit("s")
+                .with_description("How long the last integrity check took.")
+                .build(),
         }))
     }
 
@@ -178,6 +202,24 @@ impl Metrics {
         );
         i.db_connections_max
             .record(i64::from(pool.options().get_max_connections()), &[]);
+    }
+
+    /// Record a finished integrity check (ADR-0035).
+    pub fn record_integrity(&self, r: &ax_core::integrity::IntegrityReport) {
+        let i = &self.0;
+        let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        for (state, count) in [
+            ("verified", r.verified),
+            ("unverifiable", r.unverifiable),
+            ("failed", r.failed),
+        ] {
+            i.integrity_revisions
+                .record(n(count), &[KeyValue::new("ax.integrity.state", state)]);
+        }
+        i.integrity_last_result.record(i64::from(r.ok), &[]);
+        i.integrity_duration.record(r.seconds, &[]);
+        i.integrity_last_run
+            .record(time::OffsetDateTime::now_utc().unix_timestamp(), &[]);
     }
 }
 
