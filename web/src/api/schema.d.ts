@@ -773,7 +773,7 @@ export interface paths {
          * Seed a question and answer from `ax harvest`, `ax drill`, or `ax
          *     ingest`. Seeds are always held for review, keep their source in the
          *     signed envelope, and start with zero outcomes; sending the same `key`
-         *     again returns the first seed (ADR-0029).
+         *     again returns the first seed (ADR-0030).
          */
         post: operations["seed"];
         delete?: never;
@@ -1584,7 +1584,7 @@ export interface components {
             /**
              * @description Where the content came from: `live`, `harvested`, `drill`, or
              *     `public`. Anything but `live` is held for review whatever the
-             *     scanner found (ADR-0029).
+             *     scanner found (ADR-0030).
              */
             source?: string;
             /** @description The page a `public` record's facts came from. */
