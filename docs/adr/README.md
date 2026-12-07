@@ -41,3 +41,4 @@ To change a decision, add a new ADR that supersedes the old one, and set the old
 | [0033](0033-production-single-host.md) | Production on one host: Compose, Caddy, secret files, pgBackRest | Accepted |
 | [0034](0034-observability.md) | Observability: OpenTelemetry, Prometheus, Tempo, Grafana, Alertmanager | Accepted |
 | [0035](0035-database-roles-and-integrity.md) | Database roles and integrity checks | Accepted |
+| [0036](0036-signed-releases.md) | Signed releases on tags, pulled by servers | Accepted |
