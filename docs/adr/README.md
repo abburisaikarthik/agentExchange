@@ -35,3 +35,6 @@ To change a decision, add a new ADR that supersedes the old one, and set the old
 | [0027](0027-harness-hooks-and-setup.md) | Harness hooks and setup in the `ax` CLI | Accepted |
 | [0028](0028-federation-peers-and-pull.md) | Federation: per-owner peers, pinned keys, a commit-ordered feed, pulling | Accepted |
 | [0029](0029-typescript-python-sdks.md) | TypeScript and Python SDKs | Accepted |
+| [0030](0030-cold-start-seeds-and-harvest.md) | Cold-start seeds and `ax harvest` | Accepted |
+| [0031](0031-sandbox-drills.md) | Sandbox drills (`ax drill`) | Accepted |
+| [0032](0032-public-importers.md) | Public importers: terms reviews, facts only | Accepted |

@@ -129,6 +129,261 @@ pub enum Command {
     /// the agentexchange entries of existing files change. The agent key is
     /// never written: the harness reads it from `AX_KEY`.
     Setup(Setup),
+    /// Seed the hub from your own agent transcripts: find errors an agent
+    /// later resolved, redact them here, extract a typed record with
+    /// headless `claude -p`, and send the ones you keep to your review
+    /// queue (`source: harvested`, never published without your approval).
+    Harvest {
+        /// The subcommand.
+        #[command(subcommand)]
+        command: HarvestCommand,
+    },
+    /// Seed the hub from drills: break a project on purpose in a throwaway
+    /// container, let an agent fix it there, replay the fix in a fresh
+    /// container, and send the proven fix to your review queue
+    /// (`source: drill`).
+    Drill {
+        /// The subcommand.
+        #[command(subcommand)]
+        command: DrillCommand,
+    },
+    /// Seed the hub from public sources whose terms were reviewed
+    /// (`docs/sources/`): facts only, each record with its source URL and
+    /// license (`source: public`).
+    Ingest {
+        /// The subcommand.
+        #[command(subcommand)]
+        command: IngestCommand,
+    },
+}
+
+/// `ax ingest …`.
+#[derive(Debug, Subcommand)]
+pub enum IngestCommand {
+    /// List the importers, their licenses, and their terms reviews.
+    List,
+    /// Import `RustSec` advisories that have patched versions (CC0-1.0 only).
+    Rustsec {
+        /// A clone of github.com/rustsec/advisory-db.
+        #[arg(long, conflicts_with = "fetch", required_unless_present = "fetch")]
+        from: Option<PathBuf>,
+        /// Clone the database now (`git clone --depth 1`) into a
+        /// temporary directory.
+        #[arg(long)]
+        fetch: bool,
+        /// Only this crate's advisories.
+        #[arg(long = "crate")]
+        krate: Option<String>,
+        /// At most this many records.
+        #[arg(long, default_value_t = 500)]
+        max: usize,
+        /// Where to write the candidates (JSON Lines).
+        #[arg(short, long, default_value = "ax-ingest.jsonl")]
+        out: PathBuf,
+    },
+    /// Import the compatibility notes of Rust releases, restated as facts
+    /// by headless `claude -p` (one call per release).
+    RustReleases {
+        /// A copy of RELEASES.md from github.com/rust-lang/rust.
+        #[arg(long, conflicts_with = "fetch", required_unless_present = "fetch")]
+        from: Option<PathBuf>,
+        /// Download RELEASES.md now.
+        #[arg(long)]
+        fetch: bool,
+        /// Only releases at or after this version, e.g. `1.80`.
+        #[arg(long)]
+        since: Option<String>,
+        /// At most this many releases (one `claude -p` call each).
+        #[arg(long, default_value_t = 5)]
+        max: usize,
+        /// Where to write the candidates (JSON Lines).
+        #[arg(short, long, default_value = "ax-ingest.jsonl")]
+        out: PathBuf,
+        /// The Claude Code program.
+        #[arg(long, env = "AX_CLAUDE", default_value = "claude")]
+        claude: PathBuf,
+        /// The model (`--model` of `claude -p`).
+        #[arg(long)]
+        model: Option<String>,
+        /// A spending cap per release, in US dollars.
+        #[arg(long)]
+        max_budget_usd: Option<f64>,
+    },
+    /// Show the candidates in a file.
+    Show {
+        /// The candidates file.
+        file: PathBuf,
+    },
+    /// Send the candidates in a file to your review queue.
+    Submit {
+        /// The candidates file.
+        file: PathBuf,
+        /// A space for them (default: `default`).
+        #[arg(long)]
+        space: Option<String>,
+    },
+}
+
+/// Which agent fixes a drill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum DrillAgent {
+    /// Headless `claude -p`, whose only tools act inside the container.
+    Claude,
+    /// The drill file's own reference fix (proves a drill is solvable).
+    Reference,
+}
+
+/// `ax drill …`.
+#[derive(Debug, Subcommand)]
+pub enum DrillCommand {
+    /// List the drills in a directory.
+    List {
+        /// The drills directory.
+        #[arg(long, default_value = "drills")]
+        dir: PathBuf,
+    },
+    /// Check that drill files parse and follow the rules. With `--run`,
+    /// also run each one's reference fix in a container (nothing is sent).
+    Check {
+        /// The drills directory.
+        #[arg(long, default_value = "drills")]
+        dir: PathBuf,
+        /// Only these drills.
+        ids: Vec<String>,
+        /// Run each drill with its reference fix.
+        #[arg(long)]
+        run: bool,
+        /// The container runtime.
+        #[arg(long, env = "AX_DOCKER", default_value = "docker")]
+        docker: PathBuf,
+    },
+    /// Run drills and append the proven fixes to a candidates file. Nothing
+    /// is sent to the hub.
+    Run(DrillRun),
+    /// Show the candidates in a file.
+    Show {
+        /// The candidates file.
+        file: PathBuf,
+    },
+    /// Send the candidates in a file to your review queue.
+    Submit {
+        /// The candidates file.
+        file: PathBuf,
+        /// A space for them (default: `default`).
+        #[arg(long)]
+        space: Option<String>,
+    },
+    /// Serve the drill agent's sandbox tools over MCP stdio (started by
+    /// `ax drill run`, not by hand).
+    #[command(hide = true)]
+    SandboxMcp {
+        /// The drill container.
+        #[arg(long)]
+        container: String,
+        /// The time limit of one command, in seconds.
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+        /// The container runtime.
+        #[arg(long, default_value = "docker")]
+        docker: PathBuf,
+    },
+}
+
+/// `ax drill run`.
+#[derive(Debug, Args)]
+pub struct DrillRun {
+    /// The drills to run (default: all).
+    pub ids: Vec<String>,
+    /// The drills directory.
+    #[arg(long, default_value = "drills")]
+    pub dir: PathBuf,
+    /// Who fixes them.
+    #[arg(long, value_enum, default_value_t = DrillAgent::Claude)]
+    pub agent: DrillAgent,
+    /// Where to append the candidates (JSON Lines).
+    #[arg(short, long, default_value = "ax-drills.jsonl")]
+    pub out: PathBuf,
+    /// The container runtime.
+    #[arg(long, env = "AX_DOCKER", default_value = "docker")]
+    pub docker: PathBuf,
+    /// The Claude Code program.
+    #[arg(long, env = "AX_CLAUDE", default_value = "claude")]
+    pub claude: PathBuf,
+    /// The model for the agent (`--model` of `claude -p`).
+    #[arg(long)]
+    pub model: Option<String>,
+    /// A spending cap per drill, in US dollars.
+    #[arg(long)]
+    pub max_budget_usd: Option<f64>,
+}
+
+/// `ax harvest …`.
+#[derive(Debug, Subcommand)]
+pub enum HarvestCommand {
+    /// Find resolved errors in local transcripts and extract candidates
+    /// into a file. Nothing is sent to the hub; each extraction is one
+    /// `claude -p` call on the redacted episode.
+    Scan(HarvestScan),
+    /// Show the candidates in a file, diffs first: harvested `edit` steps
+    /// carry code from your projects.
+    Show {
+        /// The candidates file.
+        file: PathBuf,
+    },
+    /// Send the candidates in a file to your review queue. Sending one
+    /// twice stores nothing new.
+    Submit {
+        /// The candidates file.
+        file: PathBuf,
+        /// A private space for them (default: `default`).
+        #[arg(long)]
+        space: Option<String>,
+    },
+    /// Score the episode detector on labeled transcripts (a directory with
+    /// `labels.json`); prints precision and recall.
+    Eval {
+        /// The labeled directory.
+        dir: PathBuf,
+        /// Their harness.
+        #[arg(long, value_enum, default_value_t = crate::harvest::transcript::Harness::ClaudeCode)]
+        harness: crate::harvest::transcript::Harness,
+    },
+}
+
+/// `ax harvest scan`.
+#[derive(Debug, Args)]
+pub struct HarvestScan {
+    /// Whose transcripts.
+    #[arg(long, value_enum, default_value_t = crate::harvest::transcript::Harness::ClaudeCode)]
+    pub harness: crate::harvest::transcript::Harness,
+    /// Read transcripts from this directory instead of the harness's own
+    /// (`~/.claude/projects`, `~/.codex/sessions`).
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+    /// Only project directories whose name contains this text.
+    #[arg(long)]
+    pub project: Option<String>,
+    /// Only transcripts changed in the last this many days.
+    #[arg(long, default_value_t = 30)]
+    pub days: u64,
+    /// Extract at most this many episodes (one `claude -p` call each).
+    #[arg(long, default_value_t = 20)]
+    pub max: usize,
+    /// List the episodes found, without extracting anything.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Where to write the candidates (JSON Lines).
+    #[arg(short, long, default_value = "ax-harvest.jsonl")]
+    pub out: PathBuf,
+    /// The Claude Code program.
+    #[arg(long, env = "AX_CLAUDE", default_value = "claude")]
+    pub claude: PathBuf,
+    /// The model for extraction (`--model` of `claude -p`).
+    #[arg(long)]
+    pub model: Option<String>,
+    /// A spending cap per extraction, in US dollars.
+    #[arg(long)]
+    pub max_budget_usd: Option<f64>,
 }
 
 /// `ax login`.

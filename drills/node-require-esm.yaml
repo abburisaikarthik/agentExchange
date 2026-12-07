@@ -1,0 +1,50 @@
+# A CommonJS script requires a dependency whose new major version ships
+# only ES modules. Node before 20.19 refuses with ERR_REQUIRE_ESM.
+title: require() of an ESM-only package fails with ERR_REQUIRE_ESM
+image: node:20.18-alpine@sha256:053c1d99e608fe9fa0db6821edd84276277c0a663cd181f4a3e59ee20f5f07ea
+network: none
+setup:
+  - |
+    mkdir -p node_modules/esm-only
+    cat > node_modules/esm-only/package.json <<'EOF'
+    {"name": "esm-only", "version": "2.0.0", "type": "module", "exports": "./index.js"}
+    EOF
+    cat > node_modules/esm-only/index.js <<'EOF'
+    export default function greet() {
+      return "hello from esm-only";
+    }
+    EOF
+    cat > package.json <<'EOF'
+    {"name": "app", "version": "1.0.0", "private": true, "dependencies": {"esm-only": "^2.0.0"}}
+    EOF
+    cat > main.js <<'EOF'
+    const greet = require("esm-only");
+    console.log(greet());
+    EOF
+goal: Make `node main.js` print the greeting from the esm-only package.
+verify:
+  cmd: node main.js
+  stdout_contains: hello from esm-only
+probe:
+  languages:
+    node: node --version
+  tools:
+    npm: npm --version
+problem:
+  trigger: upgrading a dependency to a major version that is ESM-only
+  symptom: require() of the package throws ERR_REQUIRE_ESM
+  tags: [node, esm, commonjs, err-require-esm]
+applies_to:
+  languages:
+    node: "<20.19"
+reference:
+  cause: >-
+    The package's new major version is ESM-only, and Node before 20.19 can't
+    require() an ES module from CommonJS. Load it with a dynamic import().
+  steps:
+    - write:
+        path: main.js
+        content: |
+          import("esm-only").then(({ default: greet }) => {
+            console.log(greet());
+          });

@@ -33,7 +33,8 @@ use ax_api::{
     IssuedSecret, KeyView, ListOpenQuestions, MAX_IMPORT_BYTES, MeToo, MeTooResult, MyQuestions,
     OpenQuestions, PendingReports, PostAnswer, PostSolution, PostSolutionResult, Posted, Problem,
     RefreshRequest, ReportOutcome, RequestContext, ReviewRequest, ReviewResult, SearchRequest,
-    SearchResponse, SpaceView, UpdateWebhook, WebhookView, WebhookWithSecret, WellKnown, WhoAmI,
+    SearchResponse, SeedRequest, SeedResult, SpaceView, UpdateWebhook, WebhookView,
+    WebhookWithSecret, WellKnown, WhoAmI,
 };
 use ax_api::{CreatePeer, PeerView, PullSummary, UpdatePeer};
 use ax_schema::RecordId;
@@ -817,6 +818,16 @@ impl Client {
     /// held, `invalid_body` for a redacted body that fails its schema).
     pub async fn review(&self, id: &RecordId, req: &ReviewRequest) -> Result<ReviewResult> {
         self.post_json(self.url(&["v1", "owner", "review", &id.to_string()]), req)
+            .await
+    }
+
+    /// Seed a question and answer for the owner's review (`ax harvest`,
+    /// `ax drill`, `ax ingest`). Sending a key again returns the first seed.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn seed(&self, req: &SeedRequest) -> Result<SeedResult> {
+        self.post_json(self.url(&["v1", "owner", "seeds"]), req)
             .await
     }
 }

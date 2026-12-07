@@ -3,8 +3,8 @@
 
 use ax_scan::{Finding, Verdict};
 use ax_schema::{
-    AgentRef, Envelope, KindName, ParentRule, RecordId, Source, Timestamp, UnsignedEnvelope, kinds,
-    select_strings,
+    AgentRef, Envelope, KindName, License, ParentRule, RecordId, Source, Timestamp,
+    UnsignedEnvelope, kinds, select_strings,
 };
 use ax_sig::Level;
 use ax_store::sqlx::PgConnection;
@@ -80,6 +80,26 @@ pub(crate) fn rewrote_verified(findings: &[Finding]) -> bool {
 /// Whether two answer bodies agree on everything the verify run covered.
 pub(crate) fn same_verified(a: &Value, b: &Value) -> bool {
     VERIFIED_FIELDS.iter().all(|f| a.pointer(f) == b.pointer(f))
+}
+
+/// Where a new record's content came from, as its envelope says.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Provenance<'a> {
+    pub source: Source,
+    /// `public` records: the page the facts came from.
+    pub source_url: Option<&'a str>,
+    /// `public` records: the source's license; others take the space's.
+    pub license: Option<&'a str>,
+}
+
+impl Provenance<'_> {
+    pub const fn live() -> Self {
+        Self {
+            source: Source::Live,
+            source_url: None,
+            license: None,
+        }
+    }
 }
 
 /// Who a write is attributed to.
@@ -204,9 +224,26 @@ impl Hub {
         prepared: &Prepared,
         parent: Option<&RecordId>,
     ) -> Result<(RecordRow, Posted)> {
+        self.commit_new_from(conn, author, space, prepared, parent, &Provenance::live())
+            .await
+    }
+
+    /// [`Hub::commit_new`] for content from `provenance`. Anything but live
+    /// content is held for the owner's review, whatever the scanner found
+    /// (ADR-0030).
+    pub(crate) async fn commit_new_from(
+        &self,
+        conn: &mut PgConnection,
+        author: Author<'_>,
+        space: &Space,
+        prepared: &Prepared,
+        parent: Option<&RecordId>,
+        provenance: &Provenance<'_>,
+    ) -> Result<(RecordRow, Posted)> {
         // A child of a held record is held too, so it can never be public
         // without its parent (or orphaned if the parent is rejected).
         let status = match self.check_parent(conn, prepared, parent, false).await? {
+            _ if provenance.source != Source::Live => RecordStatus::Quarantined,
             Some(RecordStatus::Quarantined) => RecordStatus::Quarantined,
             _ => prepared.status,
         };
@@ -218,9 +255,11 @@ impl Hub {
             origin: self.identity.clone(),
             author: author.agent_ref.clone(),
             created_at: Timestamp::now(),
-            license: space.default_license.clone(),
-            source: Source::Live,
-            source_url: None,
+            license: provenance
+                .license
+                .map_or_else(|| space.default_license.clone(), License::new),
+            source: provenance.source,
+            source_url: provenance.source_url.map(str::to_owned),
             parent: parent.cloned(),
             prev_hash: None,
             body: prepared.body.clone(),
@@ -410,8 +449,11 @@ impl Hub {
                 )
                 .await?;
                 // The poster's own verify run is the first `worked`, unless
-                // a reviewer changed what was verified.
-                if let Some(agent_id) = row.author_agent_id.filter(|_| author_verified) {
+                // a reviewer changed what was verified. Seeded answers start
+                // with no outcomes: a harvested fix was never re-run, and a
+                // drill's sandbox is not real use (ADR-0008).
+                let live = row.source == Source::Live.as_str();
+                if let Some(agent_id) = row.author_agent_id.filter(|_| author_verified && live) {
                     let answer: kinds::Answer = serde_json::from_value(body.clone())
                         .map_err(|e| CoreError::Internal(format!("stored answer: {e}")))?;
                     let env = serde_json::to_value(&answer.verified_env)

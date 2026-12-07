@@ -437,7 +437,7 @@ fn quote_word(word: &str) -> String {
 }
 
 /// An exit code a tool printed with the output, if any.
-fn stated_exit_code(output: &str) -> Option<i32> {
+pub(crate) fn stated_exit_code(output: &str) -> Option<i32> {
     output.lines().take(8).find_map(|l| {
         let l = l.trim();
         l.strip_prefix("Process exited with code ")
@@ -449,7 +449,7 @@ fn stated_exit_code(output: &str) -> Option<i32> {
 
 /// Commands whose exit status 1 means "no match" or "differs", not an
 /// error.
-fn benign_on_one(command: &str) -> bool {
+pub(crate) fn benign_on_one(command: &str) -> bool {
     let Some(words) = last_command(command) else {
         return false;
     };
@@ -467,7 +467,7 @@ fn benign_on_one(command: &str) -> bool {
 
 /// Read-only lookups, whose output may mention errors without one
 /// happening.
-fn lookup(command: &str) -> bool {
+pub(crate) fn lookup(command: &str) -> bool {
     let Some(words) = last_command(command) else {
         return false;
     };
@@ -490,7 +490,7 @@ fn lookup(command: &str) -> bool {
 /// The words of the last simple command in a command line, with shell
 /// wrappers (`bash -lc '…'`), leading variable assignments, and prefixes
 /// (`sudo`, `time`, `env`) removed.
-fn last_command(command: &str) -> Option<Vec<String>> {
+pub(crate) fn last_command(command: &str) -> Option<Vec<String>> {
     let mut words = last_nonempty(split_commands(command))?;
     // Bounded: each round unwraps one wrapper.
     for _ in 0..8 {
@@ -535,7 +535,7 @@ fn last_nonempty(commands: Vec<Vec<String>>) -> Option<Vec<String>> {
 }
 
 /// A program's name without its directory, `.exe`, or case.
-fn program_name(word: &str) -> String {
+pub(crate) fn program_name(word: &str) -> String {
     let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
     let base = base.trim_start_matches(['(', '{']).to_ascii_lowercase();
     base.strip_suffix(".exe")

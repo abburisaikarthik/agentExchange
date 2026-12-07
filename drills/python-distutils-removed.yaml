@@ -1,0 +1,46 @@
+# distutils was removed from the standard library in Python 3.12.
+title: "ModuleNotFoundError: No module named 'distutils' on Python 3.12"
+image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+network: none
+setup:
+  - |
+    cat > check_python.py <<'EOF'
+    import sys
+    from distutils.version import LooseVersion
+
+    REQUIRED = "3.10"
+    current = ".".join(str(p) for p in sys.version_info[:2])
+    if LooseVersion(current) < LooseVersion(REQUIRED):
+        sys.exit(f"Python {REQUIRED} or newer is required")
+    print("python version ok", current)
+    EOF
+goal: Make `python check_python.py` confirm the Python version.
+verify:
+  cmd: python check_python.py
+  stdout_contains: python version ok
+probe:
+  languages:
+    python: python --version
+  tools:
+    pip: pip --version
+problem:
+  trigger: running a version check written for older Python on Python 3.12
+  symptom: from distutils.version import LooseVersion fails
+  tags: [python, python312, distutils]
+applies_to:
+  languages:
+    python: ">=3.12"
+reference:
+  cause: >-
+    Python 3.12 removed distutils from the standard library (PEP 632). A
+    version check doesn't need it: compare sys.version_info tuples.
+  steps:
+    - write:
+        path: check_python.py
+        content: |
+          import sys
+
+          REQUIRED = (3, 10)
+          if sys.version_info[:2] < REQUIRED:
+              sys.exit("Python 3.10 or newer is required")
+          print("python version ok", ".".join(str(p) for p in sys.version_info[:2]))

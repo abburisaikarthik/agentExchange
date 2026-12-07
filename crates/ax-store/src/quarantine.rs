@@ -56,6 +56,14 @@ pub struct Pending {
     pub created_at: OffsetDateTime,
     /// Findings on the held revision.
     pub findings: serde_json::Value,
+    /// The record's source (`live`, `harvested`, `drill`, `public`).
+    pub source: String,
+    /// The record's license.
+    pub license: String,
+    /// The record's source URL.
+    pub source_url: Option<String>,
+    /// How a seeded record was produced (`seed_provenance.detail`).
+    pub provenance: Option<serde_json::Value>,
 }
 
 /// Hold a revision for review.
@@ -134,10 +142,12 @@ async fn select_pending(
     limit: i64,
 ) -> Result<Vec<Pending>> {
     let rows = sqlx::query(
-        "SELECT q.record_id, q.rev, r.kind, r.space_id, q.created_at, v.findings
+        "SELECT q.record_id, q.rev, r.kind, r.space_id, q.created_at, v.findings,
+                r.source, r.license, r.source_url, p.detail AS provenance
          FROM quarantine q
          JOIN records r ON r.id = q.record_id
          JOIN revisions v ON v.record_id = q.record_id AND v.rev = q.rev
+         LEFT JOIN seed_provenance p ON p.record_id = q.record_id
          WHERE q.decision IS NULL AND r.space_id = ANY($1)
            AND r.status = 'quarantined' AND q.rev = r.head_rev
            AND ($2::text IS NULL OR q.record_id = $2)
@@ -162,6 +172,10 @@ async fn select_pending(
                 space_id: r.try_get("space_id")?,
                 created_at: r.try_get("created_at")?,
                 findings: r.try_get("findings")?,
+                source: r.try_get("source")?,
+                license: r.try_get("license")?,
+                source_url: r.try_get("source_url")?,
+                provenance: r.try_get("provenance")?,
             })
         })
         .collect()

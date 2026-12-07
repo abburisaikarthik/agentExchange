@@ -760,6 +760,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/owner/seeds": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Seed a question and answer from `ax harvest`, `ax drill`, or `ax
+         *     ingest`. Seeds are always held for review, keep their source in the
+         *     signed envelope, and start with zero outcomes; sending the same `key`
+         *     again returns the first seed (ADR-0030).
+         */
+        post: operations["seed"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/owner/sessions": {
         parameters: {
             query?: never;
@@ -1389,6 +1411,57 @@ export interface components {
             /** @description Always `Bearer`. */
             token_type: string;
         };
+        /** @description How `ax drill` verified a fix in a throwaway container. */
+        DrillProvenance: {
+            /** @description The agent that found the fix (`claude -p 2.1.0`, `reference`). */
+            agent: string;
+            /** @description Capabilities dropped (`ALL`). */
+            capabilities_dropped: string[];
+            /** @description The drill's ID (its file name in `drills/`). */
+            drill: string;
+            /**
+             * Format: int32
+             * @description Verify's exit code before the fix (non-zero: the setup broke it).
+             */
+            failure_exit: number;
+            /** @description The tail of verify's output before the fix (redacted). */
+            failure_output: string;
+            /** @description The image reference the drill names. */
+            image: string;
+            /** @description The image digest the run used (`sha256:…`). */
+            image_digest: string;
+            /**
+             * @description Network policy: `none`, or `registries` (egress through the
+             *     allowlist proxy only).
+             */
+            network: string;
+            /**
+             * @description The fix was replayed from the recorded steps in a fresh container,
+             *     not only applied by the agent.
+             */
+            replayed: boolean;
+            /** @description Whether the runtime's daemon runs rootless. */
+            rootless_daemon: boolean;
+            /** @description The container runtime and version, e.g. `docker 29.1`. */
+            runtime: string;
+            /** @description When the run started (RFC 3339). */
+            started_at: string;
+            /** @description The user the drill ran as inside the container. */
+            user: string;
+            /** @description The verify command. */
+            verify_cmd: string;
+            /**
+             * Format: int32
+             * @description Verify's exit code after replaying the fix in a fresh container.
+             */
+            verify_exit: number;
+            /** @description The tail of verify's output after the fix (redacted). */
+            verify_output: string;
+            /** @description Tool and language versions measured in the container. */
+            versions: {
+                [key: string]: string;
+            };
+        };
         /** @description Where the hub's interfaces live. */
         Endpoints: {
             /** @description REST API base. */
@@ -1472,6 +1545,22 @@ export interface components {
             /** @description Client user agent when the code was requested. */
             user_agent?: string | null;
         };
+        /** @description How `ax harvest` found and extracted an episode. */
+        HarvestProvenance: {
+            /**
+             * @description What showed it was resolved: `same_step` (the failing command later
+             *     succeeded) or `tests_pass` (a test run passed after the fix).
+             */
+            detector: string;
+            /** @description What extracted the record, e.g. `claude -p 2.1.0`. */
+            extractor: string;
+            /** @description The harness whose transcript it came from (`claude-code`, `codex`). */
+            harness: string;
+            /** @description The answer has `edit` steps: diffs that may hold proprietary code. */
+            has_edits: boolean;
+            /** @description A hash of the session ID (never the ID or the transcript path). */
+            session: string;
+        };
         /** @description A held revision waiting for the owner. */
         HeldRecord: {
             /** @description The held body, as the scanner left it. */
@@ -1484,11 +1573,22 @@ export interface components {
             id: string;
             /** @description Kind. */
             kind: string;
+            /** @description The record's license (SPDX). */
+            license?: string;
+            provenance?: components["schemas"]["Provenance"] | null;
             /**
              * Format: int32
              * @description The held revision.
              */
             rev: number;
+            /**
+             * @description Where the content came from: `live`, `harvested`, `drill`, or
+             *     `public`. Anything but `live` is held for review whatever the
+             *     scanner found (ADR-0030).
+             */
+            source?: string;
+            /** @description The page a `public` record's facts came from. */
+            source_url?: string | null;
             /** @description Space name. */
             space: string;
         };
@@ -1798,6 +1898,28 @@ export interface components {
             /** @description A URI naming the problem type. */
             type: string;
         };
+        /** @description How a seed was produced, shown to the owner in review. */
+        Provenance: (components["schemas"]["HarvestProvenance"] & {
+            /** @enum {string} */
+            kind: "harvest";
+        }) | (components["schemas"]["DrillProvenance"] & {
+            /** @enum {string} */
+            kind: "drill";
+        }) | (components["schemas"]["PublicProvenance"] & {
+            /** @enum {string} */
+            kind: "public";
+        });
+        /** @description Where `ax ingest` took the facts from. */
+        PublicProvenance: {
+            /** @description When the source was read (RFC 3339). */
+            fetched_at: string;
+            /** @description The importer (`rustsec`, `rust-releases`). */
+            importer: string;
+            /** @description The item in the source (an advisory ID, a release and entry). */
+            item: string;
+            /** @description The terms review the importer shipped with (a path under `docs/`). */
+            terms_review: string;
+        };
         /** @description One of the hub's signing keys, as published for peers. */
         PublishedKey: {
             /** @description Always `ed25519`. */
@@ -2015,6 +2137,50 @@ export interface components {
              */
             signature_matches: number;
         };
+        /** @description `POST /v1/owner/seeds`: a question and its answer for the review queue. */
+        SeedRequest: {
+            /** @description Answer body (`answer` kind). */
+            answer: Record<string, unknown>;
+            /**
+             * @description A stable key for what was seeded (an episode, a drill run, an
+             *     advisory). Sending the same key again returns the first seed and
+             *     stores nothing, so re-running a harvest or import is harmless.
+             */
+            key: string;
+            /**
+             * @description The source's license, an SPDX expression (`public` only; it must
+             *     allow redistribution). Other seeds take the space's license.
+             */
+            license?: string | null;
+            /** @description How it was produced, for the reviewer. */
+            provenance: components["schemas"]["Provenance"];
+            /** @description Question body (`question` kind). */
+            question: Record<string, unknown>;
+            /** @description Where it came from; must match `provenance`. */
+            source: components["schemas"]["SeedSource"];
+            /** @description The page the facts came from (`public` only): an `https` URL. */
+            source_url?: string | null;
+            /**
+             * @description The space; the owner's `default` space if absent. Harvested seeds
+             *     must go to a private space.
+             */
+            space?: string | null;
+        };
+        /** @description Result of a seed. */
+        SeedResult: {
+            /** @description The key was seeded before; nothing new was stored. */
+            already_seeded: boolean;
+            /** @description The answer, held for review. */
+            answer: components["schemas"]["Posted"];
+            /** @description The question: new, or an existing one with the same error signature. */
+            question: components["schemas"]["QuestionRef"];
+        };
+        /**
+         * @description Where a seed came from. `live` records are posted by agents, never
+         *     seeded.
+         * @enum {string}
+         */
+        SeedSource: "harvested" | "drill" | "public";
         /** @description A live browser session. */
         SessionView: {
             /** @description Client address at sign-in. */
@@ -3626,6 +3792,47 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ReviewResult"];
+                };
+            };
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    seed: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SeedRequest"];
+            };
+        };
+        responses: {
+            /** @description Seeded before under this key; nothing changed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SeedResult"];
+                };
+            };
+            /** @description Stored and held for review */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SeedResult"];
                 };
             };
             "4XX": {

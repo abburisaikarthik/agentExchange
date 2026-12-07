@@ -20,12 +20,14 @@ use serde_json::{Value, json};
 use crate::{
     BoxError,
     cli::{
-        AgentsCommand, Cli, Command, Decision, Event, Harness, HookPlace, HooksCommand,
-        KeysCommand, Login, McpCommand, PeerUpdate, PeersCommand, ReviewCommand, Setup,
-        SpacesCommand, Stdio, Target, TokensCommand, Visibility, WebhooksCommand,
+        AgentsCommand, Cli, Command, Decision, DrillAgent, DrillCommand, DrillRun, Event, Harness,
+        HarvestCommand, HarvestScan, HookPlace, HooksCommand, IngestCommand, KeysCommand, Login,
+        McpCommand, PeerUpdate, PeersCommand, ReviewCommand, Setup, SpacesCommand, Stdio, Target,
+        TokensCommand, Visibility, WebhooksCommand,
     },
+    cold,
     config::Config,
-    hooks, mcp,
+    harvest, hooks, mcp,
     output::{Table, clean, safe_json, safe_json_line},
     setup::{self, Change, Places},
 };
@@ -166,6 +168,18 @@ pub async fn run_with_env(
             | Command::Mcp { .. }
             | Command::Hooks { .. }
             | Command::Setup(_)
+            | Command::Drill {
+                command: DrillCommand::SandboxMcp { .. }
+                    | DrillCommand::List { .. }
+                    | DrillCommand::Check { .. }
+                    | DrillCommand::Show { .. }
+            }
+            | Command::Ingest {
+                command: IngestCommand::List
+                    | IngestCommand::Show { .. }
+                    | IngestCommand::Rustsec { .. }
+                    | IngestCommand::RustReleases { .. }
+            }
     ) {
         refresh_if_due(&mut ctx, io).await?;
     }
@@ -187,7 +201,524 @@ pub async fn run_with_env(
         } => mcp_stdio(&ctx, args).await,
         Command::Hooks { command } => hooks_command(&ctx, command, &env, io),
         Command::Setup(args) => setup_command(&ctx, &args, &env, io),
+        Command::Harvest { command } => harvest_command(&ctx, command, &env, io).await,
+        Command::Drill { command } => drill_command(&ctx, command, io).await,
+        Command::Ingest { command } => ingest_command(&ctx, command, io).await,
     }
+}
+
+#[allow(clippy::too_many_lines)] // one arm per subcommand
+async fn ingest_command(
+    ctx: &Ctx,
+    command: IngestCommand,
+    io: &mut Io<'_>,
+) -> Result<(), BoxError> {
+    use crate::ingest::{self, releases, rustsec};
+    let fetched_at = ax_schema::Timestamp::now().to_string();
+    match command {
+        IngestCommand::List => {
+            if ctx.json {
+                return print_json(io.out, &ingest::IMPORTERS);
+            }
+            let mut t = Table::new(&["IMPORTER", "LICENSE", "TERMS REVIEW", "SOURCE"]);
+            for i in ingest::IMPORTERS {
+                t.row([i.name, i.license, i.terms_review, i.source]);
+            }
+            t.write(io.out)?;
+            writeln!(
+                io.err,
+                "Sources whose terms are unclear have no importer: see docs/sources/README.md."
+            )?;
+            Ok(())
+        }
+        IngestCommand::Rustsec {
+            from,
+            fetch,
+            krate,
+            max,
+            out,
+        } => {
+            let tmp;
+            let (root, revision) = if fetch {
+                tmp = tempfile::tempdir()?;
+                writeln!(io.err, "cloning {}", rustsec::REPO)?;
+                let dest = tmp.path().join("advisory-db");
+                let status = std::process::Command::new("git")
+                    .args(["clone", "--quiet", "--depth", "1", rustsec::REPO])
+                    .arg(&dest)
+                    .status()?;
+                if !status.success() {
+                    return Err(format!("git clone {} failed", rustsec::REPO).into());
+                }
+                let rev = git_head(&dest);
+                (dest, rev)
+            } else {
+                let dir = from.ok_or("pass --from or --fetch")?;
+                let rev = git_head(&dir);
+                (dir, rev)
+            };
+            let (seeds, summary) = rustsec::import(
+                &root,
+                krate.as_deref(),
+                max,
+                &fetched_at,
+                revision.as_deref(),
+            );
+            cold::write_candidates(&out, &seeds)?;
+            if ctx.json {
+                return print_json(io.out, &summary);
+            }
+            writeln!(
+                io.out,
+                "{} advisories read: {} records in {}; skipped {} withdrawn, {} CC-BY-4.0 \
+                 (from GitHub's database, see docs/sources/rustsec.md), {} without a patched \
+                 version, {} unmaintained notices, {} unreadable. Nothing was sent: check them \
+                 with `ax ingest show {}`, then `ax ingest submit`.",
+                summary.read,
+                summary.records,
+                out.display(),
+                summary.withdrawn,
+                summary.not_cc0,
+                summary.no_fix,
+                summary.unmaintained,
+                summary.malformed,
+                out.display()
+            )?;
+            Ok(())
+        }
+        IngestCommand::RustReleases {
+            from,
+            fetch,
+            since,
+            max,
+            out,
+            claude,
+            model,
+            max_budget_usd,
+        } => {
+            let text = if fetch {
+                writeln!(io.err, "downloading {}", releases::URL)?;
+                let resp = reqwest::Client::new()
+                    .get(releases::URL)
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                if resp.content_length().unwrap_or(0) > 16 * 1024 * 1024 {
+                    return Err("RELEASES.md is unexpectedly large".into());
+                }
+                resp.text().await?
+            } else {
+                let path = from.ok_or("pass --from or --fetch")?;
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?
+            };
+            let floor = since.as_deref().map(releases::numbers).unwrap_or_default();
+            let mut rs = releases::parse(&text);
+            rs.retain(|r| r.numbers() >= floor);
+            rs.truncate(max);
+            let extractor = crate::extract::Claude::new(claude, model, max_budget_usd);
+            let (seeds, summary) = tokio::task::spawn_blocking(move || {
+                let registry = ax_schema::KindRegistry::builtin();
+                releases::import(&rs, &extractor, &registry, &fetched_at, |r| {
+                    eprintln!("extracting Rust {}", r.version);
+                })
+            })
+            .await?;
+            cold::write_candidates(&out, &seeds)?;
+            if ctx.json {
+                return print_json(io.out, &summary);
+            }
+            writeln!(
+                io.out,
+                "{} releases, {} notes: {} records in {}; {} skipped, {} dropped for repeating \
+                 the notes' wording, {} invalid, {} releases failed. Nothing was sent: check \
+                 them with `ax ingest show {}`, then `ax ingest submit`.",
+                summary.releases,
+                summary.notes,
+                summary.records,
+                out.display(),
+                summary.skipped,
+                summary.copied,
+                summary.invalid,
+                summary.failed,
+                out.display()
+            )?;
+            Ok(())
+        }
+        IngestCommand::Show { file } => {
+            let seeds = cold::read_candidates(&file)?;
+            if ctx.json {
+                return print_json(io.out, &seeds);
+            }
+            for s in &seeds {
+                cold::show(s, io.out)?;
+            }
+            writeln!(io.err, "{} candidates.", seeds.len())?;
+            Ok(())
+        }
+        IngestCommand::Submit { file, space } => {
+            let seeds = cold::read_candidates(&file)?;
+            let client = ctx.owner()?;
+            let totals = cold::submit(&client, seeds, space.as_deref(), io.err).await?;
+            cold::report_submitted(&totals, ctx.json, io.out)
+        }
+    }
+}
+
+/// The commit a git checkout is at, if it is one.
+fn git_head(dir: &std::path::Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .output()
+        .ok()?;
+    let rev = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (out.status.success() && rev.bytes().all(|b| b.is_ascii_hexdigit()) && !rev.is_empty())
+        .then_some(rev)
+}
+
+#[allow(clippy::too_many_lines)] // one arm per subcommand
+async fn drill_command(ctx: &Ctx, command: DrillCommand, io: &mut Io<'_>) -> Result<(), BoxError> {
+    use crate::drill::{
+        self,
+        sandbox::{Docker, DockerBox},
+        spec::Drill,
+    };
+    match command {
+        DrillCommand::List { dir } => {
+            let drills = Drill::load_dir(&dir)?;
+            if ctx.json {
+                let list: Vec<Value> = drills
+                    .iter()
+                    .map(|d| {
+                        json!({
+                            "id": d.id,
+                            "title": d.title,
+                            "image": d.image,
+                            "network": d.network.as_str(),
+                        })
+                    })
+                    .collect();
+                return print_json(io.out, &list);
+            }
+            let mut t = Table::new(&["ID", "IMAGE", "NETWORK", "TITLE"]);
+            for d in &drills {
+                t.row(vec![
+                    d.id.clone(),
+                    d.image.clone(),
+                    d.network.as_str().into(),
+                    d.title.clone(),
+                ]);
+            }
+            t.write(io.out)?;
+            Ok(())
+        }
+        DrillCommand::Check {
+            dir,
+            ids,
+            run,
+            docker,
+        } => {
+            let drills = selected(Drill::load_dir(&dir)?, &ids)?;
+            if !run {
+                writeln!(
+                    io.out,
+                    "{} drills parse and follow the rules.",
+                    drills.len()
+                )?;
+                return Ok(());
+            }
+            let runtime = Docker { bin: docker };
+            runtime.check()?;
+            let mut failed = 0;
+            for d in drills {
+                writeln!(io.err, "checking {} with its reference fix", d.id)?;
+                let rt = runtime.clone();
+                let r = tokio::task::spawn_blocking(move || {
+                    drill::run(&d, &rt, &drill::agent::Reference).map(|o| (d.id, o))
+                })
+                .await?;
+                match r {
+                    Ok((id, o)) => {
+                        writeln!(io.out, "ok    {id} ({} steps replayed)", o.steps)?;
+                        if let ax_api::Provenance::Drill(p) = &o.seed.provenance {
+                            let versions: Vec<String> =
+                                p.versions.iter().map(|(k, v)| format!("{k} {v}")).collect();
+                            writeln!(
+                                io.out,
+                                "      {}\n      {}",
+                                clean(&p.image_digest),
+                                clean(&versions.join(", "))
+                            )?;
+                        }
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        writeln!(io.out, "FAIL  {}", clean(&e.to_string()))?;
+                    }
+                }
+            }
+            if failed > 0 {
+                return Err(format!("{failed} drills failed").into());
+            }
+            Ok(())
+        }
+        DrillCommand::Run(args) => drill_run(ctx, args, io).await,
+        DrillCommand::Show { file } => {
+            let seeds = cold::read_candidates(&file)?;
+            if ctx.json {
+                return print_json(io.out, &seeds);
+            }
+            for s in &seeds {
+                cold::show(s, io.out)?;
+            }
+            writeln!(io.err, "{} candidates.", seeds.len())?;
+            Ok(())
+        }
+        DrillCommand::Submit { file, space } => {
+            let seeds = cold::read_candidates(&file)?;
+            let client = ctx.owner()?;
+            let totals = cold::submit(&client, seeds, space.as_deref(), io.err).await?;
+            cold::report_submitted(&totals, ctx.json, io.out)
+        }
+        DrillCommand::SandboxMcp {
+            container,
+            timeout,
+            docker,
+        } => {
+            let sandbox = DockerBox::attach(Docker { bin: docker }, &container)?;
+            let tools =
+                drill::mcp::SandboxTools::new(sandbox, Duration::from_secs(timeout.clamp(1, 3600)));
+            drill::mcp::serve_stdio(tools).await?;
+            Ok(())
+        }
+    }
+}
+
+/// The drills named by `ids` (all if none), in order.
+fn selected(
+    drills: Vec<crate::drill::spec::Drill>,
+    ids: &[String],
+) -> Result<Vec<crate::drill::spec::Drill>, BoxError> {
+    if ids.is_empty() {
+        return Ok(drills);
+    }
+    let mut out = Vec::new();
+    for id in ids {
+        let d = drills
+            .iter()
+            .find(|d| &d.id == id)
+            .ok_or_else(|| format!("no drill {}", clean(id)))?;
+        out.push(d.clone());
+    }
+    Ok(out)
+}
+
+async fn drill_run(ctx: &Ctx, args: DrillRun, io: &mut Io<'_>) -> Result<(), BoxError> {
+    use crate::drill::{
+        self,
+        agent::{Agent, ClaudeAgent, Reference},
+        sandbox::Docker,
+        spec::Drill,
+    };
+    let drills = selected(Drill::load_dir(&args.dir)?, &args.ids)?;
+    let runtime = Docker {
+        bin: args.docker.clone(),
+    };
+    runtime.check()?;
+    let agent: std::sync::Arc<dyn Agent> = match args.agent {
+        DrillAgent::Reference => std::sync::Arc::new(Reference),
+        DrillAgent::Claude => std::sync::Arc::new(ClaudeAgent::new(
+            args.claude.clone(),
+            std::env::current_exe()?,
+            args.docker.clone(),
+            args.model.clone(),
+            args.max_budget_usd,
+        )),
+    };
+    let mut seeds = Vec::new();
+    let mut failed = 0usize;
+    for d in drills {
+        writeln!(io.err, "running {} with {}", d.id, clean(&agent.name()))?;
+        let rt = runtime.clone();
+        let a = std::sync::Arc::clone(&agent);
+        let r = tokio::task::spawn_blocking(move || drill::run(&d, &rt, a.as_ref())).await?;
+        match r {
+            Ok(o) => {
+                writeln!(io.err, "  fixed and replayed ({} steps)", o.steps)?;
+                seeds.push(o.seed);
+            }
+            Err(e) => {
+                failed += 1;
+                writeln!(io.err, "  no seed: {}", clean(&e.to_string()))?;
+            }
+        }
+    }
+    cold::append_candidates(&args.out, &seeds)?;
+    if ctx.json {
+        return print_json(
+            io.out,
+            &json!({ "candidates": seeds.len(), "failed": failed, "out": args.out }),
+        );
+    }
+    writeln!(
+        io.out,
+        "{} drills fixed and replayed, {failed} failed; candidates appended to {}. Nothing \
+         was sent: check them with `ax drill show {1}`, then `ax drill submit {1}`.",
+        seeds.len(),
+        args.out.display()
+    )?;
+    Ok(())
+}
+
+async fn harvest_command(
+    ctx: &Ctx,
+    command: HarvestCommand,
+    env: &(dyn Fn(&str) -> Option<String> + Sync),
+    io: &mut Io<'_>,
+) -> Result<(), BoxError> {
+    match command {
+        HarvestCommand::Scan(args) => harvest_scan(ctx, args, env, io).await,
+        HarvestCommand::Show { file } => {
+            let seeds = cold::read_candidates(&file)?;
+            if ctx.json {
+                return print_json(io.out, &seeds);
+            }
+            for s in &seeds {
+                cold::show(s, io.out)?;
+            }
+            writeln!(io.err, "{} candidates.", seeds.len())?;
+            Ok(())
+        }
+        HarvestCommand::Submit { file, space } => {
+            let seeds = cold::read_candidates(&file)?;
+            let edits = seeds
+                .iter()
+                .filter(|s| matches!(&s.provenance, ax_api::Provenance::Harvest(h) if h.has_edits))
+                .count();
+            if edits > 0 {
+                writeln!(
+                    io.err,
+                    "{edits} of {} candidates carry diffs from your code. They go to a private \
+                     space and wait for your review; nothing is published until you approve it.",
+                    seeds.len()
+                )?;
+            }
+            let client = ctx.owner()?;
+            let totals = cold::submit(&client, seeds, space.as_deref(), io.err).await?;
+            cold::report_submitted(&totals, ctx.json, io.out)
+        }
+        HarvestCommand::Eval { dir, harness } => {
+            let score = harvest::score_detection(harness, &dir)?;
+            if ctx.json {
+                return print_json(io.out, &score);
+            }
+            writeln!(
+                io.out,
+                "found {} episodes, {} labeled real of {} labeled: precision {:.2}, recall {:.2}",
+                score.found, score.correct, score.labeled, score.precision, score.recall
+            )?;
+            Ok(())
+        }
+    }
+}
+
+async fn harvest_scan(
+    ctx: &Ctx,
+    args: HarvestScan,
+    env: &(dyn Fn(&str) -> Option<String> + Sync),
+    io: &mut Io<'_>,
+) -> Result<(), BoxError> {
+    use harvest::transcript;
+    let dir = match args.dir.clone() {
+        Some(d) => d,
+        None => {
+            transcript::default_dir(args.harness, env).ok_or("no home directory: pass --dir")?
+        }
+    };
+    let mut files = transcript::files(&dir, Some(Duration::from_secs(args.days * 86_400)));
+    if let Some(project) = &args.project {
+        files.retain(|f| {
+            f.parent()
+                .and_then(|p| p.file_name())
+                .is_some_and(|n| n.to_string_lossy().contains(project.as_str()))
+        });
+    }
+    let mut summary = harvest::Summary::default();
+    let prepared = harvest::prepared_episodes(args.harness, &files, args.max, &mut summary);
+    if args.dry_run {
+        for p in &prepared {
+            writeln!(
+                io.out,
+                "{}  {}  {} fix actions  {}",
+                p.key,
+                p.detector.as_str(),
+                p.fix.len(),
+                clean(&p.failing_cmd.chars().take(100).collect::<String>())
+            )?;
+        }
+        writeln!(
+            io.err,
+            "{} transcripts, {} resolved errors; nothing was extracted or sent.",
+            summary.sessions, summary.episodes
+        )?;
+        return Ok(());
+    }
+    let extractor = crate::extract::Claude::new(args.claude, args.model, args.max_budget_usd);
+    let registry = std::sync::Arc::new(ax_schema::KindRegistry::builtin());
+    let mut seeds = Vec::new();
+    for p in &prepared {
+        summary.extracted += 1;
+        writeln!(io.err, "extracting {} ({})", p.key, p.detector.as_str())?;
+        let p = p.clone();
+        let ex = extractor.clone();
+        let reg = std::sync::Arc::clone(&registry);
+        let outcome =
+            tokio::task::spawn_blocking(move || harvest::extract_one(&p, &ex, &reg)).await?;
+        match outcome {
+            Ok(harvest::Outcome::Candidate(seed)) => seeds.push(*seed),
+            Ok(harvest::Outcome::Skipped(why)) => {
+                summary.skipped += 1;
+                writeln!(io.err, "  skipped: {}", clean(&why))?;
+            }
+            Ok(harvest::Outcome::Invalid(why)) => {
+                summary.invalid += 1;
+                writeln!(io.err, "  not usable: {}", clean(&why))?;
+            }
+            Err(e) => {
+                summary.failed += 1;
+                writeln!(io.err, "  failed: {}", clean(&e.to_string()))?;
+                if matches!(e, crate::extract::Error::Spawn { .. }) {
+                    return Err(e.into());
+                }
+            }
+        }
+    }
+    summary.candidates = seeds.len();
+    cold::write_candidates(&args.out, &seeds)?;
+    if ctx.json {
+        return print_json(io.out, &summary);
+    }
+    writeln!(
+        io.out,
+        "{} transcripts, {} resolved errors, {} extracted: {} candidates in {}, {} skipped, {} \
+         not usable, {} failed.",
+        summary.sessions,
+        summary.episodes,
+        summary.extracted,
+        summary.candidates,
+        args.out.display(),
+        summary.skipped,
+        summary.invalid,
+        summary.failed
+    )?;
+    writeln!(
+        io.err,
+        "Nothing was sent to the hub. Check them with `ax harvest show {0}`, then send them for \
+         review with `ax harvest submit {0}`.",
+        args.out.display()
+    )?;
+    Ok(())
 }
 
 /// Print JSON, with hidden characters escaped (the value is unchanged).
@@ -1358,12 +1889,13 @@ async fn review(ctx: &Ctx, command: ReviewCommand, io: &mut Io<'_>) -> Result<()
                 writeln!(io.err, "Nothing to review.")?;
                 return Ok(());
             }
-            let mut table = Table::new(&["ID", "KIND", "SPACE", "HELD AT", "FINDINGS"]);
+            let mut table = Table::new(&["ID", "KIND", "SPACE", "SOURCE", "HELD AT", "FINDINGS"]);
             for h in &queue {
                 table.row([
                     h.id.to_string(),
                     h.kind.clone(),
                     h.space.clone(),
+                    h.source.clone(),
                     h.held_at.clone(),
                     finding_lines(&h.findings).len().to_string(),
                 ]);
@@ -1388,6 +1920,29 @@ async fn review(ctx: &Ctx, command: ReviewCommand, io: &mut Io<'_>) -> Result<()
                 clean(&record.space)
             )?;
             writeln!(io.out, "held at   {}", clean(&record.held_at))?;
+            if record.source == "live" {
+                writeln!(io.out, "source    live ({})", clean(&record.license))?;
+            } else {
+                writeln!(
+                    io.out,
+                    "source    {} ({}), held for review with zero outcomes",
+                    clean(&record.source),
+                    clean(&record.license)
+                )?;
+            }
+            if let Some(p) = &record.provenance {
+                cold::write_provenance(
+                    io.out,
+                    p,
+                    record.source_url.as_deref(),
+                    Some(&record.license),
+                )?;
+            }
+            let diffs = cold::edits(&record.body["fix"]);
+            if !diffs.is_empty() {
+                writeln!(io.out, "diffs")?;
+                cold::write_diffs(io.out, &diffs, &record.source)?;
+            }
             writeln!(io.out, "findings")?;
             for line in finding_lines(&record.findings) {
                 writeln!(io.out, "  - {}", clean(&line))?;

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use ax_api::ReviewRequest;
 use ax_core::{
     AgentView, CreateAgent, CreateSpace, HeldRecord, Hub, IssuedSecret, KeyView, ReviewResult,
-    SpaceView,
+    SeedRequest, SeedResult, SpaceView,
 };
 use axum::{Json, extract::State, http::StatusCode};
 use uuid::Uuid;
@@ -253,4 +253,32 @@ pub async fn review(
         hub.review(owner.owner.id, &id, req.review, req.note.as_deref())
             .await?,
     ))
+}
+
+/// Seed a question and answer from `ax harvest`, `ax drill`, or `ax
+/// ingest`. Seeds are always held for review, keep their source in the
+/// signed envelope, and start with zero outcomes; sending the same `key`
+/// again returns the first seed (ADR-0030).
+#[utoipa::path(
+    post, path = "/v1/owner/seeds", tag = "owner",
+    request_body = SeedRequest,
+    responses(
+        (status = 201, body = SeedResult, description = "Stored and held for review"),
+        (status = 200, body = SeedResult, description = "Seeded before under this key; nothing changed"),
+        (status = "4XX", body = ax_api::Problem, content_type = "application/problem+json"),
+    ),
+    security(("owner_token" = []), ("session" = []))
+)]
+pub async fn seed(
+    State(hub): State<Arc<Hub>>,
+    OwnerAuth(owner): OwnerAuth,
+    Body(req): Body<SeedRequest>,
+) -> ApiResult<(StatusCode, Json<SeedResult>)> {
+    let result = hub.seed(&owner, req).await?;
+    let status = if result.already_seeded {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(result)))
 }

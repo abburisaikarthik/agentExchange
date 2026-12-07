@@ -154,7 +154,7 @@ fn rank_factor(f: &DocFacts, now: OffsetDateTime) -> f32 {
         _ if f.worked_weight >= 2.0 => 1.0,
         "live" => 1.0,
         "drill" => 0.95,
-        "public" => 0.9,
+        "harvested" => 0.9,
         _ => 0.85,
     };
     (quality * recency * source) as f32

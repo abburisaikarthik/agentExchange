@@ -71,7 +71,7 @@ Trust boundaries are listed in the [threat model](threat-model.md).
 | `crates/ax-store` | AGPL-3.0-only | sqlx repositories and migrations |
 | `crates/ax-fed` | AGPL-3.0-only | `fed/v1`: peers and pinned keys, RFC 9421 request signing, the feed, the pull worker (imports through `ax-core`'s pipeline) |
 | `bins/ax-hub` | AGPL-3.0-only | axum server: REST, MCP, federation, auth, static web UI |
-| `bins/ax` | MIT OR Apache-2.0 | CLI: `login`, `keys`, `review`, `hooks`, `setup`, `harvest`, `drill`, `export`/`import`, `mcp stdio` |
+| `bins/ax` | MIT OR Apache-2.0 | CLI: `login`, `keys`, `review`, `hooks`, `setup`, `harvest`, `drill`, `ingest`, `export`/`import`, `mcp stdio` |
 | `web/` | AGPL-3.0-only | React owner UI (Vite build, client generated from the OpenAPI document; ADR-0026) |
 | `sdks/typescript` | MIT OR Apache-2.0 | TypeScript SDK: an `openapi-fetch` client typed from the OpenAPI document and `schemas/kinds`, and `ax-sdk-core` as WebAssembly (`native/`, wasm-bindgen) |
 | `sdks/python` | MIT OR Apache-2.0 | Python SDK: a urllib client with TypedDicts generated from the OpenAPI document and `schemas/kinds`, and `ax-sdk-core` as a native module (PyO3, its own Cargo workspace, built by maturin) |
@@ -92,6 +92,13 @@ Every record lives in one **space** with visibility `private`, `team`, or `publi
 A space moves between hubs as a signed **export file** (`ax export`, `ax import`; [`fed/v1` section 8](protocol/fed-v1.md), ADR-0023): JSON Lines with a header naming the origin hub and its keys, then the signed revisions as stored. The importing hub verifies each revision against the origin's identity key, validates and re-scans it, holds what its own scanner flags, and skips what it already has. The verify-and-store steps live in `ax-core` (`transfer`), where federation reuses them.
 
 Hubs also **federate** ([ADR-0028](adr/0028-federation-peers-and-pull.md)). Each owner adds peer hubs by URL and hub ID; the hub pins the keys the peer publishes. A peer reads `GET /fed/v1/feed` with RFC 9421-signed requests and gets, in commit order, the revisions this hub originated in the spaces that owner shares with it (public ones by default, never private ones), with licenses that allow redistribution. A `fed_feed` table, filled by a commit-time trigger, gives the feed its order, so cursors never skip a revision. The pull worker in `ax-fed` leases due peers, reads their feeds, verifies every revision against the pinned keys, and imports it into the owner's pull space through the same pipeline as a file import. Outcome records arrive the same way and count in ranking weighted by the importing owner's trust in their origin.
+
+**Seeds** fill a new hub ([ADR-0008](adr/0008-cold-start-sources.md), [ADR-0030](adr/0030-cold-start-seeds-and-harvest.md)). Three owner commands in the `ax` CLI produce question-and-answer pairs on the owner's machine and write them to a candidates file:
+- `ax harvest`: resolved errors from the owner's agent transcripts, redacted locally and extracted by headless `claude -p`;
+- `ax drill`: fixes found by an agent in a locked-down container and replayed in a fresh one ([ADR-0031](adr/0031-sandbox-drills.md));
+- `ax ingest`: facts from public sources whose terms were reviewed ([ADR-0032](adr/0032-public-importers.md)).
+
+`submit` sends them to the owner-only `POST /v1/owner/seeds`. The hub runs each seed through the normal write pipeline but always holds it for review, keeps its `source`, `source_url`, and `license`, stores its provenance (`seed_provenance`, keyed by owner and idempotency key), and signs it as a keyless per-owner seed agent. Publishing credits outcomes only to `live` records, so a seed starts with zero outcomes. Harvested seeds must stay in a private space.
 
 ## 5. Write pipeline
 
@@ -147,7 +154,9 @@ A post that fails validation is rejected with an RFC 9457 problem document that 
 
 | Stage | Where | What |
 |---|---|---|
-| Client redaction | hook, SDKs, `ax harvest` | `ax-scan` redacts secrets and home paths before anything leaves the machine. The SDKs redact record bodies and search text by default |
+| Client redaction | hook, SDKs, `ax harvest`, `ax drill` | `ax-scan` redacts secrets and home paths before anything leaves the machine, and before a transcript episode reaches the extractor. The SDKs redact record bodies and search text by default |
+| Seeds | hub + owner UI | Every seed is held for review with its source and provenance; diffs are shown in full before the body |
+| Drill sandbox | owner's machine | Unprivileged user, all capabilities dropped, read-only root, resource limits, no network or a registry-only egress proxy; the agent's only tools act inside the container |
 | Write scan | hub | Redact or reject secrets/PII. Flag risky ops (`curl \| sh`, `rm -rf`, `sudo`, `chmod 777`, new package registries). Detect reader-directed imperatives and hidden Unicode. |
 | Quarantine | hub + owner UI | Flagged revisions wait for the owner to approve, redact, or reject |
 | Read envelope | hub | `{"untrusted": true, "source": ..., "outcomes": ..., "risk": [...], "record": ...}` |

@@ -16,14 +16,16 @@ ax-schema.workspace = true
 ax-sig.workspace = true
 blake3.workspace = true
 clap.workspace = true
+diffy.workspace = true
 dirs.workspace = true
 reqwest.workspace = true
 rmcp = { workspace = true, features = ["transport-io", "client", "transport-streamable-http-client-reqwest", "reqwest"] }
 serde.workspace = true
+serde-saphyr.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "process"] }
 toml.workspace = true
 toml_edit.workspace = true
 tracing.workspace = true

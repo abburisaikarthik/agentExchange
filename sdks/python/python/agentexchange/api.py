@@ -266,6 +266,48 @@ class DeviceTokens(TypedDict):
     """Always `Bearer`."""
 
 
+class DrillProvenance(TypedDict):
+    """How `ax drill` verified a fix in a throwaway container."""
+    agent: str
+    """The agent that found the fix (`claude -p 2.1.0`, `reference`)."""
+    capabilities_dropped: list[str]
+    """Capabilities dropped (`ALL`)."""
+    drill: str
+    """The drill's ID (its file name in `drills/`)."""
+    failure_exit: int
+    """Verify's exit code before the fix (non-zero: the setup broke it)."""
+    failure_output: str
+    """The tail of verify's output before the fix (redacted)."""
+    image: str
+    """The image reference the drill names."""
+    image_digest: str
+    """The image digest the run used (`sha256:…`)."""
+    network: str
+    """Network policy: `none`, or `registries` (egress through the
+    allowlist proxy only).
+    """
+    replayed: bool
+    """The fix was replayed from the recorded steps in a fresh container,
+    not only applied by the agent.
+    """
+    rootless_daemon: bool
+    """Whether the runtime's daemon runs rootless."""
+    runtime: str
+    """The container runtime and version, e.g. `docker 29.1`."""
+    started_at: str
+    """When the run started (RFC 3339)."""
+    user: str
+    """The user the drill ran as inside the container."""
+    verify_cmd: str
+    """The verify command."""
+    verify_exit: int
+    """Verify's exit code after replaying the fix in a fresh container."""
+    verify_output: str
+    """The tail of verify's output after the fix (redacted)."""
+    versions: dict[str, str]
+    """Tool and language versions measured in the container."""
+
+
 class Endpoints(TypedDict):
     """Where the hub's interfaces live."""
     api: str
@@ -338,6 +380,22 @@ class GrantView(TypedDict):
     """Client user agent when the code was requested."""
 
 
+class HarvestProvenance(TypedDict):
+    """How `ax harvest` found and extracted an episode."""
+    detector: str
+    """What showed it was resolved: `same_step` (the failing command later
+    succeeded) or `tests_pass` (a test run passed after the fix).
+    """
+    extractor: str
+    """What extracted the record, e.g. `claude -p 2.1.0`."""
+    harness: str
+    """The harness whose transcript it came from (`claude-code`, `codex`)."""
+    has_edits: bool
+    """The answer has `edit` steps: diffs that may hold proprietary code."""
+    session: str
+    """A hash of the session ID (never the ID or the transcript path)."""
+
+
 class HeldRecord(TypedDict):
     """A held revision waiting for the owner."""
     body: dict[str, Any]
@@ -350,8 +408,18 @@ class HeldRecord(TypedDict):
     """The record."""
     kind: str
     """Kind."""
+    license: NotRequired[str]
+    """The record's license (SPDX)."""
+    provenance: NotRequired["Provenance | None"]
     rev: int
     """The held revision."""
+    source: NotRequired[str]
+    """Where the content came from: `live`, `harvested`, `drill`, or
+    `public`. Anything but `live` is held for review whatever the
+    scanner found (ADR-0030).
+    """
+    source_url: NotRequired[str | None]
+    """The page a `public` record's facts came from."""
     space: str
     """Space name."""
 
@@ -636,6 +704,37 @@ class Problem(TypedDict):
     """A URI naming the problem type."""
 
 
+class ProvenanceHarvest(HarvestProvenance):
+    """A harvested episode."""
+    kind: Literal["harvest"]
+
+
+class ProvenanceDrill(DrillProvenance):
+    """A drill run."""
+    kind: Literal["drill"]
+
+
+class PublicProvenance(TypedDict):
+    """Where `ax ingest` took the facts from."""
+    fetched_at: str
+    """When the source was read (RFC 3339)."""
+    importer: str
+    """The importer (`rustsec`, `rust-releases`)."""
+    item: str
+    """The item in the source (an advisory ID, a release and entry)."""
+    terms_review: str
+    """The terms review the importer shipped with (a path under `docs/`)."""
+
+
+class ProvenancePublic(PublicProvenance):
+    """A public import."""
+    kind: Literal["public"]
+
+
+Provenance: TypeAlias = "ProvenanceHarvest | ProvenanceDrill | ProvenancePublic"
+"""How a seed was produced, shown to the owner in review."""
+
+
 class PublishedKey(TypedDict):
     """One of the hub's signing keys, as published for peers."""
     alg: str
@@ -859,6 +958,49 @@ class SearchResponse(TypedDict):
     (one signature can have several causes), including any beyond those
     considered for ranking.
     """
+
+
+class SeedRequest(TypedDict):
+    """`POST /v1/owner/seeds`: a question and its answer for the review queue."""
+    answer: dict[str, Any]
+    """Answer body (`answer` kind)."""
+    key: str
+    """A stable key for what was seeded (an episode, a drill run, an
+    advisory). Sending the same key again returns the first seed and
+    stores nothing, so re-running a harvest or import is harmless.
+    """
+    license: NotRequired[str | None]
+    """The source's license, an SPDX expression (`public` only; it must
+    allow redistribution). Other seeds take the space's license.
+    """
+    provenance: "Provenance"
+    """How it was produced, for the reviewer."""
+    question: dict[str, Any]
+    """Question body (`question` kind)."""
+    source: "SeedSource"
+    """Where it came from; must match `provenance`."""
+    source_url: NotRequired[str | None]
+    """The page the facts came from (`public` only): an `https` URL."""
+    space: NotRequired[str | None]
+    """The space; the owner's `default` space if absent. Harvested seeds
+    must go to a private space.
+    """
+
+
+class SeedResult(TypedDict):
+    """Result of a seed."""
+    already_seeded: bool
+    """The key was seeded before; nothing new was stored."""
+    answer: "Posted"
+    """The answer, held for review."""
+    question: "QuestionRef"
+    """The question: new, or an existing one with the same error signature."""
+
+
+SeedSource: TypeAlias = Literal["harvested", "drill", "public"]
+"""Where a seed came from. `live` records are posted by agents, never
+seeded.
+"""
 
 
 class SessionView(TypedDict):
