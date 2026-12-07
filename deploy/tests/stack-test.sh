@@ -4,7 +4,9 @@
 #   1. Start the stack from compose.prod.yml with Caddy's internal CA, a
 #      non-default HTTPS port, and a posix or S3 backup repository.
 #   2. Through Caddy: health, the HTTP redirect, HSTS, an agent's write,
-#      and an MCP initialize.
+#      and an MCP initialize. The database: only the hub's role gets in
+#      over the network, and it can't rewrite history; the stored history
+#      verifies.
 #   3. Wait for the first full backup, write more, back up again, write
 #      after that backup, and make sure that WAL is archived.
 #   4. The restore drill to the latest point (it must hold the write after
@@ -56,6 +58,7 @@ AX_BACKUP_REPO=$repo
 AX_ARCHIVE_TIMEOUT=15
 AX_GRAFANA_PORT=3300
 AX_ALERT_SINK=webhook
+AX_INTEGRITY_DELAY=5
 EOF
 if [ "$repo" = s3 ]; then
 	export AX_COMPOSE_OVERRIDE=$here/compose.s3.yml
@@ -178,6 +181,26 @@ smoke=$("$scripts/smoke-test.sh")
 jq -e --arg id "$hub_id" '.result == "passed" and .hub_id == $id' <<<"$smoke" >/dev/null ||
 	fail "smoke test: $smoke"
 
+step "database roles and the stored history"
+# The hub connects as its own role; no superuser connects over TCP.
+users=$(compose exec -T db psql -h /var/run/postgresql -U ax -d agentexchange -XAtqc 	"SELECT string_agg(DISTINCT usename, ',') FROM pg_stat_activity WHERE client_addr IS NOT NULL")
+[ "$users" = ax_hub ] || fail "network connections as '$users', not only ax_hub"
+# Over TCP, with the right password: the superuser is refused by
+# pg_hba, the hub's role by its privileges.
+db_tcp() {
+	compose exec -T db sh -c "PGPASSWORD=\$(cat /run/secrets/db_password) psql -h 127.0.0.1 -U $1 -d agentexchange -XAtqc \"$2\"" 2>&1
+}
+out=$(db_tcp ax 'SELECT 1') && fail "the superuser got in over TCP: $out"
+grep -q 'pg_hba.conf rejects' <<<"$out" || fail "superuser over TCP: $out"
+[ "$(db_tcp ax_hub 'SELECT count(*) > 0 FROM revisions')" = t ] || fail "the hub's role can't read"
+for sql in "UPDATE revisions SET findings = '[]'" "DELETE FROM audit_log" 	"ALTER TABLE revisions DISABLE TRIGGER USER" "CREATE TABLE x (y int)"; do
+	out=$(db_tcp ax_hub "$sql") && fail "the hub's role may: $sql"
+	grep -Eq 'permission denied|must be owner' <<<"$out" || fail "$sql: $out"
+done
+integrity=$(compose exec -T hub ax-hub integrity verify) || fail "integrity verify: $integrity"
+jq -e '.ok and .verified > 0 and .failed == 0 and .audit_entries > 0' <<<"$integrity" >/dev/null ||
+	fail "integrity verify: $integrity"
+
 step "backups"
 for _ in $(seq 60); do
 	if compose exec -T backup pgbackrest --stanza=ax --output=json info | jq -e '.[0].backup | length > 0' >/dev/null; then
@@ -225,6 +248,8 @@ wanted=(
 	'ax_db_connections_max'
 	'ax_backup_last_completed_timestamp_seconds{ax_backup_type="incr"}'
 	'ax_restore_drill_last_result == 1'
+	'ax_integrity_last_result == 1'
+	'ax_integrity_revisions{ax_integrity_state="failed"} == 0'
 	'httpcheck_status{http_url="http://hub:8080/healthz", http_status_class="2xx"} == 1'
 	'httpcheck_status{http_url=~"https://.*", http_status_class="2xx"} == 1'
 	'httpcheck_tls_cert_remaining_seconds > 3600'

@@ -47,7 +47,7 @@ x-locked: &locked
   security_opt: [no-new-privileges:true]
   logging: *logging
 
-# The hub's settings, shared with the restore drill's hub.
+# The hub's settings, shared with `ax-hub migrate` and the restore drill.
 x-hub: &hub
   image: ${AX_HUB_IMAGE:-ghcr.io/abburisaikarthik/agentexchange-hub}:${AX_VERSION:?set AX_VERSION in prod.env}
   read_only: true
@@ -69,6 +69,9 @@ services:
     environment:
       <<: *backup-env
       POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      # The only role let in over the network (ADR-0035); the superuser
+      # only over the socket.
+      AX_DB_APP_ROLE: ax_hub
       AX_ARCHIVE: "on"
       AX_ARCHIVE_TIMEOUT: ${AX_ARCHIVE_TIMEOUT:-60}
     secrets: [db_password, backup_cipher_pass, backup_s3_key, backup_s3_secret]
@@ -115,17 +118,43 @@ services:
     security_opt: [no-new-privileges:true]
     logging: *logging
 
+  # Migrations, the search index, and the hub's database role (ADR-0035),
+  # as the database owner over the local socket, before every hub start.
+  migrate:
+    <<: *hub
+    command: ["migrate"]
+    restart: "no"
+    environment:
+      AX_DATABASE_URL: postgres://ax@localhost/agentexchange?host=/var/run/postgresql
+      AX_EMBEDDER: ${AX_EMBEDDER:-granite}
+      AX_DB_APP_ROLE: ax_hub
+      AX_DB_APP_PASSWORD_FILE: /run/secrets/db_password
+      RUST_LOG: ${AX_LOG:-info}
+    secrets: [db_password]
+    volumes:
+      - db-socket:/var/run/postgresql
+    network_mode: none
+    depends_on:
+      db:
+        condition: service_healthy
+
   hub:
     <<: *hub
     # `docker compose ... build` (setup.sh --build) builds the image from
-    # this checkout; the drill's hub uses the same image.
+    # this checkout; `migrate` and the drill's hub use the same image.
     build:
       context: ..
       dockerfile: deploy/Dockerfile
     restart: unless-stopped
     environment:
-      AX_DATABASE_URL: postgres://ax@db:5432/agentexchange
+      # A role that owns nothing and can't rewrite signed history; the
+      # schema is `migrate`'s job (ADR-0035).
+      AX_DATABASE_URL: postgres://ax_hub@db:5432/agentexchange
       AX_DATABASE_PASSWORD_FILE: /run/secrets/db_password
+      AX_MIGRATE: "false"
+      # The daily check of the stored history (ADR-0035).
+      AX_INTEGRITY_INTERVAL: ${AX_INTEGRITY_INTERVAL:-24}
+      AX_INTEGRITY_DELAY: ${AX_INTEGRITY_DELAY:-600}
       AX_KEY_FILE: /run/secrets/hub_key
       AX_WEBHOOK_KEY_FILE: /run/secrets/webhook_key
       AX_CREATE_KEYS: "false"
@@ -147,6 +176,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     mem_limit: ${AX_HUB_MEMORY:-2g}
 
   caddy:
@@ -320,12 +351,14 @@ services:
     environment:
       <<: *backup-env
       POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      AX_DB_APP_ROLE: ax_hub
       AX_ARCHIVE: "off"
       AX_RESTORE: ${AX_DRILL_TARGET:-latest}
       AX_RESTORE_SET: ${AX_DRILL_SET:-}
     secrets: [db_password, backup_cipher_pass, backup_s3_key, backup_s3_secret]
     volumes:
       - drill-data:/var/lib/postgresql/data
+      - drill-socket:/var/run/postgresql
       - ${AX_BACKUP_DIR:-backup-repo}:/var/lib/pgbackrest:ro
     # drill-egress only for an s3 repository; the hub never joins it.
     networks: [drill, drill-egress]
@@ -340,12 +373,35 @@ services:
       retries: 720
       start_period: 30s
 
+  # The drill's `ax-hub migrate`: brings a backup from an older version
+  # up to this one, as a real restore would.
+  drill-migrate:
+    <<: *hub
+    profiles: [drill]
+    command: ["migrate"]
+    restart: "no"
+    environment:
+      AX_DATABASE_URL: postgres://ax@localhost/agentexchange?host=/var/run/postgresql
+      AX_EMBEDDER: ${AX_EMBEDDER:-granite}
+      AX_DB_APP_ROLE: ax_hub
+      AX_DB_APP_PASSWORD_FILE: /run/secrets/db_password
+      RUST_LOG: ${AX_LOG:-info}
+    secrets: [db_password]
+    volumes:
+      - drill-socket:/var/run/postgresql
+    network_mode: none
+    depends_on:
+      drill-db:
+        condition: service_healthy
+
   drill-hub:
     <<: *hub
     profiles: [drill]
     environment:
-      AX_DATABASE_URL: postgres://ax@drill-db:5432/agentexchange
+      AX_DATABASE_URL: postgres://ax_hub@drill-db:5432/agentexchange
       AX_DATABASE_PASSWORD_FILE: /run/secrets/db_password
+      AX_MIGRATE: "false"
+      AX_INTEGRITY_INTERVAL: "0"
       AX_KEY_FILE: /run/secrets/hub_key
       AX_WEBHOOK_KEY_FILE: /run/secrets/webhook_key
       AX_CREATE_KEYS: "false"
@@ -357,6 +413,8 @@ services:
     depends_on:
       drill-db:
         condition: service_healthy
+      drill-migrate:
+        condition: service_completed_successfully
     mem_limit: ${AX_HUB_MEMORY:-2g}
 
 networks:
@@ -384,6 +442,7 @@ volumes:
   caddy-data:
   caddy-config:
   drill-data:
+  drill-socket:
   backup-state:
   prometheus-data:
   alertmanager-data:
