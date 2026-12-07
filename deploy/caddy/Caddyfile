@@ -1,7 +1,14 @@
 # The reverse proxy in front of the hub (ADR-0033): TLS, HTTP to HTTPS
 # redirects, and HSTS. Settings come from the environment (see
 # deploy/prod.env.example):
-#   AX_HOSTNAME     the name (or address) clients use, e.g. hub.example.com
+#   AX_HOSTNAME     the name (or address) in AX_PUBLIC_URL, e.g.
+#                   hub.example.com
+#   AX_EXTRA_HOSTNAMES  more names or addresses the hub answers on,
+#                   space-separated (e.g. the server's LAN IP, when agents
+#                   use the address and the owner's browser a name)
+#   AX_DEFAULT_SNI  the certificate for clients that send no server name,
+#                   which is what connecting by IP address does (default:
+#                   AX_HOSTNAME; set it to the address agents use)
 #   AX_HTTPS_PORT   the HTTPS port on the host (the container listens on
 #                   the same port, so redirects and URLs line up)
 #   AX_HTTP_PORT    the HTTP port on the host (redirects to HTTPS; ACME
@@ -26,7 +33,7 @@
 	skip_install_trust
 	# Clients that connect by IP address send no server name (SNI); they
 	# get this site's certificate.
-	default_sni {$AX_HOSTNAME}
+	default_sni {$AX_DEFAULT_SNI}
 	servers {
 		# Keep slow-header clients from holding connections.
 		timeouts {
@@ -36,7 +43,8 @@
 	}
 }
 
-{$AX_HOSTNAME}:{$AX_HTTPS_PORT:443} {
+# Without a port, site addresses use https_port.
+{$AX_HOSTNAME} {$AX_EXTRA_HOSTNAMES:} {
 	import tls/{$AX_TLS_MODE:internal}.caddy
 
 	header {

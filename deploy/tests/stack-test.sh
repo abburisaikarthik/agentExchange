@@ -40,6 +40,9 @@ AX_PROJECT=ax-test-$repo
 AX_VERSION=${AX_TEST_VERSION:-ci}
 AX_HOSTNAME=$host
 AX_PUBLIC_URL=$base
+AX_EXTRA_HOSTNAMES=127.0.0.1
+AX_ALLOWED_HOSTS=$host,127.0.0.1
+AX_DEFAULT_SNI=127.0.0.1
 AX_HTTPS_PORT=$port
 AX_HTTP_PORT=8080
 AX_LISTEN=127.0.0.1
@@ -148,6 +151,19 @@ mcp=$(api -X POST -H "Authorization: Bearer $key" -H 'Content-Type: application/
 	-d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"stack-test","version":"0"}}}' \
 	"$base/mcp")
 grep -q '"serverInfo"' <<<"$mcp" || fail "MCP initialize: $mcp"
+# By address (no server name sent): the address's own certificate.
+[ "$(curl -sS --fail-with-body --max-time 30 --cacert "$ca" "https://127.0.0.1:$port/healthz")" = ok ] ||
+	fail "healthz by address"
+mcp=$(curl -sS --fail-with-body --max-time 30 --cacert "$ca" -X POST -H "Authorization: Bearer $key" \
+	-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+	-d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"stack-test","version":"0"}}}' \
+	"https://127.0.0.1:$port/mcp")
+grep -q '"serverInfo"' <<<"$mcp" || fail "MCP initialize by address: $mcp"
+
+step "the smoke test"
+smoke=$("$scripts/smoke-test.sh")
+jq -e --arg id "$hub_id" '.result == "passed" and .hub_id == $id' <<<"$smoke" >/dev/null ||
+	fail "smoke test: $smoke"
 
 step "backups"
 for _ in $(seq 60); do

@@ -111,7 +111,8 @@ services:
       AX_WEBHOOK_KEY_FILE: /run/secrets/webhook_key
       AX_CREATE_KEYS: "false"
       AX_PUBLIC_URL: ${AX_PUBLIC_URL:?set AX_PUBLIC_URL in prod.env}
-      AX_ALLOWED_HOSTS: ${AX_HOSTNAME:?set AX_HOSTNAME in prod.env}
+      # Every name and address clients use (comma-separated).
+      AX_ALLOWED_HOSTS: ${AX_ALLOWED_HOSTS:-${AX_HOSTNAME:?set AX_HOSTNAME in prod.env}}
       # Caddy sets it; the hub reads its rightmost value.
       AX_CLIENT_IP_HEADER: X-Forwarded-For
       AX_EMBEDDER: ${AX_EMBEDDER:-granite}
@@ -131,6 +132,8 @@ services:
     environment:
       AX_HOSTNAME: ${AX_HOSTNAME:?set AX_HOSTNAME in prod.env}
       AX_PUBLIC_URL: ${AX_PUBLIC_URL:?set AX_PUBLIC_URL in prod.env}
+      AX_EXTRA_HOSTNAMES: ${AX_EXTRA_HOSTNAMES:-}
+      AX_DEFAULT_SNI: ${AX_DEFAULT_SNI:-${AX_HOSTNAME}}
       AX_HTTPS_PORT: ${AX_HTTPS_PORT:-443}
       AX_HTTP_PORT: ${AX_HTTP_PORT:-80}
       AX_TLS_MODE: ${AX_TLS_MODE:-internal}

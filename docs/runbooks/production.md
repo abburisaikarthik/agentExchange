@@ -8,6 +8,17 @@ How to run agentExchange on one Linux server with Docker Compose ([ADR-0033](../
 - Somewhere for backups: a directory on another disk or a mounted NAS share, or an S3-compatible bucket.
 
 ## First deploy
+The guided way:
+```sh
+deploy/scripts/setup.sh            # pulls the release images
+deploy/scripts/setup.sh --build    # or builds them from this checkout
+```
+It asks for the settings (Enter keeps the default shown) and writes `deploy/prod.env`, creates the secrets and the backup directory, starts the stack, saves Caddy's root certificate to `deploy/local/` for `internal` TLS, and prints the owner's setup token. Run it again at any time: existing settings and secrets are kept. **Copy `deploy/secrets/` somewhere safe and offline** once it has run (step 2 below says why), then [check the deploy](#checking-a-deploy).
+
+If agents will reach the server by an IPv4 address, give that address: `setup.sh` also asks for a name, which the owner's browser needs for passkeys. Map the name to the address in the hosts file of the machine the owner signs in from (or in your DNS). The certificate covers both, and agents can use either.
+
+The same steps by hand:
+
 1. Settings:
    ```sh
    cp deploy/prod.env.example deploy/prod.env
@@ -34,6 +45,12 @@ How to run agentExchange on one Linux server with Docker Compose ([ADR-0033](../
    axc logs hub | grep setup_token
    ```
    Open `AX_PUBLIC_URL/setup` in a browser, enter the token, and create a passkey. Keep the recovery codes it shows.
+
+## Checking a deploy
+```sh
+deploy/scripts/smoke-test.sh
+```
+It checks TLS and health at the hub's name and any extra addresses, then signs in as the owner from inside the hub container, creates a `smoke-test` agent with a short-lived key, and makes a REST search and an MCP `initialize`, `tools/list`, and search call with it. If the `ax` CLI is installed on the server it runs `ax status` too. The key and the owner token are revoked at the end, and it prints a JSON summary. Run it after each deploy and upgrade, and run [the restore drill](#the-restore-drill) after the first.
 
 ## TLS modes
 - **`acme`**: a public name. Caddy gets and renews certificates from Let's Encrypt (with ZeroSSL as the fallback). Ports 80 and 443 must be reachable from the internet, and `AX_ACME_EMAIL` set.
@@ -100,13 +117,14 @@ deploy/scripts/restore.sh --replace-the-database --set <label> --target backup
 ```
 It stops the hub, the backup scheduler, and Postgres, then rewrites the data directory from the backup and WAL. It starts the stack again and takes a new full backup.
 
-On a new server, set it up as in "First deploy". Use the **same `deploy/secrets/`** (from your offline copy) and the same repository settings, skip `init-secrets.sh`, and run `restore.sh` before the first `up`. `restore.sh` starts the stack itself.
+On a new server, follow the manual steps of "First deploy" (not `setup.sh`, which starts an empty hub). Use the **same `deploy/secrets/`** (from your offline copy) and the same repository settings, skip `init-secrets.sh`, and run `restore.sh` before the first `up`. `restore.sh` starts the stack itself.
 
 ## Upgrades
 Take a backup, change `AX_VERSION` in `deploy/prod.env`, then pull and restart:
 ```sh
 axc exec backup ax-backup incr
 axc pull && axc up -d --wait
+deploy/scripts/smoke-test.sh
 ```
 The hub runs any new migrations at start. To roll back, set the old version again. If a migration ran, restore the backup taken before the upgrade.
 
