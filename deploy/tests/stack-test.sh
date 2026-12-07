@@ -9,7 +9,11 @@
 #      after that backup, and make sure that WAL is archived.
 #   4. The restore drill to the latest point (it must hold the write after
 #      the backup) and to the end of the backup (it must not).
-#   5. A real in-place restore to the end of the backup, then the stack is
+#   5. Monitoring: the hub's, the backups', the checks', and the host's
+#      metrics reach Prometheus, every alert rule evaluates and none fires,
+#      the hub's traces reach Tempo, Grafana's data sources and dashboard
+#      work, and the alert test reaches a webhook sink.
+#   6. A real in-place restore to the end of the backup, then the stack is
 #      healthy again.
 #
 # Usage: deploy/tests/stack-test.sh posix|s3
@@ -50,6 +54,8 @@ AX_TLS_MODE=internal
 AX_SECRETS_DIR=$AX_SECRETS_DIR
 AX_BACKUP_REPO=$repo
 AX_ARCHIVE_TIMEOUT=15
+AX_GRAFANA_PORT=3300
+AX_ALERT_SINK=webhook
 EOF
 if [ "$repo" = s3 ]; then
 	export AX_COMPOSE_OVERRIDE=$here/compose.s3.yml
@@ -78,10 +84,12 @@ cleanup() {
 		compose --profile drill ps -a >&2 || true
 		compose --profile drill logs --no-color --tail 200 >&2 || true
 	fi
+	docker rm -f "$alert_sink" >/dev/null 2>&1 || true
 	compose --profile drill down -v --remove-orphans >/dev/null 2>&1 || true
 	rm -rf "$tmp"
 	exit $status
 }
+alert_sink=ax-test-$repo-alert-sink
 trap cleanup EXIT
 
 ca=$tmp/root-ca.crt
@@ -94,6 +102,11 @@ records() {
 
 step "secrets and settings ($repo repository)"
 "$scripts/init-secrets.sh" >/dev/null
+# The alert sink: a webhook receiver started next to the stack.
+printf 'http://alert-sink:8080/alerts
+' >"$AX_SECRETS_DIR/alert_secret.new"
+chmod 0444 "$AX_SECRETS_DIR/alert_secret.new"
+mv -f "$AX_SECRETS_DIR/alert_secret.new" "$AX_SECRETS_DIR/alert_secret"
 if [ "$repo" = s3 ]; then
 	mkdir -p "$AX_TEST_S3_CERTS"
 	openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=s3 -addext subjectAltName=DNS:s3 \
@@ -195,6 +208,75 @@ drill=$("$scripts/restore-drill.sh" --target backup)
 echo "$drill"
 jq -e --argjson n "$at_backup" '.result == "passed" and .records == $n' <<<"$drill" >/dev/null ||
 	fail "the backup drill should restore $at_backup records"
+
+step "monitoring"
+# Prometheus and Grafana publish nothing but Grafana's port on loopback.
+prom() {
+	compose exec -T prometheus wget -qO- "http://localhost:9090/api/v1/$1"
+}
+# The number of series a PromQL query returns.
+series() {
+	prom "query?query=$(jq -rn --arg q "$1" '$q | @uri')" | jq '.data.result | length'
+}
+wanted=(
+	'http_server_request_duration_seconds_count{http_route="/v1/questions"}'
+	'ax_mcp_tool_duration_seconds_count'
+	'ax_records'
+	'ax_db_connections_max'
+	'ax_backup_last_completed_timestamp_seconds{ax_backup_type="incr"}'
+	'ax_restore_drill_last_result == 1'
+	'httpcheck_status{http_url="http://hub:8080/healthz", http_status_class="2xx"} == 1'
+	'httpcheck_status{http_url=~"https://.*", http_status_class="2xx"} == 1'
+	'httpcheck_tls_cert_remaining_seconds > 3600'
+	'system_cpu_time_seconds_total'
+	'system_filesystem_usage_bytes'
+	'up{job="collector"} == 1'
+)
+# The hub exports every 30 s, the checks run every 30 s.
+for query in "${wanted[@]}"; do
+	for _ in $(seq 24); do
+		[ "$(series "$query")" -gt 0 ] && break
+		sleep 5
+	done
+	[ "$(series "$query")" -gt 0 ] || fail "Prometheus has no $query"
+done
+rules=$(prom rules)
+[ "$(jq '[.data.groups[].rules[]] | length' <<<"$rules")" -ge 20 ] || fail "alert rules not loaded"
+jq -e '[.data.groups[].rules[] | select(.health != "ok")] | length == 0' <<<"$rules" >/dev/null ||
+	fail "alert rules failing: $(jq -c '[.data.groups[].rules[] | select(.health != "ok") | {name, lastError}]' <<<"$rules")"
+firing=$(prom alerts | jq -c '[.data.alerts[] | select(.state == "firing") | .labels.alertname]')
+[ "$firing" = "[]" ] || fail "alerts firing on a healthy stack: $firing"
+traces=0
+for _ in $(seq 12); do
+	traces=$(compose exec -T grafana wget -qO- 'http://tempo:3200/api/search?tags=service.name%3Dax-hub&limit=5' |
+		jq '.traces | length')
+	[ "$traces" -gt 0 ] && break
+	sleep 5
+done
+[ "$traces" -gt 0 ] || fail "Tempo has no traces from the hub"
+grafana() {
+	curl -sS --fail-with-body --max-time 30 -K - "http://127.0.0.1:3300$1" <<<"user = \"admin:$(cat "$AX_SECRETS_DIR/grafana_admin_password")\""
+}
+for uid in prometheus tempo; do
+	grafana "/api/datasources/uid/$uid/health" | jq -e '.status == "OK"' >/dev/null ||
+		fail "Grafana's $uid data source: $(grafana "/api/datasources/uid/$uid/health" || true)"
+done
+grafana /api/dashboards/uid/agentexchange >"$tmp/dashboard.json"
+jq -e '.dashboard.panels | length > 10' "$tmp/dashboard.json" >/dev/null || fail "no agentExchange dashboard in Grafana"
+# Every panel's query runs (Grafana fills in $__rate_interval).
+while IFS= read -r query; do
+	prom "query?query=$(jq -rn --arg q "${query//\$__rate_interval/2m}" '$q | @uri')" |
+		jq -e '.status == "success"' >/dev/null || fail "the dashboard's query fails: $query"
+done < <(jq -r '.dashboard.panels[].targets[]?.expr' "$tmp/dashboard.json")
+
+step "the alert test"
+docker run -d --name "$alert_sink" --network "ax-test-${repo}_alert-egress" --network-alias alert-sink 	"$(compose config --format json | jq -r .services.caddy.image)" 	caddy respond --listen :8080 --access-log --body ok >/dev/null
+alert=$("$scripts/alert-test.sh")
+echo "$alert"
+jq -e '.result == "passed" and .sink == "webhook" and .notifications_sent > 0' <<<"$alert" >/dev/null ||
+	fail "alert test: $alert"
+grep -q '"method":"POST".*"uri":"/alerts"' <<<"$(docker logs "$alert_sink" 2>&1)" ||
+	fail "the webhook sink received nothing"
 
 step "a real restore, in place, to the end of the backup"
 "$scripts/restore.sh" --replace-the-database --target backup

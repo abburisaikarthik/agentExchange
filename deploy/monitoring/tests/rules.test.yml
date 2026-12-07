@@ -1,0 +1,149 @@
+# Unit tests for the alert rules (ADR-0034), run in CI:
+#   promtool test rules deploy/monitoring/tests/rules.test.yml
+# They cover the rules whose expressions are easy to get wrong: checks
+# whose failed series linger, absent series, ratios, and `for` delays.
+rule_files:
+  - ../rules/agentexchange.yml
+evaluation_interval: 15s
+
+tests:
+  # The hub's check fails for 6 minutes, then recovers. The alert waits
+  # 2 minutes, and clears on recovery.
+  - interval: 30s
+    input_series:
+      - series: 'httpcheck_status{http_url="http://hub:8080/healthz", http_status_class="2xx"}'
+        values: '1 1 0x12 1x10'
+    alert_rule_test:
+      - eval_time: 2m30s
+        alertname: AxHubDown
+        exp_alerts: []
+      - eval_time: 3m30s
+        alertname: AxHubDown
+        exp_alerts:
+          - exp_labels: {severity: critical, http_url: "http://hub:8080/healthz"}
+            exp_annotations:
+              summary: The hub does not answer /healthz.
+              description: The collector's check of the hub itself (past Caddy) has failed for 2 minutes. See `docker compose ... logs hub`.
+      - eval_time: 7m30s
+        alertname: AxHubDown
+        exp_alerts: []
+
+  # A failed backup alerts at once.
+  - interval: 1m
+    input_series:
+      - series: 'ax_backup_last_attempt_result{job="ax-backup"}'
+        values: '1 0'
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: AxBackupFailed
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: AxBackupFailed
+        exp_alerts:
+          - exp_labels: {severity: critical, job: ax-backup}
+            exp_annotations:
+              summary: The last backup failed.
+              description: "See `docker compose ... logs backup`, fix the cause, then run `docker compose ... exec backup ax-backup full`."
+
+  # One backup at time 0, then none, and no drill: a day later the drill
+  # is overdue; after 26 hours (and 30 minutes) the backups are stale.
+  - interval: 5m
+    input_series:
+      - series: 'ax_backup_last_completed_timestamp_seconds{ax_backup_type="full"}'
+        values: '0x400'
+    alert_rule_test:
+      - eval_time: 23h
+        alertname: AxRestoreDrillNeverRun
+        exp_alerts: []
+      - eval_time: 25h
+        alertname: AxRestoreDrillNeverRun
+        exp_alerts:
+          - exp_labels: {severity: info}
+            exp_annotations:
+              summary: No restore drill has passed yet.
+              description: Run `deploy/scripts/restore-drill.sh` to prove the backups restore.
+      - eval_time: 26h15m
+        alertname: AxBackupStale
+        exp_alerts: []
+      - eval_time: 27h
+        alertname: AxBackupStale
+        exp_alerts:
+          - exp_labels: {severity: critical}
+            exp_annotations:
+              summary: No backup has completed in over a day.
+              description: "The newest backup is 1d 3h 0m 0s old. See `docker compose ... logs backup`."
+
+  # A drill passed: never-run stays quiet.
+  - interval: 5m
+    input_series:
+      - series: 'ax_backup_last_completed_timestamp_seconds{ax_backup_type="full"}'
+        values: '0x400'
+      - series: 'ax_restore_drill_last_passed_timestamp_seconds'
+        values: '3600x400'
+    alert_rule_test:
+      - eval_time: 25h
+        alertname: AxRestoreDrillNeverRun
+        exp_alerts: []
+
+  # The collector stops answering, or was never scraped.
+  - interval: 30s
+    input_series:
+      - series: 'up{job="collector", instance="collector:8888"}'
+        values: '1 1 0x20'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: AxCollectorDown
+        exp_alerts: []
+      - eval_time: 6m30s
+        alertname: AxCollectorDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: collector, instance: "collector:8888"}
+            exp_annotations: &collector_down
+              summary: The OpenTelemetry Collector is down.
+              description: No metrics reach Prometheus, so the hub's, the backups', and the host's alerts can't fire. See `docker compose ... logs collector`.
+  - interval: 30s
+    input_series:
+      - series: 'up{job="prometheus", instance="localhost:9090"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: AxCollectorDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: collector}
+            exp_annotations: *collector_down
+
+  # 1 request in 11 fails with a 5xx: alert after 10 minutes.
+  - interval: 1m
+    input_series:
+      - series: 'http_server_request_duration_seconds_count{http_route="/v1/search", http_response_status_code="200"}'
+        values: '0+60x40'
+      - series: 'http_server_request_duration_seconds_count{http_route="/v1/search", http_response_status_code="500"}'
+        values: '0+6x40'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AxHighErrorRate
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: AxHighErrorRate
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: More than 5% of the hub's requests fail with a server error.
+              description: "9.091% of requests answered 5xx over 5 minutes. See the dashboard's errors panel and `docker compose ... logs hub`."
+
+  # alert-test.sh: fires at once, clears at once.
+  - interval: 15s
+    input_series:
+      - series: 'ax_alert_test{job="ax-backup", ax_alert_test_run="r1"}'
+        values: '0 1 1 0'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: AxAlertTest
+        exp_alerts:
+          - exp_labels: {severity: test, job: ax-backup, ax_alert_test_run: r1}
+            exp_annotations:
+              summary: A test alert from deploy/scripts/alert-test.sh.
+              description: Nothing is wrong. This alert proves the path from a metric to the alert sink works.
+      - eval_time: 45s
+        alertname: AxAlertTest
+        exp_alerts: []

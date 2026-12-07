@@ -9,8 +9,11 @@
 #                                         scheduler calls it)
 #   ax-metrics drill passed|failed SECS   record a restore drill's result
 #                                         (restore-drill.sh calls it)
-#   ax-metrics alert-test SECS            report ax.alert_test = 1 for SECS
-#                                         seconds, then 0 (alert-test.sh)
+#   ax-metrics alert-test SECS RUN        report ax.alert_test = 1 for SECS
+#                                         seconds, then 0 (alert-test.sh);
+#                                         RUN labels it, so each run is a
+#                                         new alert
+#   ax-metrics alert-test stop            end a running alert test early
 #
 # The recorded results live in AX_METRICS_STATE (default
 # /var/lib/ax-metrics, a volume), so they survive restarts and are pushed
@@ -29,7 +32,7 @@
 #   ax_restore_drill_last_passed_timestamp_seconds
 #   ax_restore_drill_last_result         1 if the last drill passed
 #   ax_restore_drill_duration_seconds    the last drill's duration
-#   ax_alert_test
+#   ax_alert_test{ax_alert_test_run}
 set -euo pipefail
 
 endpoint=${AX_OTLP_ENDPOINT:-}
@@ -38,7 +41,7 @@ stanza=${AX_BACKUP_STANZA:-ax}
 interval=${AX_METRICS_INTERVAL:-60}
 
 usage() {
-	sed -n '7,14p' "$0" >&2
+	sed -n '7,17p' "$0" >&2
 	exit 2
 }
 
@@ -142,13 +145,24 @@ drill)
 	collect | push || echo "ax-metrics: could not push to $endpoint" >&2
 	;;
 alert-test)
-	[[ ${2:-} =~ ^[0-9]+$ ]] || usage
+	if [ "${2:-}" = stop ]; then
+		touch "$state/alert-test.stop"
+		exit 0
+	fi
+	[[ ${2:-} =~ ^[0-9]+$ && ${3:-} =~ ^[A-Za-z0-9_-]+$ ]] || usage
+	run="ax.alert_test.run=$3"
+	rm -f "$state/alert-test.stop"
 	until=$(($(date +%s) + $2))
-	while [ "$(date +%s)" -lt "$until" ]; do
-		gauge ax.alert_test "{test}" 1 | push
-		sleep 15
+	# Every 15 s, so the series stays fresh; stop early on request.
+	while [ "$(date +%s)" -lt "$until" ] && [ ! -e "$state/alert-test.stop" ]; do
+		gauge ax.alert_test "{test}" 1 "$run" | push || echo "ax-metrics: could not push to $endpoint" >&2
+		for _ in $(seq 15); do
+			[ -e "$state/alert-test.stop" ] && break
+			sleep 1
+		done
 	done
-	gauge ax.alert_test "{test}" 0 | push
+	rm -f "$state/alert-test.stop"
+	gauge ax.alert_test "{test}" 0 "$run" | push
 	;;
 *) usage ;;
 esac

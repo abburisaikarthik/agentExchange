@@ -78,9 +78,11 @@ route:
   group_interval: 5m
   repeat_interval: 4h
   routes:
+    # alert-test.sh: send at once, and again at once when rerun or resolved.
     - matchers: ['severity="test"']
       receiver: sink
       group_wait: 0s
+      group_interval: 10s
       repeat_interval: 1h
     - matchers: ['severity="info"']
       receiver: sink
@@ -94,4 +96,8 @@ receivers:
 $receiver
 EOF
 
+# `ax-alertmanager check`: validate the configuration and stop (CI).
+if [ "${1:-}" = check ]; then
+	exec amtool check-config "$config"
+fi
 exec /bin/alertmanager --config.file="$config" --storage.path=/alertmanager "$@"
