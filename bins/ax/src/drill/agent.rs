@@ -161,8 +161,9 @@ Find the root cause of the failure and fix it the way a careful engineer \
 would. Don't weaken, skip, or rewrite the check: the verify command must \
 pass because the project works. Prefer the smallest real fix.
 
-When verify passes, answer with the cause and the steps that take the \
-project from its broken state to fixed, in order: `run` steps for commands \
+When verify passes, answer with the cause, stated as a fact about the \
+project and its tools in one or two sentences (not what you did), and the \
+steps that take the project from its broken state to fixed, in order: `run` steps for commands \
 that changed something (installs, config, generated files), `write` steps \
 naming each file you wrote with write_file, and optional `note` steps. \
 Leave out commands that only looked around (ls, cat, running the tests). \

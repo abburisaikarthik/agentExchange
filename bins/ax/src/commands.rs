@@ -1877,12 +1877,13 @@ async fn review(ctx: &Ctx, command: ReviewCommand, io: &mut Io<'_>) -> Result<()
                 writeln!(io.err, "Nothing to review.")?;
                 return Ok(());
             }
-            let mut table = Table::new(&["ID", "KIND", "SPACE", "HELD AT", "FINDINGS"]);
+            let mut table = Table::new(&["ID", "KIND", "SPACE", "SOURCE", "HELD AT", "FINDINGS"]);
             for h in &queue {
                 table.row([
                     h.id.to_string(),
                     h.kind.clone(),
                     h.space.clone(),
+                    h.source.clone(),
                     h.held_at.clone(),
                     finding_lines(&h.findings).len().to_string(),
                 ]);

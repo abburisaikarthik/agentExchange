@@ -97,6 +97,13 @@ fn a_scan_turns_episodes_into_valid_redacted_candidates() {
     }
     let keys: std::collections::BTreeSet<_> = candidates.iter().map(|c| c.key.clone()).collect();
     assert_eq!(keys.len(), candidates.len(), "keys are unique per episode");
+    // The harness's "Exit code N" line is not part of the error.
+    for c in &candidates {
+        let error = c.question["problem"]["error_text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(!error.starts_with("Exit code"), "{}: {error}", c.key);
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("candidates.jsonl");

@@ -29,6 +29,25 @@ use self::{
 };
 use crate::extract::{self, Extractor, Task};
 
+/// A command's output without the harness's leading exit-code line
+/// (Claude Code's `Exit code 1`, Codex's `Exit code: 1` or `Process
+/// exited with code 1`), which is no part of the error and would only
+/// blur its signature.
+fn without_exit_line(output: &str) -> &str {
+    let trimmed = output.trim_start();
+    let (first, rest) = trimmed.split_once('\n').unwrap_or((trimmed, ""));
+    let code = first
+        .trim()
+        .strip_prefix("Exit code: ")
+        .or_else(|| first.trim().strip_prefix("Exit code "))
+        .or_else(|| first.trim().strip_prefix("Process exited with code "));
+    if code.is_some_and(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit() || b == b'-')) {
+        rest.trim_start()
+    } else {
+        output
+    }
+}
+
 /// Longest error text kept (the schema's `error_text` limit).
 const MAX_ERROR: usize = 8192;
 /// Longest output tail shown to the extractor per action.
@@ -136,7 +155,7 @@ pub fn prepare(session: &Session, e: &Episode) -> Prepared {
         Action::Edit { .. } => "",
     };
     let error = match &a[e.failure] {
-        Action::Command { output, .. } => output.as_str(),
+        Action::Command { output, .. } => without_exit_line(output),
         Action::Edit { .. } => "",
     };
     let describe = |i: usize| -> Value {
@@ -411,7 +430,10 @@ pub fn build(p: &Prepared, x: &Value, extractor: &str, registry: &KindRegistry) 
     }
     let tags = x.get("tags").cloned().unwrap_or_else(|| json!([]));
     let dead_ends = x.get("dead_ends").cloned().unwrap_or_else(|| json!([]));
-    let mut problem = json!({ "error_text": p.error, "env": env });
+    let mut problem = json!({ "env": env });
+    if !p.error.trim().is_empty() {
+        problem["error_text"] = Value::String(p.error.clone());
+    }
     for k in ["symptom", "trigger"] {
         if let Some(t) = text_field(x, k, 280) {
             problem[k] = Value::String(t);
@@ -569,6 +591,25 @@ pub fn score_detection(harness: Harness, dir: &Path) -> Result<DetectionScore, c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_harness_exit_line_is_not_part_of_the_error() {
+        assert_eq!(
+            without_exit_line("Exit code 1\nError [ERR_REQUIRE_ESM]: x"),
+            "Error [ERR_REQUIRE_ESM]: x"
+        );
+        assert_eq!(without_exit_line("Exit code: 2\n\nboom"), "boom");
+        assert_eq!(
+            without_exit_line("Process exited with code 101\nerror[E0425]"),
+            "error[E0425]"
+        );
+        assert_eq!(without_exit_line("Exit code 1"), "");
+        assert_eq!(
+            without_exit_line("Exit code is wrong\nx"),
+            "Exit code is wrong\nx"
+        );
+        assert_eq!(without_exit_line("plain error"), "plain error");
+    }
 
     fn session() -> Session {
         Session {
