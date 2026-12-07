@@ -1,4 +1,4 @@
-//! `ax drill`: sandbox drills (ADR-0008, ADR-0029).
+//! `ax drill`: sandbox drills (ADR-0008, ADR-0030).
 //!
 //! A drill (`drills/<id>.yaml`) names a base image, setup commands that
 //! break something, a goal, and a verify command. A run:

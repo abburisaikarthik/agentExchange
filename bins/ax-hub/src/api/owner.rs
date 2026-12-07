@@ -258,7 +258,7 @@ pub async fn review(
 /// Seed a question and answer from `ax harvest`, `ax drill`, or `ax
 /// ingest`. Seeds are always held for review, keep their source in the
 /// signed envelope, and start with zero outcomes; sending the same `key`
-/// again returns the first seed (ADR-0028).
+/// again returns the first seed (ADR-0029).
 #[utoipa::path(
     post, path = "/v1/owner/seeds", tag = "owner",
     request_body = SeedRequest,

@@ -1,4 +1,4 @@
-//! Throwaway sandboxes for drills (ADR-0029): a [`Runtime`] makes them, a
+//! Throwaway sandboxes for drills (ADR-0030): a [`Runtime`] makes them, a
 //! [`Sandbox`] runs commands and moves files in one.
 //!
 //! [`Docker`] is the real runtime. Every drill container:

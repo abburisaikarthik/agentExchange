@@ -1,6 +1,6 @@
 //! Shared pieces of the cold-start commands (`ax harvest`, `ax drill`,
 //! `ax ingest`): candidate files, showing seeds for review, and sending
-//! them (ADR-0028).
+//! them (ADR-0029).
 
 use std::{
     io::{BufRead as _, Write},

@@ -1,5 +1,5 @@
 //! Typed extraction through headless Claude Code (`claude -p`), shared by
-//! `ax harvest` and `ax ingest` (ADR-0028).
+//! `ax harvest` and `ax ingest` (ADR-0029).
 //!
 //! The owner's own Claude Code does the work, so no new data provider sees
 //! anything. Every call runs with no tools at all, no MCP servers, no

@@ -1,4 +1,4 @@
-//! Drill definitions: `drills/<id>.yaml` (ADR-0008, ADR-0029).
+//! Drill definitions: `drills/<id>.yaml` (ADR-0008, ADR-0030).
 
 use std::{collections::BTreeMap, path::Path};
 

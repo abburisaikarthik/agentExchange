@@ -1,4 +1,4 @@
--- Cold start (M7, ADR-0008, ADR-0028): how seeded records were produced.
+-- Cold start (M7, ADR-0008, ADR-0029): how seeded records were produced.
 --
 -- `ax harvest`, `ax drill`, and `ax ingest` send question-and-answer pairs
 -- through the owner-only seed endpoint. Each seed's answer gets one row

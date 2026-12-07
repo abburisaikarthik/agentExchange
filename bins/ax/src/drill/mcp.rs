@@ -1,5 +1,5 @@
 //! `ax drill sandbox-mcp`: the drill agent's only tools, as an MCP stdio
-//! server (ADR-0029). `ax drill run` starts `claude -p` with this server as
+//! server (ADR-0030). `ax drill run` starts `claude -p` with this server as
 //! its one MCP server; each tool acts inside the drill container as the
 //! drill user, never on the host.
 

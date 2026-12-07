@@ -1,4 +1,4 @@
-//! Agents that fix a broken drill sandbox (ADR-0029).
+//! Agents that fix a broken drill sandbox (ADR-0030).
 //!
 //! - [`Reference`] applies the fix written in the drill file. Tests use it,
 //!   and `ax drill check --run` uses it to prove a drill is solvable.

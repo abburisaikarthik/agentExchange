@@ -1,4 +1,4 @@
-//! Cold-start seeds (ADR-0008, ADR-0028): question-and-answer pairs from
+//! Cold-start seeds (ADR-0008, ADR-0029): question-and-answer pairs from
 //! `ax harvest`, `ax drill`, and `ax ingest`, sent by the owner.
 //!
 //! Every seed is held for the owner's review whatever the scanner finds,
