@@ -117,6 +117,11 @@ services:
 
   hub:
     <<: *hub
+    # `docker compose ... build` (setup.sh --build) builds the image from
+    # this checkout; the drill's hub uses the same image.
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
     restart: unless-stopped
     environment:
       AX_DATABASE_URL: postgres://ax@db:5432/agentexchange
