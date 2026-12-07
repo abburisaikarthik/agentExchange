@@ -12,6 +12,7 @@ mod auth;
 mod commands;
 mod error;
 pub mod events;
+pub mod net;
 mod owner;
 mod pipeline;
 mod questions;
@@ -24,7 +25,7 @@ mod wire;
 
 use std::sync::Arc;
 
-use ax_crypto::{HubId, SigningKey};
+use ax_crypto::{HubId, KeyId, SigningKey};
 use ax_embed::{Embedder, HashEmbedder};
 use ax_scan::Pipeline;
 use ax_schema::{KindRegistry, Timestamp};
@@ -48,14 +49,15 @@ pub use ax_api::{
     SearchRequest, SearchResponse, SeedRequest, SeedResult, SpaceView,
 };
 pub use error::{AuthError, CoreError, ErrorBody, Result};
+pub use net::{OutboundTargets, refused_address};
 pub use owner::OwnerCaller;
 pub use search::SearchTuning;
 pub use transfer::{
     EXPORT_SLOTS, EXPORT_SLOTS_PER_OWNER, Export, ExportCursor, ExportLimits, ExportPages,
     IMPORT_SLOTS, IMPORT_SLOTS_PER_OWNER, Incoming, Refusal, Slot, TransferLimits, TrustedKeys,
-    export_line, verify_revision,
+    export_line, parse_published_key, verify_revision,
 };
-pub use webhooks::{MAX_PENDING_TESTS, WebhookTargets, WebhookTiming, refused_address};
+pub use webhooks::{MAX_PENDING_TESTS, WebhookTargets, WebhookTiming};
 
 /// The hub core. Cheap to share behind an `Arc`.
 pub struct Hub {
@@ -279,6 +281,25 @@ impl Hub {
     /// they are visible and then sleep with them unembedded.
     pub(crate) fn signal_indexer(&self) {
         self.index_signal.notify_one();
+    }
+
+    /// The ID of the key this hub signs with now.
+    #[must_use]
+    pub fn signing_key_id(&self) -> KeyId {
+        self.key.key_id()
+    }
+
+    /// Sign an RFC 9421 signature base with the hub's signing key, for a
+    /// request to a peer (`fed/v1` section 4). Returns the key's ID too.
+    ///
+    /// # Errors
+    /// [`CoreError::Internal`] if `base` is not a signature base.
+    pub fn sign_http_message(&self, base: &[u8]) -> Result<(KeyId, [u8; 64])> {
+        let sig = self
+            .key
+            .sign_http_message(base)
+            .map_err(|e| CoreError::Internal(e.to_string()))?;
+        Ok((self.key.key_id(), sig))
     }
 
     /// This hub's ID.

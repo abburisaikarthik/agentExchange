@@ -301,6 +301,28 @@ async fn first_boot_setup_sessions_and_passkeys() {
             "/v1/owner/webhooks",
             Some(json!({ "url": "https://example.com/hook", "events": ["review.decided"] })),
         ),
+        (
+            Method::POST,
+            "/v1/owner/peers",
+            Some(
+                json!({ "url": "https://peer.example", "hub_id": "h_aaaaaaaaaaaaaaaaaaaaaaaaaa" }),
+            ),
+        ),
+        (
+            Method::PATCH,
+            "/v1/owner/peers/0190a5b2-0000-7000-8000-000000000000",
+            Some(json!({ "trust": 0.5 })),
+        ),
+        (
+            Method::DELETE,
+            "/v1/owner/peers/0190a5b2-0000-7000-8000-000000000000",
+            None,
+        ),
+        (
+            Method::POST,
+            "/v1/owner/peers/0190a5b2-0000-7000-8000-000000000000/refresh-keys",
+            None,
+        ),
     ] {
         let r = browser.call(method, uri, body).await;
         assert_problem(&r, StatusCode::FORBIDDEN, "reauth_required");

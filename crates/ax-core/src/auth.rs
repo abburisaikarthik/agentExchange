@@ -194,6 +194,9 @@ pub enum OwnerCredential {
         /// Absolute end.
         expires_at: OffsetDateTime,
     },
+    /// The hub itself, working for the owner (pulling from the owner's
+    /// peers, ADR-0028). Never a request's credential, and never fresh.
+    System,
 }
 
 impl OwnerCaller {
@@ -204,6 +207,7 @@ impl OwnerCaller {
     pub fn is_fresh(&self) -> bool {
         match &self.credential {
             OwnerCredential::Token { .. } => true,
+            OwnerCredential::System => false,
             OwnerCredential::Session { reauth_at, .. } => {
                 OffsetDateTime::now_utc() < *reauth_at + FRESH_WINDOW
             }
@@ -252,7 +256,7 @@ impl OwnerCaller {
     pub const fn session_id(&self) -> Option<Uuid> {
         match &self.credential {
             OwnerCredential::Session { id, .. } => Some(*id),
-            OwnerCredential::Token { .. } => None,
+            OwnerCredential::Token { .. } | OwnerCredential::System => None,
         }
     }
 }
@@ -973,6 +977,7 @@ impl Hub {
                 who.session_id = Some(*id);
                 who.expires_at = Some(rfc3339(*expires_at));
             }
+            OwnerCredential::System => "system".clone_into(&mut who.via),
         }
         who
     }
@@ -982,7 +987,7 @@ impl Hub {
     pub fn fresh_until(&self, owner: &OwnerCaller) -> Option<String> {
         match &owner.credential {
             OwnerCredential::Session { reauth_at, .. } => Some(rfc3339(*reauth_at + FRESH_WINDOW)),
-            OwnerCredential::Token { .. } => None,
+            OwnerCredential::Token { .. } | OwnerCredential::System => None,
         }
     }
 

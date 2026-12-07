@@ -36,6 +36,7 @@ use ax_api::{
     SearchResponse, SeedRequest, SeedResult, SpaceView, UpdateWebhook, WebhookView,
     WebhookWithSecret, WellKnown, WhoAmI,
 };
+use ax_api::{CreatePeer, PeerView, PullSummary, UpdatePeer};
 use ax_schema::RecordId;
 use reqwest::{
     Method, RequestBuilder, Response, StatusCode, Url,
@@ -694,6 +695,72 @@ impl Client {
             &delivery.to_string(),
             "retry",
         ]);
+        self.send(self.request(Method::POST, url)).await
+    }
+
+    /// The owner's peer hubs.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn peers(&self) -> Result<Vec<PeerView>> {
+        self.get_json(self.url(&["v1", "owner", "peers"])).await
+    }
+
+    /// Add a peer hub: the hub reads the peer's identity document at its
+    /// URL, checks its hub ID, and pins its keys.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents (`bad_request` for a URL the
+    /// hub refuses or a hub there that isn't `hub_id`, `conflict` for a
+    /// peer already added or past the per-owner limit).
+    pub async fn create_peer(&self, req: &CreatePeer) -> Result<PeerView> {
+        self.post_json(self.url(&["v1", "owner", "peers"]), req)
+            .await
+    }
+
+    /// One peer.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn peer(&self, id: Uuid) -> Result<PeerView> {
+        self.get_json(self.url(&["v1", "owner", "peers", &id.to_string()]))
+            .await
+    }
+
+    /// Change a peer; absent fields stay.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn update_peer(&self, id: Uuid, req: &UpdatePeer) -> Result<PeerView> {
+        let url = self.url(&["v1", "owner", "peers", &id.to_string()]);
+        self.send(self.request(Method::PATCH, url).json(req)).await
+    }
+
+    /// Remove a peer.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn delete_peer(&self, id: Uuid) -> Result<()> {
+        let url = self.url(&["v1", "owner", "peers", &id.to_string()]);
+        self.send_empty(self.request(Method::DELETE, url)).await
+    }
+
+    /// Pin the keys the peer lists now (after it rotated its key).
+    ///
+    /// # Errors
+    /// Transport errors and problem documents.
+    pub async fn refresh_peer_keys(&self, id: Uuid) -> Result<PeerView> {
+        let url = self.url(&["v1", "owner", "peers", &id.to_string(), "refresh-keys"]);
+        self.send(self.request(Method::POST, url)).await
+    }
+
+    /// Pull from a peer now, a few feed pages at most.
+    ///
+    /// # Errors
+    /// Transport errors and problem documents (`busy` if a pull is
+    /// already running). A failed pull is the summary's `error`.
+    pub async fn pull_peer(&self, id: Uuid) -> Result<PullSummary> {
+        let url = self.url(&["v1", "owner", "peers", &id.to_string(), "pull"]);
         self.send(self.request(Method::POST, url)).await
     }
 

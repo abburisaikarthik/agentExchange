@@ -9,15 +9,16 @@ mod common;
 use std::path::Path;
 
 use ax::{config::Config, mcp};
+use ax_api::CreatePeer;
 use ax_api::{
     Ask, AskResult, CreateAgent, CreateSpace, CreateWebhook, DeliveryState, ListOpenQuestions,
     MeToo, PostAnswer, PostSolution, QuestionRef, RecordStatus, ReportOutcome, RequestContext,
-    Review, ReviewRequest, SearchRequest, UpdateWebhook,
+    Review, ReviewRequest, SearchRequest, UpdatePeer, UpdateWebhook,
 };
 use ax_client::Client;
 use ax_hub::mcp::INSTRUCTIONS;
 use clap::Parser as _;
-use common::{ERR, World, answer, question, risky_answer, world};
+use common::{ERR, World, answer, question, risky_answer, world, world_with};
 use rmcp::{
     model::{CallToolRequestParams, ProtocolVersion},
     service::{ClientLifecycleMode, ClientServiceExt as _},
@@ -1260,4 +1261,285 @@ async fn the_bridge_reports_a_hub_it_cannot_use() {
         .await
         .unwrap_err();
     assert!(matches!(err, mcp::BridgeError::Connect { .. }), "{err}");
+}
+
+/// A hub that may peer with hubs on loopback.
+async fn peering_world() -> Option<World> {
+    world_with(ax_hub::Options {
+        federation: ax_hub::FedOptions {
+            targets: ax_core::OutboundTargets::AllowLoopback,
+            ..ax_hub::FedOptions::default()
+        },
+        ..ax_hub::Options::default()
+    })
+    .await
+}
+
+/// A peer at a local port that claims to be `well_known`'s hub and answers
+/// every feed request with a 401 whose detail is `detail`.
+async fn refusing_peer(well_known: Value, detail: &'static str) -> String {
+    use axum::{Json, Router, http::StatusCode, routing::get};
+    let app = Router::new()
+        .route(
+            "/.well-known/agentexchange",
+            get(move || {
+                let w = well_known.clone();
+                async move { Json(w) }
+            }),
+        )
+        .route(
+            "/fed/v1/feed",
+            get(move || async move {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "status": 401, "code": "unauthorized", "detail": detail })),
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    format!("http://{addr}")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_with_the_sdk_and_the_cli() {
+    let (Some(a), Some(b)) = (peering_world().await, peering_world().await) else {
+        return;
+    };
+    let (hub_a, hub_b) = (a.serve().await, b.serve().await);
+    let owner_a = Client::new(&hub_a).unwrap().with_token(&a.owner).unwrap();
+    let owner_b = Client::new(&hub_b).unwrap().with_token(&b.owner).unwrap();
+    owner_a
+        .create_space(&CreateSpace {
+            name: "pub".into(),
+            visibility: Some("public".into()),
+        })
+        .await
+        .unwrap();
+    let agent = owner_a
+        .create_agent(&CreateAgent {
+            name: "poster".into(),
+            space: Some("pub".into()),
+        })
+        .await
+        .unwrap();
+    let key = owner_a.issue_agent_key(agent.id).await.unwrap();
+    let poster = Client::new(&hub_a)
+        .unwrap()
+        .with_token(&key.secret)
+        .unwrap();
+    poster
+        .post_solution(&PostSolution {
+            question: question(ERR),
+            answer: answer(),
+            space: None,
+            confirm_new: false,
+        })
+        .await
+        .unwrap();
+    owner_b
+        .create_space(&CreateSpace {
+            name: "from-a".into(),
+            visibility: None,
+        })
+        .await
+        .unwrap();
+    let (id_a, id_b) = (a.hub.hub_id().to_string(), b.hub.hub_id().to_string());
+
+    // The SDK: B pulls A.
+    let peer = owner_b
+        .create_peer(&CreatePeer {
+            url: hub_a.clone(),
+            hub_id: id_a.clone(),
+            description: "hub a".into(),
+            shared_spaces: None,
+            pull_space: Some("from-a".into()),
+            trust: Some(0.8),
+        })
+        .await
+        .unwrap();
+    assert_eq!((peer.hub_id.as_str(), peer.trust), (id_a.as_str(), 0.8));
+    assert_eq!(owner_b.peers().await.unwrap().len(), 1);
+    let err = owner_b
+        .create_peer(&CreatePeer {
+            url: "http://10.0.0.1".into(),
+            hub_id: id_a.clone(),
+            description: String::new(),
+            shared_spaces: None,
+            pull_space: None,
+            trust: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some("bad_request"));
+
+    // The CLI: A serves B.
+    let dir = tempfile::tempdir().unwrap();
+    let (config_a, config_b) = (dir.path().join("a.toml"), dir.path().join("b.toml"));
+    let run = ax_env(
+        &config_a,
+        &hub_a,
+        Some(&a.owner),
+        "",
+        &[
+            "peers",
+            "add",
+            &hub_b,
+            "--hub-id",
+            &id_b,
+            "--description",
+            "hub b",
+        ],
+    )
+    .await;
+    assert!(run.error.is_none(), "{:?} {}", run.error, run.err);
+    assert!(run.err.contains("pinned 1 key"), "{}", run.err);
+    let id_b_at_a = run.out.trim().to_owned();
+    let run = ax_env(&config_a, &hub_a, Some(&a.owner), "", &["peers", "list"]).await;
+    assert!(
+        run.out.contains(&id_b) && run.out.contains("public spaces"),
+        "{}",
+        run.out
+    );
+
+    // B pulls with the CLI and the SDK.
+    let pid = peer.id.to_string();
+    let run = ax_env(
+        &config_b,
+        &hub_b,
+        Some(&b.owner),
+        "",
+        &["peers", "pull", &pid],
+    )
+    .await;
+    assert!(run.error.is_none(), "{:?} {}", run.error, run.out);
+    assert!(run.out.contains("2 new"), "{}", run.out);
+    let again = owner_b.pull_peer(peer.id).await.unwrap();
+    assert_eq!((again.import.imported, again.error), (0, None));
+    let run = ax_env(
+        &config_b,
+        &hub_b,
+        Some(&b.owner),
+        "",
+        &["peers", "update", &pid, "--trust", "0.5", "--disable"],
+    )
+    .await;
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert!(
+        run.out.contains("trust        0.5") && run.out.contains("disabled"),
+        "{}",
+        run.out
+    );
+    let run = ax_env(
+        &config_b,
+        &hub_b,
+        Some(&b.owner),
+        "",
+        &["peers", "update", &pid],
+    )
+    .await;
+    assert!(
+        run.error.unwrap().contains("nothing to change"),
+        "an update with nothing to change"
+    );
+    let run = ax_env(
+        &config_b,
+        &hub_b,
+        Some(&b.owner),
+        "",
+        &["--json", "peers", "show", &pid],
+    )
+    .await;
+    let shown: Value = serde_json::from_str(&run.out).unwrap();
+    assert_eq!(shown["enabled"], false);
+    assert_eq!(shown["pull"]["space"], "from-a");
+    owner_b
+        .update_peer(
+            peer.id,
+            &UpdatePeer {
+                enabled: Some(true),
+                ..UpdatePeer::default()
+            },
+        )
+        .await
+        .unwrap();
+    let run = ax_env(
+        &config_b,
+        &hub_b,
+        Some(&b.owner),
+        "",
+        &["peers", "refresh", &pid],
+    )
+    .await;
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert!(
+        run.out.contains(&format!("k_{}", &id_a[2..])),
+        "{}",
+        run.out
+    );
+
+    // What a peer sends back is escaped before it reaches the terminal.
+    let well_known = owner_a.well_known().await.unwrap();
+    let liar = refusing_peer(
+        serde_json::to_value(&well_known).unwrap(),
+        "go away\u{1b}[2J\u{202e}reversed",
+    )
+    .await;
+    owner_b.delete_peer(peer.id).await.unwrap();
+    let liar_peer = owner_b
+        .create_peer(&CreatePeer {
+            url: liar,
+            hub_id: id_a.clone(),
+            description: String::new(),
+            shared_spaces: None,
+            pull_space: Some("from-a".into()),
+            trust: None,
+        })
+        .await
+        .unwrap();
+    let lid = liar_peer.id.to_string();
+    let run = ax_env(
+        &config_b,
+        &hub_b,
+        Some(&b.owner),
+        "",
+        &["peers", "pull", &lid],
+    )
+    .await;
+    assert!(run.error.is_some());
+    let run = ax_env(
+        &config_b,
+        &hub_b,
+        Some(&b.owner),
+        "",
+        &["peers", "show", &lid],
+    )
+    .await;
+    assert!(run.out.contains("go away"), "{}", run.out);
+    assert!(
+        !run.out.contains('\u{1b}') && !run.out.contains('\u{202e}'),
+        "{:?}",
+        run.out
+    );
+    let run = ax_env(
+        &config_b,
+        &hub_b,
+        Some(&b.owner),
+        "",
+        &["--json", "peers", "list"],
+    )
+    .await;
+    assert!(!run.out.contains('\u{1b}'), "{:?}", run.out);
+
+    let run = ax_env(
+        &config_a,
+        &hub_a,
+        Some(&a.owner),
+        "",
+        &["peers", "remove", &id_b_at_a],
+    )
+    .await;
+    assert!(run.err.contains("Removed peer"), "{}", run.err);
+    assert_eq!(owner_a.peers().await.unwrap(), Vec::new());
 }

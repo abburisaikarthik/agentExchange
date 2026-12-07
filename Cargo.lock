@@ -402,6 +402,24 @@ dependencies = [
 [[package]]
 name = "ax-fed"
 version = "0.0.0"
+dependencies = [
+ "ax-api",
+ "ax-core",
+ "ax-crypto",
+ "ax-schema",
+ "ax-store",
+ "data-encoding",
+ "futures-util",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "ax-hub"
@@ -413,6 +431,7 @@ dependencies = [
  "ax-core",
  "ax-crypto",
  "ax-embed",
+ "ax-fed",
  "ax-schema",
  "ax-store",
  "axum",
