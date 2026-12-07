@@ -1,4 +1,4 @@
-//! `ax ingest`: public importers (ADR-0031).
+//! `ax ingest`: public importers (ADR-0032).
 //!
 //! Each importer reads one public source whose terms were reviewed in
 //! writing (`docs/sources/<importer>.md`) and turns it into facts, never

@@ -1,4 +1,4 @@
-# The egress proxy of an `ax drill` sandbox (ADR-0030).
+# The egress proxy of an `ax drill` sandbox (ADR-0031).
 #
 # The drill container sits on an internal Docker network with no route out.
 # This proxy is the only other member of that network that also has a route

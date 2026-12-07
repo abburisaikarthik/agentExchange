@@ -1,5 +1,5 @@
 //! Agent transcripts read into one shape: the commands an agent ran with
-//! their results, and the edits it made, in order (ADR-0029).
+//! their results, and the edits it made, in order (ADR-0030).
 //!
 //! - **Claude Code** keeps one JSON Lines file per session under
 //!   `~/.claude/projects/<project>/<session>.jsonl` (or `CLAUDE_CONFIG_DIR`):

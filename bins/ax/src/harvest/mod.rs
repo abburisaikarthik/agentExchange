@@ -1,5 +1,5 @@
 //! `ax harvest`: seed the hub from the owner's own agent transcripts
-//! (ADR-0008, ADR-0029).
+//! (ADR-0008, ADR-0030).
 //!
 //! 1. Read local transcripts (Claude Code; Codex too, see
 //!    [`transcript`]).

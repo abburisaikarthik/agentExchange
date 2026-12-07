@@ -1,4 +1,4 @@
-//! Cold-start seeds (ADR-0008, ADR-0029): question-and-answer pairs that
+//! Cold-start seeds (ADR-0008, ADR-0030): question-and-answer pairs that
 //! `ax harvest`, `ax drill`, and `ax ingest` send for the owner's review.
 //!
 //! Only owner credentials reach `POST /v1/owner/seeds`: an agent key can't

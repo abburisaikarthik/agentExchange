@@ -133,7 +133,7 @@ pub struct HeldRecord {
     pub body: Value,
     /// Where the content came from: `live`, `harvested`, `drill`, or
     /// `public`. Anything but `live` is held for review whatever the
-    /// scanner found (ADR-0029).
+    /// scanner found (ADR-0030).
     #[serde(default = "live")]
     pub source: String,
     /// The record's license (SPDX).

@@ -1,5 +1,5 @@
 //! Provenance of seeded records (`ax harvest`, `ax drill`, `ax ingest`;
-//! ADR-0029).
+//! ADR-0030).
 
 use ax_schema::RecordId;
 use sqlx::{PgConnection, Row};

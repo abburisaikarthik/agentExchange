@@ -230,7 +230,7 @@ impl Hub {
 
     /// [`Hub::commit_new`] for content from `provenance`. Anything but live
     /// content is held for the owner's review, whatever the scanner found
-    /// (ADR-0029).
+    /// (ADR-0030).
     pub(crate) async fn commit_new_from(
         &self,
         conn: &mut PgConnection,

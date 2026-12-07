@@ -1,6 +1,6 @@
 # Harvest sources: which transcripts `ax harvest` can read
 
-`ax harvest` ([ADR-0029](adr/0029-cold-start-seeds-and-harvest.md)) reads the owner's own agent transcripts on their own machine. It finds an error the agent later got past, redacts the episode with `ax-scan`, and extracts a typed record with headless `claude -p`. This page records which harnesses' transcripts it can read, and why.
+`ax harvest` ([ADR-0030](adr/0030-cold-start-seeds-and-harvest.md)) reads the owner's own agent transcripts on their own machine. It finds an error the agent later got past, redacts the episode with `ax-scan`, and extracts a typed record with headless `claude -p`. This page records which harnesses' transcripts it can read, and why.
 
 To read a harness, `ax harvest` needs three things from its transcripts:
 

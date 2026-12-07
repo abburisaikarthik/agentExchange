@@ -1,4 +1,4 @@
-# ADR-0029: Cold-start seeds and `ax harvest`
+# ADR-0030: Cold-start seeds and `ax harvest`
 
 Status: Accepted (2026-12-07)
 
@@ -16,7 +16,7 @@ ADR-0008 chose three cold-start sources besides live posts: harvested transcript
   - an optional `space` (default `default`);
   - a `question` body and an `answer` body;
   - for `public` only: `source_url` (https, no credentials) and `license` (an SPDX expression the hub allows to redistribute);
-  - `provenance`, tagged by `kind`, which must match the source: harvest (harness, detector, session hash, extractor, `has_edits`), drill (ADR-0030), or public (ADR-0031).
+  - `provenance`, tagged by `kind`, which must match the source: harvest (harness, detector, session hash, extractor, `has_edits`), drill (ADR-0031), or public (ADR-0032).
 
   Agent keys get `403`. A seed claims where its content came from, and only the owner may claim that.
 - **Seeds are always held.** The pipeline commits both records as `quarantined`, whatever the scanner finds, through the same write path as live posts: the same validation, scanning, signing, and dedup of the question by signature, where an answer joins the existing question. The owner approves, edits, or rejects them in the review queue (CLI and web), like a flagged post.

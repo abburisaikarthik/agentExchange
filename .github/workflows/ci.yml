@@ -162,11 +162,131 @@ jobs:
             web/test-results
           if-no-files-found: ignore
 
+  # The TypeScript and Python SDKs (ADR-0029) on every OS: the native
+  # halves (wasm-bindgen, PyO3), types, lint, and unit tests against a fake
+  # hub. Python runs on 3.11, the oldest version the SDK supports.
+  sdks:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            sdks/python -> target
+      # Must match the wasm-bindgen version in Cargo.lock.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: sdks/typescript/package-lock.json
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.11"
+      - run: cargo clippy -p ax-sdk-wasm --target wasm32-unknown-unknown -- -D warnings
+      - name: TypeScript
+        working-directory: sdks/typescript
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build:native
+          npm run typecheck
+          npm run build
+          npm test
+      - name: Python
+        working-directory: sdks/python
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          uv sync --locked
+          uv run ruff check
+          uv run ruff format --check
+          uv run mypy
+          uv run pytest
+
+  # Both SDKs against a real hub and Postgres, and their generated types
+  # against the hub's OpenAPI document and the record schemas.
+  sdks-hub:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: ax
+          POSTGRES_PASSWORD: ax-ci-only
+          POSTGRES_DB: ax_sdk
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ax -d ax_sdk"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      AX_SDK_DATABASE_URL: postgres://ax:ax-ci-only@127.0.0.1:5432/ax_sdk
+      AX_SDK_REQUIRE_HUB: "1"
+      AX_HUB_BIN: ${{ github.workspace }}/target/debug/ax-hub
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            sdks/python -> target
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: sdks/typescript/package-lock.json
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: cargo build -p ax-hub
+      - run: python3 sdks/testing/hub.py start --log hub.log >> "$GITHUB_ENV"
+      - name: TypeScript
+        working-directory: sdks/typescript
+        run: |
+          npm ci --no-audit --no-fund
+          npm run generate:check
+          npm run build:native
+          npm test
+      - name: Python
+        working-directory: sdks/python
+        run: |
+          uv sync --locked
+          uv run python scripts/generate.py --check
+          uv run pytest
+      - if: failure()
+        run: cat hub.log
+
   deny:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
+      # The Python SDK's native module is its own workspace.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: sdks/python/Cargo.toml
 
   schemas:
     runs-on: ubuntu-latest

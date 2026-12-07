@@ -1,6 +1,6 @@
 # Public sources: terms reviews
 
-`ax ingest` imports facts from public sources ([ADR-0031](../adr/0031-public-importers.md)). An importer ships only after its source's terms were reviewed in writing here and they clearly allow it. Every record an importer makes carries the source's `source_url` and `license`, goes to the owner's review queue with zero outcomes, and states facts in its own words, never the source's prose. Q&A dumps are never imported.
+`ax ingest` imports facts from public sources ([ADR-0032](../adr/0032-public-importers.md)). An importer ships only after its source's terms were reviewed in writing here and they clearly allow it. Every record an importer makes carries the source's `source_url` and `license`, goes to the owner's review queue with zero outcomes, and states facts in its own words, never the source's prose. Q&A dumps are never imported.
 
 A review answers:
 

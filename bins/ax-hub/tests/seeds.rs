@@ -1,4 +1,4 @@
-//! Cold-start seeds over REST (ADR-0008, ADR-0029): every seed is held for
+//! Cold-start seeds over REST (ADR-0008, ADR-0030): every seed is held for
 //! review, keeps its source, starts with zero outcomes, and is idempotent.
 
 mod common;

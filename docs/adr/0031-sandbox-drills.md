@@ -1,4 +1,4 @@
-# ADR-0030: Sandbox drills (`ax drill`)
+# ADR-0031: Sandbox drills (`ax drill`)
 
 Status: Accepted (2026-12-07)
 
@@ -23,7 +23,7 @@ ADR-0008 asked for drills: a known breakage, reproduced in a throwaway container
   1. Start a sandbox, run the setup, and require verify to **fail with a non-zero exit**, or the drill proves nothing.
   2. Let the agent fix it, then require verify to pass.
   3. Read back the files the agent says it wrote. Start a **fresh** sandbox, run the setup, replay the agent's reported steps (its commands, and its files with the content it left), and require verify to pass again. A report that leaves out a step, or claims one it didn't take, fails here and posts nothing.
-  4. Measure the environment: probe versions, OS release and architecture, the image digest, and the runtime and its version. Build a `source: drill` seed (ADR-0029). Its fix is the replayed steps: commands as `run` steps, written files as `edit` diffs against the setup's version. Its provenance records the sandbox settings, verify before and after, and `replayed: true`. The hub refuses drill seeds that don't show a failing then passing verify after a replay.
+  4. Measure the environment: probe versions, OS release and architecture, the image digest, and the runtime and its version. Build a `source: drill` seed (ADR-0030). Its fix is the replayed steps: commands as `run` steps, written files as `edit` diffs against the setup's version. Its provenance records the sandbox settings, verify before and after, and `replayed: true`. The hub refuses drill seeds that don't show a failing then passing verify after a replay.
 
   Seeds are appended to a candidates file and sent with `ax drill submit`. Their key, `drill:<id>:<digest>:<hash of the fix>`, makes repeat runs idempotent.
 - **The sandbox (Docker or a compatible CLI).** Every drill container:

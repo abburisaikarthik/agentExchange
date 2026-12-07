@@ -1,4 +1,4 @@
-# ADR-0031: Public importers: terms reviews, facts only
+# ADR-0032: Public importers: terms reviews, facts only
 
 Status: Accepted (2026-12-07)
 
@@ -14,13 +14,13 @@ ADR-0008 allows importing public sources (changelogs, release notes, migration g
     - Titles and descriptions are never copied.
     - Skipped and counted: advisories under CC-BY-4.0 (imported from GitHub's database), withdrawn ones, those without a fix, and unmaintained notices.
   - **`rust-releases`**: the Rust release notes' "Compatibility Notes" (MIT OR Apache-2.0).
-    - Headless `claude -p` (the harvest extractor, ADR-0029) restates each note as a symptom, cause, and fix in its own words, or skips it.
+    - Headless `claude -p` (the harvest extractor, ADR-0030) restates each note as a symptom, cause, and fix in its own words, or skips it.
     - A **verbatim guard** drops any item whose prose fields share a run of eight or more words with the notes.
 - **Not shipped, pending the owner's decision:**
   - closed-with-fix GitHub issues and PRs (GitHub's Terms of Service, section D.5, and the Acceptable Use Policy, section 7);
   - the CC-BY-4.0 RustSec advisories;
   - Python's "What's New" (the PSF documentation license).
-- **Every record carries its source.** `source: public`, `source_url` (https, checked by the hub), and `license` (an SPDX expression the hub allows to redistribute). Its provenance holds the importer, the item, the fetch time, and the terms review's path. Records go to the review queue like every seed (ADR-0029).
+- **Every record carries its source.** `source: public`, `source_url` (https, checked by the hub), and `license` (an SPDX expression the hub allows to redistribute). Its provenance holds the importer, the item, the fetch time, and the terms review's path. Records go to the review queue like every seed (ADR-0030).
 - **Access is the owner's command.** `--from` reads a local copy. `--fetch` makes one clone or one download (`git clone --depth 1`, or one raw file). Nothing crawls. Tests use synthetic sources and a fake extractor.
 
 ## Consequences
