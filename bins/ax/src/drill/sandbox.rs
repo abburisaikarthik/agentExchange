@@ -129,8 +129,14 @@ fn run_host(cmd: &mut Command, stdin: Option<&str>, timeout: Duration) -> Result
             let _ = pipe.write_all(text.as_bytes());
         });
     }
-    let mut out = child.stdout.take().ok_or_else(|| Error::Runtime("no stdout".into()))?;
-    let mut err = child.stderr.take().ok_or_else(|| Error::Runtime("no stderr".into()))?;
+    let mut out = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::Runtime("no stdout".into()))?;
+    let mut err = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::Runtime("no stderr".into()))?;
     let out_t = std::thread::spawn(move || {
         let mut b = Vec::new();
         let _ = (&mut out).take(8 * MAX_FILE as u64).read_to_end(&mut b);
@@ -199,8 +205,11 @@ impl Docker {
     /// # Errors
     /// It doesn't.
     pub fn check(&self) -> Result<(), Error> {
-        self.ok(&["version", "--format", "{{.Server.Version}}"], Duration::from_secs(20))
-            .map(|_| ())
+        self.ok(
+            &["version", "--format", "{{.Server.Version}}"],
+            Duration::from_secs(20),
+        )
+        .map(|_| ())
     }
 }
 
@@ -244,7 +253,9 @@ impl DockerBox {
             Duration::from_secs(20),
         )?;
         if label.trim() != "1" {
-            return Err(Error::Runtime(format!("{container} is not a drill sandbox")));
+            return Err(Error::Runtime(format!(
+                "{container} is not a drill sandbox"
+            )));
         }
         Ok(Self {
             docker,
@@ -274,7 +285,12 @@ impl Drop for DockerBox {
 
 /// The `docker run` arguments of a drill container (without the image).
 #[must_use]
-pub fn container_args(name: &str, drill: &Drill, network: &str, proxy: Option<&str>) -> Vec<String> {
+pub fn container_args(
+    name: &str,
+    drill: &Drill,
+    network: &str,
+    proxy: Option<&str>,
+) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "run".into(),
         "-d".into(),
@@ -354,10 +370,30 @@ impl Runtime for Docker {
                 let allow = format!("AX_ALLOW={}", drill.registries.join(","));
                 self.ok(
                     &[
-                        "run", "-d", "--name", &proxy, "--label", "agentexchange.drill=1",
-                        "--user", "65534:65534", "--cap-drop", "ALL", "--security-opt",
-                        "no-new-privileges", "--read-only", "--memory", "256m", "--pids-limit",
-                        "64", "-e", &allow, "--network", "bridge", PROXY_IMAGE, "python", "-c",
+                        "run",
+                        "-d",
+                        "--name",
+                        &proxy,
+                        "--label",
+                        "agentexchange.drill=1",
+                        "--user",
+                        "65534:65534",
+                        "--cap-drop",
+                        "ALL",
+                        "--security-opt",
+                        "no-new-privileges",
+                        "--read-only",
+                        "--memory",
+                        "256m",
+                        "--pids-limit",
+                        "64",
+                        "-e",
+                        &allow,
+                        "--network",
+                        "bridge",
+                        PROXY_IMAGE,
+                        "python",
+                        "-c",
                         PROXY_SCRIPT,
                     ],
                     t,
@@ -377,7 +413,13 @@ impl Runtime for Docker {
 
     fn image_digest(&self, image: &str) -> Result<String, Error> {
         let out = self.ok(
-            &["image", "inspect", "--format", "{{json .RepoDigests}} {{.Id}}", image],
+            &[
+                "image",
+                "inspect",
+                "--format",
+                "{{json .RepoDigests}} {{.Id}}",
+                image,
+            ],
             Duration::from_secs(30),
         )?;
         let (digests, id) = out.trim().rsplit_once(' ').unwrap_or((out.trim(), ""));
@@ -429,7 +471,15 @@ impl Sandbox for DockerBox {
         let script = wrapped(cmd, secs);
         let r = run_host(
             Command::new(&self.docker.bin).args([
-                "exec", "-u", USER, "-w", WORKDIR, &self.container, "sh", "-c", &script,
+                "exec",
+                "-u",
+                USER,
+                "-w",
+                WORKDIR,
+                &self.container,
+                "sh",
+                "-c",
+                &script,
             ]),
             None,
             timeout + Duration::from_secs(15),
@@ -446,8 +496,17 @@ impl Sandbox for DockerBox {
         }
         let r = run_host(
             Command::new(&self.docker.bin).args([
-                "exec", "-u", USER, "-w", WORKDIR, &self.container, "sh", "-c",
-                "test -f \"$1\" && head -c 1048577 -- \"$1\"", "sh", path,
+                "exec",
+                "-u",
+                USER,
+                "-w",
+                WORKDIR,
+                &self.container,
+                "sh",
+                "-c",
+                "test -f \"$1\" && head -c 1048577 -- \"$1\"",
+                "sh",
+                path,
             ]),
             None,
             Duration::from_secs(30),
@@ -456,7 +515,9 @@ impl Sandbox for DockerBox {
             return Ok(None);
         }
         if r.output.len() > MAX_FILE {
-            return Err(Error::Runtime(format!("{path} is larger than {MAX_FILE} bytes")));
+            return Err(Error::Runtime(format!(
+                "{path} is larger than {MAX_FILE} bytes"
+            )));
         }
         Ok(Some(r.output))
     }
@@ -467,8 +528,18 @@ impl Sandbox for DockerBox {
         }
         let r = run_host(
             Command::new(&self.docker.bin).args([
-                "exec", "-i", "-u", USER, "-w", WORKDIR, &self.container, "sh", "-c",
-                "mkdir -p \"$(dirname -- \"$1\")\" && cat > \"$1\"", "sh", path,
+                "exec",
+                "-i",
+                "-u",
+                USER,
+                "-w",
+                WORKDIR,
+                &self.container,
+                "sh",
+                "-c",
+                "mkdir -p \"$(dirname -- \"$1\")\" && cat > \"$1\"",
+                "sh",
+                path,
             ]),
             Some(content),
             Duration::from_secs(30),
@@ -516,6 +587,8 @@ mod tests {
     #[test]
     fn commands_are_quoted_for_the_shell() {
         assert_eq!(sh_quote("it's"), r"'it'\''s'");
-        assert!(wrapped("npm test", 5).starts_with("exec 2>&1; timeout -s KILL 5 sh -c 'npm test'"));
+        assert!(
+            wrapped("npm test", 5).starts_with("exec 2>&1; timeout -s KILL 5 sh -c 'npm test'")
+        );
     }
 }

@@ -85,7 +85,12 @@ impl Agent for Reference {
         "reference".into()
     }
 
-    fn solve(&self, drill: &Drill, sandbox: &dyn Sandbox, _failure: &str) -> Result<Report, String> {
+    fn solve(
+        &self,
+        drill: &Drill,
+        sandbox: &dyn Sandbox,
+        _failure: &str,
+    ) -> Result<Report, String> {
         let timeout = Duration::from_secs(drill.timeout_secs);
         let mut steps = Vec::new();
         for step in &drill.reference.steps {
@@ -216,7 +221,10 @@ pub fn parse_report(v: Value) -> Result<Report, String> {
                 if !safe_relative(&path) {
                     return Err(format!("{path} is outside /work"));
                 }
-                Step::Write { path, why: why(s.why) }
+                Step::Write {
+                    path,
+                    why: why(s.why),
+                }
             }
             "note" => Step::Note {
                 text: printable(&s.text.ok_or("a note step has no text")?, 500)?,
@@ -278,9 +286,10 @@ impl ClaudeAgent {
         model: Option<String>,
         max_budget_usd: Option<f64>,
     ) -> Self {
-        let version = crate::extract::Extractor::name(&crate::extract::Claude::new(bin.clone(), None, None))
-            .trim_start_matches("claude -p ")
-            .to_owned();
+        let version =
+            crate::extract::Extractor::name(&crate::extract::Claude::new(bin.clone(), None, None))
+                .trim_start_matches("claude -p ")
+                .to_owned();
         Self {
             bin,
             ax,
@@ -360,7 +369,8 @@ impl Agent for ClaudeAgent {
         let config = dir.path().join("mcp.json");
         std::fs::write(
             &config,
-            self.mcp_config(sandbox.name(), drill.timeout_secs).to_string(),
+            self.mcp_config(sandbox.name(), drill.timeout_secs)
+                .to_string(),
         )
         .map_err(|e| e.to_string())?;
         let work = dir.path().join("cwd");
@@ -468,13 +478,21 @@ mod tests {
         };
         let args = a.args("cfg.json");
         let has = |x: &str| args.iter().any(|a| a == x);
-        for flag in ["--restricted", "--strict-mcp-config", "--no-session-persistence"] {
+        for flag in [
+            "--restricted",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+        ] {
             assert!(has(flag), "{flag}");
         }
         let tools = args.iter().position(|a| a == "--tools").unwrap();
         assert_eq!(args[tools + 1], "");
         let allowed = args.iter().position(|a| a == "--allowedTools").unwrap();
-        assert!(args[allowed + 1].split(',').all(|t| t.starts_with("mcp__sandbox__")));
+        assert!(
+            args[allowed + 1]
+                .split(',')
+                .all(|t| t.starts_with("mcp__sandbox__"))
+        );
         let cfg = a.mcp_config("ax-drill-x-1", 60);
         let servers = cfg["mcpServers"].as_object().unwrap();
         assert_eq!(servers.len(), 1);

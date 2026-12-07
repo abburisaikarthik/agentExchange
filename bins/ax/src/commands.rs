@@ -22,8 +22,8 @@ use crate::{
     cli::{
         AgentsCommand, Cli, Command, Decision, DrillAgent, DrillCommand, DrillRun, Event, Harness,
         HarvestCommand, HarvestScan, HookPlace, HooksCommand, KeysCommand, Login, McpCommand,
-        PeerUpdate, PeersCommand, ReviewCommand, Setup,
-        SpacesCommand, Stdio, Target, TokensCommand, Visibility, WebhooksCommand,
+        PeerUpdate, PeersCommand, ReviewCommand, Setup, SpacesCommand, Stdio, Target,
+        TokensCommand, Visibility, WebhooksCommand,
     },
     cold,
     config::Config,
@@ -243,7 +243,11 @@ async fn drill_command(ctx: &Ctx, command: DrillCommand, io: &mut Io<'_>) -> Res
         } => {
             let drills = selected(Drill::load_dir(&dir)?, &ids)?;
             if !run {
-                writeln!(io.out, "{} drills parse and follow the rules.", drills.len())?;
+                writeln!(
+                    io.out,
+                    "{} drills parse and follow the rules.",
+                    drills.len()
+                )?;
                 return Ok(());
             }
             let runtime = Docker { bin: docker };
@@ -293,10 +297,8 @@ async fn drill_command(ctx: &Ctx, command: DrillCommand, io: &mut Io<'_>) -> Res
             docker,
         } => {
             let sandbox = DockerBox::attach(Docker { bin: docker }, &container)?;
-            let tools = drill::mcp::SandboxTools::new(
-                sandbox,
-                Duration::from_secs(timeout.clamp(1, 3600)),
-            );
+            let tools =
+                drill::mcp::SandboxTools::new(sandbox, Duration::from_secs(timeout.clamp(1, 3600)));
             drill::mcp::serve_stdio(tools).await?;
             Ok(())
         }

@@ -267,9 +267,10 @@ impl Drill {
         }
         let image_ok = !self.image.is_empty()
             && self.image.len() <= 200
-            && self.image.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || b"./:@_-".contains(&b)
-            });
+            && self
+                .image
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"./:@_-".contains(&b));
         if !image_ok {
             return Err(format!("image {:?} is not an image reference", self.image));
         }
@@ -298,7 +299,8 @@ impl Drill {
         }
         for k in self.env.keys() {
             let ok = !k.is_empty()
-                && k.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                && k.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
                 && !k.ends_with("PROXY")
                 && !k.ends_with("proxy");
             if !ok {
@@ -309,7 +311,9 @@ impl Drill {
             if let RefStep::Write { path, .. } = step
                 && !safe_relative(path)
             {
-                return Err(format!("reference path {path} must be relative, without .."));
+                return Err(format!(
+                    "reference path {path} must be relative, without .."
+                ));
             }
         }
         if !(10..=3600).contains(&self.timeout_secs) {
@@ -364,7 +368,9 @@ reference:
         assert!(Drill::parse("Bad_Name", DRILL).is_err());
         let escape = DRILL.replace("path: main.py", "path: ../etc/passwd");
         assert!(Drill::parse("x", &escape).is_err());
-        assert!(with("network: registries\nregistries: [pypi.org, files.pythonhosted.org]\n").is_ok());
+        assert!(
+            with("network: registries\nregistries: [pypi.org, files.pythonhosted.org]\n").is_ok()
+        );
     }
 
     #[test]

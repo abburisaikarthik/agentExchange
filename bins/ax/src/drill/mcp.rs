@@ -105,7 +105,11 @@ impl<S: Sandbox + 'static> SandboxTools<S> {
     ///
     /// # Errors
     /// Unknown tool or missing arguments.
-    pub async fn call(&self, name: &str, args: Map<String, Value>) -> Result<CallToolResponse, ErrorData> {
+    pub async fn call(
+        &self,
+        name: &str,
+        args: Map<String, Value>,
+    ) -> Result<CallToolResponse, ErrorData> {
         let sandbox = Arc::clone(&self.sandbox);
         let timeout = self.timeout;
         let join = |e: tokio::task::JoinError| ErrorData::internal_error(e.to_string(), None);
@@ -142,7 +146,10 @@ impl<S: Sandbox + 'static> SandboxTools<S> {
                     Err(e) => failed(e.to_string()),
                 })
             }
-            other => Err(ErrorData::invalid_params(format!("unknown tool {other}"), None)),
+            other => Err(ErrorData::invalid_params(
+                format!("unknown tool {other}"),
+                None,
+            )),
         }
     }
 }
@@ -166,7 +173,8 @@ impl<S: Sandbox + 'static> ServerHandler for SandboxTools<S> {
         request: CallToolRequestParams,
         _context: McpContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        self.call(&request.name, request.arguments.unwrap_or_default()).await
+        self.call(&request.name, request.arguments.unwrap_or_default())
+            .await
     }
 }
 
@@ -179,5 +187,9 @@ pub async fn serve_stdio<S: Sandbox + 'static>(tools: SandboxTools<S>) -> Result
         .serve(rmcp::transport::stdio())
         .await
         .map_err(|e| e.to_string())?;
-    running.waiting().await.map(|_| ()).map_err(|e| e.to_string())
+    running
+        .waiting()
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }

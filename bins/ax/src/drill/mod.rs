@@ -371,7 +371,12 @@ fn seed(
         }
     }
     let fix_hash = blake3::hash(answer["fix"].to_string().as_bytes()).to_hex();
-    let digest_short: String = m.digest.trim_start_matches("sha256:").chars().take(16).collect();
+    let digest_short: String = m
+        .digest
+        .trim_start_matches("sha256:")
+        .chars()
+        .take(16)
+        .collect();
     Ok(SeedRequest {
         source: SeedSource::Drill,
         key: format!("drill:{}:{digest_short}:{}", drill.id, &fix_hash[..16]),
