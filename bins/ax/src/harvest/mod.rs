@@ -20,7 +20,7 @@ pub mod transcript;
 use std::{collections::BTreeMap, path::Path};
 
 use ax_api::{HarvestProvenance, Provenance, SeedRequest, SeedSource};
-use ax_schema::{KindName, KindRegistry};
+use ax_schema::KindRegistry;
 use serde_json::{Map, Value, json};
 
 use self::{
@@ -348,6 +348,7 @@ pub fn local_os() -> &'static str {
 /// Build the question and answer from an extraction, with commands and
 /// diffs taken from the recorded actions, then redact and validate them.
 #[must_use]
+#[allow(clippy::too_many_lines)] // one record, field by field
 pub fn build(p: &Prepared, x: &Value, extractor: &str, registry: &KindRegistry) -> Outcome {
     match x.get("verdict").and_then(Value::as_str) {
         Some("fix") => {}
@@ -435,25 +436,10 @@ pub fn build(p: &Prepared, x: &Value, extractor: &str, registry: &KindRegistry) 
         answer["notes"] = Value::String(n);
     }
     // The model wrote the prose fields: redact them too.
-    let mut bodies = Vec::new();
-    for (kind, body) in [
-        (KindName::question(), question),
-        (KindName::answer(), answer),
-    ] {
-        let Some(spec) = registry.latest(&kind) else {
-            return Outcome::Invalid(format!("unknown kind {kind}"));
-        };
-        let body = ax_scan::Pipeline::builtin()
-            .scan(&body, &spec.config().command_fields)
-            .body;
-        if let Err(issues) = spec.validate(&body) {
-            let at: Vec<&str> = issues.iter().map(|i| i.pointer.as_str()).collect();
-            return Outcome::Invalid(format!("the {kind} is invalid at {}", at.join(", ")));
-        }
-        bodies.push(body);
-    }
-    let answer = bodies.pop().unwrap_or_default();
-    let question = bodies.pop().unwrap_or_default();
+    let (question, answer) = match crate::cold::checked(registry, question, answer) {
+        Ok(bodies) => bodies,
+        Err(why) => return Outcome::Invalid(why),
+    };
     Outcome::Candidate(Box::new(SeedRequest {
         source: SeedSource::Harvested,
         key: p.key.clone(),

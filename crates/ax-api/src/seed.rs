@@ -87,7 +87,7 @@ pub enum Provenance {
     /// A harvested episode.
     Harvest(HarvestProvenance),
     /// A drill run.
-    Drill(DrillProvenance),
+    Drill(Box<DrillProvenance>),
     /// A public import.
     Public(PublicProvenance),
 }
@@ -301,11 +301,11 @@ mod tests {
     #[test]
     fn oversized_or_hidden_provenance_text_is_refused() {
         let mut d = drill();
-        assert!(Provenance::Drill(d.clone()).check().is_ok());
+        assert!(Provenance::Drill(Box::new(d.clone())).check().is_ok());
         d.verify_output = "x".repeat(MAX_PROVENANCE_OUTPUT + 1);
-        assert!(Provenance::Drill(d.clone()).check().is_err());
+        assert!(Provenance::Drill(Box::new(d.clone())).check().is_err());
         d.verify_output = "ok\x1b[2J".into();
-        let err = Provenance::Drill(d).check().unwrap_err();
+        let err = Provenance::Drill(Box::new(d)).check().unwrap_err();
         assert!(err.contains("verify_output"), "{err}");
     }
 
@@ -316,7 +316,7 @@ mod tests {
             "key": "k",
             "question": {},
             "answer": {},
-            "provenance": serde_json::to_value(Provenance::Drill(drill())).unwrap(),
+            "provenance": serde_json::to_value(Provenance::Drill(Box::new(drill()))).unwrap(),
             "outcomes": 3,
         });
         assert!(serde_json::from_value::<SeedRequest>(wire).is_err());

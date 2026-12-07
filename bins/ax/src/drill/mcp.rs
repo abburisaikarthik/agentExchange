@@ -160,6 +160,7 @@ impl<S: Sandbox + 'static> ServerHandler for SandboxTools<S> {
             .with_instructions("Tools that act inside a disposable drill sandbox.")
     }
 
+    #[allow(clippy::unused_async_trait_impl)] // the trait's signature
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,

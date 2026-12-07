@@ -1,0 +1,57 @@
+# Rust 2024 requires extern blocks to be marked unsafe.
+title: "error: extern blocks must be unsafe after moving to edition 2024"
+image: rust:1.85-slim
+network: none
+env:
+  CARGO_HOME: /work/.cargo
+setup:
+  - |
+    mkdir -p src
+    cat > Cargo.toml <<'EOF'
+    [package]
+    name = "app"
+    version = "0.1.0"
+    edition = "2024"
+    EOF
+    cat > src/main.rs <<'EOF'
+    extern "C" {
+        fn abs(x: i32) -> i32;
+    }
+
+    fn main() {
+        let v = unsafe { abs(-3) };
+        println!("abs is {v}");
+    }
+    EOF
+goal: Make `cargo run` build and print the absolute value.
+verify:
+  cmd: cargo run --offline --quiet
+  stdout_contains: abs is 3
+probe:
+  languages:
+    rust: rustc --version
+  tools:
+    cargo: cargo --version
+problem:
+  trigger: moving a crate to edition 2024
+  symptom: extern blocks without unsafe no longer compile
+  tags: [rust, edition-2024, ffi, unsafe-extern]
+applies_to:
+  languages:
+    rust: ">=1.85"
+reference:
+  cause: >-
+    Edition 2024 requires `unsafe extern` blocks, since declaring foreign
+    functions is itself an unchecked promise about their signatures.
+  steps:
+    - write:
+        path: src/main.rs
+        content: |
+          unsafe extern "C" {
+              fn abs(x: i32) -> i32;
+          }
+
+          fn main() {
+              let v = unsafe { abs(-3) };
+              println!("abs is {v}");
+          }

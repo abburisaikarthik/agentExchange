@@ -1,0 +1,57 @@
+# react-dom 17 declares a peer dependency on react 17; with react 18
+# installed npm 7+ refuses to resolve the tree.
+title: npm ERESOLVE could not resolve peer react with react 18 and react-dom 17
+image: node:20-alpine
+network: registries
+registries: [registry.npmjs.org]
+setup:
+  - |
+    cat > package.json <<'EOF'
+    {
+      "name": "app",
+      "version": "1.0.0",
+      "private": true,
+      "dependencies": {
+        "react": "18.3.1",
+        "react-dom": "17.0.2"
+      }
+    }
+    EOF
+goal: Make the dependencies install and load react-dom.
+verify:
+  cmd: >-
+    npm install --no-audit --no-fund --loglevel=error &&
+    node -e "console.log('react-dom', require('react-dom/package.json').version)"
+  stdout_contains: react-dom 18
+probe:
+  languages:
+    node: node --version
+  tools:
+    npm: npm --version
+problem:
+  trigger: upgrading react to 18 without upgrading react-dom
+  symptom: npm install fails with ERESOLVE on the react peer dependency
+  tags: [npm, react, peer-dependencies, eresolve]
+applies_to:
+  packages:
+    "npm:react": ">=18"
+    "npm:react-dom": "<18"
+reference:
+  cause: >-
+    react-dom 17 has a peer dependency on react 17, so npm can't resolve it
+    next to react 18. Upgrade react-dom to the matching 18.x release rather
+    than forcing the install with --legacy-peer-deps.
+  steps:
+    - write:
+        path: package.json
+        content: |
+          {
+            "name": "app",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": {
+              "react": "18.3.1",
+              "react-dom": "18.3.1"
+            }
+          }
+timeout_secs: 600

@@ -27,7 +27,7 @@ use super::{
 };
 
 /// Longest a `claude` agent may work on one drill.
-pub const AGENT_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+pub const AGENT_TIMEOUT: Duration = Duration::from_mins(20);
 /// Most steps a report may have.
 pub const MAX_STEPS: usize = 30;
 

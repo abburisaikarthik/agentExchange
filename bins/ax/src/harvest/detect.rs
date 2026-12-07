@@ -243,7 +243,7 @@ mod tests {
             id: id.into(),
             cmd: cmd.into(),
             output: output.into(),
-            exit: Some(if ok { 0 } else { 1 }),
+            exit: Some(i32::from(!ok)),
             failed: !ok,
         }
     }

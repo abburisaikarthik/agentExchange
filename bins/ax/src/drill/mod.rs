@@ -106,12 +106,7 @@ fn probe(drill: &Drill, s: &dyn Sandbox) -> BTreeMap<String, BTreeMap<String, St
             if r.exit != 0 {
                 continue;
             }
-            let version = r
-                .output
-                .split_whitespace()
-                .map(|w| w.trim_start_matches('v').trim_end_matches(','))
-                .find(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit()) && w.contains('.'))
-                .map(|w| w.chars().take(64).collect::<String>());
+            let version = version_in(&r.output);
             if let Some(v) = version {
                 found.insert(name.clone(), v);
             }
@@ -121,6 +116,19 @@ fn probe(drill: &Drill, s: &dyn Sandbox) -> BTreeMap<String, BTreeMap<String, St
         }
     }
     out
+}
+
+/// The first version-looking word of a probe's output: `v20.18.1`,
+/// `go1.22.12`, and `1.85.0` all count, with the letter prefix dropped.
+fn version_in(output: &str) -> Option<String> {
+    output
+        .split_whitespace()
+        .map(|w| {
+            w.trim_start_matches(|c: char| c.is_ascii_alphabetic())
+                .trim_end_matches([',', ';', ')'])
+        })
+        .find(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit()) && w.contains('.'))
+        .map(|w| w.chars().take(64).collect())
 }
 
 /// The OS facts of a sandbox: distro and architecture.
@@ -339,31 +347,9 @@ fn seed(
         question["tags"] = json!(tags);
         answer["tags"] = json!(tags);
     }
-    let registry = ax_schema::KindRegistry::builtin();
-    let mut bodies = Vec::new();
-    for (kind, body) in [
-        (ax_schema::KindName::question(), question),
-        (ax_schema::KindName::answer(), answer),
-    ] {
-        let spec = registry
-            .latest(&kind)
-            .ok_or_else(|| Error::Invalid(format!("unknown kind {kind}")))?;
-        let body = ax_scan::Pipeline::builtin()
-            .scan(&body, &spec.config().command_fields)
-            .body;
-        spec.validate(&body).map_err(|issues| {
-            Error::Invalid(
-                issues
-                    .iter()
-                    .map(|i| format!("{} {}", i.pointer, i.message))
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            )
-        })?;
-        bodies.push(body);
-    }
-    let answer = bodies.pop().unwrap_or_default();
-    let question = bodies.pop().unwrap_or_default();
+    let (question, answer) =
+        crate::cold::checked(&ax_schema::KindRegistry::builtin(), question, answer)
+            .map_err(Error::Invalid)?;
     let mut flat_versions = BTreeMap::new();
     for values in m.versions.values() {
         for (k, v) in values {
@@ -385,7 +371,7 @@ fn seed(
         answer,
         source_url: None,
         license: None,
-        provenance: Provenance::Drill(DrillProvenance {
+        provenance: Provenance::Drill(Box::new(DrillProvenance {
             drill: drill.id.clone(),
             image: drill.image.clone(),
             image_digest: m.digest.chars().take(200).collect(),
@@ -403,6 +389,49 @@ fn seed(
             verify_exit: m.verified.exit,
             verify_output: redact(&tail_text(&m.verified.output, MAX_PROVENANCE_OUTPUT), false),
             replayed: true,
-        }),
+        })),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_in;
+
+    #[test]
+    fn versions_are_read_from_probe_output() {
+        for (out, v) in [
+            (
+                "v20.18.1
+",
+                Some("20.18.1"),
+            ),
+            (
+                "go version go1.22.12 linux/amd64
+",
+                Some("1.22.12"),
+            ),
+            (
+                "rustc 1.85.0 (4d91de4e4 2025-02-17)
+",
+                Some("1.85.0"),
+            ),
+            (
+                "pip 24.0 from /usr/local/lib/python3.12 (python 3.12)
+",
+                Some("24.0"),
+            ),
+            (
+                "Python 3.12.7
+",
+                Some("3.12.7"),
+            ),
+            (
+                "no version here
+",
+                None,
+            ),
+        ] {
+            assert_eq!(version_in(out).as_deref(), v, "{out}");
+        }
+    }
 }

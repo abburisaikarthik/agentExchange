@@ -344,7 +344,7 @@ impl Runtime for Docker {
     type Box = DockerBox;
 
     fn create(&self, drill: &Drill) -> Result<DockerBox, Error> {
-        let pull = Duration::from_secs(900);
+        let pull = Duration::from_mins(15);
         let t = Duration::from_secs(60);
         if self.cli(&["image", "inspect", &drill.image], t)?.exit != 0 {
             self.ok(&["pull", &drill.image], pull)?;
@@ -434,8 +434,7 @@ impl Runtime for Docker {
         let t = Duration::from_secs(20);
         let version = self
             .ok(&["version", "--format", "{{.Server.Version}}"], t)
-            .map(|v| v.trim().to_owned())
-            .unwrap_or_else(|_| "unknown".into());
+            .map_or_else(|_| "unknown".into(), |v| v.trim().to_owned());
         let security = self
             .ok(&["info", "--format", "{{json .SecurityOptions}}"], t)
             .unwrap_or_default();

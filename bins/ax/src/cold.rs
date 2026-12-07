@@ -16,6 +16,41 @@ use crate::{
     output::{clean, safe_json},
 };
 
+/// Redact a question and an answer with `ax-scan` and validate them
+/// against their kinds, before anything leaves the machine.
+///
+/// # Errors
+/// Names the kind and the JSON pointers that are invalid.
+pub fn checked(
+    registry: &ax_schema::KindRegistry,
+    question: Value,
+    answer: Value,
+) -> Result<(Value, Value), String> {
+    let mut bodies = Vec::new();
+    for (kind, body) in [
+        (ax_schema::KindName::question(), question),
+        (ax_schema::KindName::answer(), answer),
+    ] {
+        let spec = registry
+            .latest(&kind)
+            .ok_or_else(|| format!("unknown kind {kind}"))?;
+        let body = ax_scan::Pipeline::builtin()
+            .scan(&body, &spec.config().command_fields)
+            .body;
+        spec.validate(&body).map_err(|issues| {
+            let at: Vec<String> = issues
+                .iter()
+                .map(|i| format!("{} {}", i.pointer, i.message))
+                .collect();
+            format!("the {kind} is invalid: {}", at.join("; "))
+        })?;
+        bodies.push(body);
+    }
+    let answer = bodies.pop().unwrap_or_default();
+    let question = bodies.pop().unwrap_or_default();
+    Ok((question, answer))
+}
+
 /// Largest candidates file read.
 const MAX_FILE: u64 = 64 * 1024 * 1024;
 

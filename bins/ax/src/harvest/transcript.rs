@@ -30,7 +30,7 @@ use crate::hooks;
 pub enum Harness {
     /// Claude Code.
     ClaudeCode,
-    /// OpenAI Codex CLI.
+    /// `OpenAI` Codex CLI.
     Codex,
 }
 
@@ -139,8 +139,7 @@ pub fn unified_diff(path: &str, old: &str, new: &str) -> String {
     } else {
         (format!("{old}\n"), format!("{new}\n"))
     };
-    let patch = diffy::create_patch(&old, &new);
-    let body = patch.to_string();
+    let body = diffy::create_patch(&old, &new).to_string();
     // diffy writes `--- original` / `+++ modified`; name the file instead.
     let hunks = body
         .split_once("\n@@")
@@ -166,6 +165,7 @@ fn content_text(content: &Value) -> String {
 /// Malformed lines are skipped: a transcript being written can end in a
 /// partial line.
 #[must_use]
+#[allow(clippy::too_many_lines)] // one match over the record types
 pub fn parse_claude_code(text: &str, fallback_id: &str) -> Session {
     #[derive(Debug)]
     enum Pending {

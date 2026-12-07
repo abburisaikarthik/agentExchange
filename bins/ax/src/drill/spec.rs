@@ -225,7 +225,7 @@ impl Drill {
     pub fn parse(id: &str, text: &str) -> Result<Self, SpecError> {
         let mut d: Self =
             serde_saphyr::from_str(text).map_err(|e| SpecError::Parse(id.into(), e.to_string()))?;
-        d.id = id.to_owned();
+        id.clone_into(&mut d.id);
         d.check().map_err(|e| SpecError::Invalid(id.into(), e))?;
         Ok(d)
     }

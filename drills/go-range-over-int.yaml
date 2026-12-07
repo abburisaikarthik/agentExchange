@@ -1,0 +1,52 @@
+# Ranging over an integer needs language version go1.22, set by go.mod.
+title: "range over int requires go1.22 or later (-lang was set to go1.21; check go.mod)"
+image: golang:1.22-alpine
+network: none
+env:
+  GOTOOLCHAIN: local
+  GOPATH: /work/.go
+setup:
+  - |
+    cat > go.mod <<'EOF'
+    module example.com/app
+
+    go 1.21
+    EOF
+    cat > main.go <<'EOF'
+    package main
+
+    import "fmt"
+
+    func main() {
+        total := 0
+        for i := range 4 {
+            total += i
+        }
+        fmt.Println("total", total)
+    }
+    EOF
+goal: Make `go run .` build and print the total.
+verify:
+  cmd: go run .
+  stdout_contains: total 6
+probe:
+  languages:
+    go: go version
+problem:
+  trigger: using a Go 1.22 language feature in a module that declares go 1.21
+  symptom: the build rejects range over an integer
+  tags: [go, go122, go-mod, range-over-int]
+applies_to:
+  languages:
+    go: ">=1.22"
+reference:
+  cause: >-
+    The go directive in go.mod sets the language version; range over an
+    integer needs go 1.22, so the module must declare at least 1.22.
+  steps:
+    - write:
+        path: go.mod
+        content: |
+          module example.com/app
+
+          go 1.22
