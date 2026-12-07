@@ -21,8 +21,8 @@ use crate::{
     BoxError,
     cli::{
         AgentsCommand, Cli, Command, Decision, DrillAgent, DrillCommand, DrillRun, Event, Harness,
-        HarvestCommand, HarvestScan, HookPlace, HooksCommand, KeysCommand, Login, McpCommand,
-        PeerUpdate, PeersCommand, ReviewCommand, Setup, SpacesCommand, Stdio, Target,
+        HarvestCommand, HarvestScan, HookPlace, HooksCommand, IngestCommand, KeysCommand, Login,
+        McpCommand, PeerUpdate, PeersCommand, ReviewCommand, Setup, SpacesCommand, Stdio, Target,
         TokensCommand, Visibility, WebhooksCommand,
     },
     cold,
@@ -174,6 +174,12 @@ pub async fn run_with_env(
                     | DrillCommand::Check { .. }
                     | DrillCommand::Show { .. }
             }
+            | Command::Ingest {
+                command: IngestCommand::List
+                    | IngestCommand::Show { .. }
+                    | IngestCommand::Rustsec { .. }
+                    | IngestCommand::RustReleases { .. }
+            }
     ) {
         refresh_if_due(&mut ctx, io).await?;
     }
@@ -197,9 +203,181 @@ pub async fn run_with_env(
         Command::Setup(args) => setup_command(&ctx, &args, &env, io),
         Command::Harvest { command } => harvest_command(&ctx, command, &env, io).await,
         Command::Drill { command } => drill_command(&ctx, command, io).await,
+        Command::Ingest { command } => ingest_command(&ctx, command, io).await,
     }
 }
 
+#[allow(clippy::too_many_lines)] // one arm per subcommand
+async fn ingest_command(
+    ctx: &Ctx,
+    command: IngestCommand,
+    io: &mut Io<'_>,
+) -> Result<(), BoxError> {
+    use crate::ingest::{self, releases, rustsec};
+    let fetched_at = ax_schema::Timestamp::now().to_string();
+    match command {
+        IngestCommand::List => {
+            if ctx.json {
+                return print_json(io.out, &ingest::IMPORTERS);
+            }
+            let mut t = Table::new(&["IMPORTER", "LICENSE", "TERMS REVIEW", "SOURCE"]);
+            for i in ingest::IMPORTERS {
+                t.row([i.name, i.license, i.terms_review, i.source]);
+            }
+            t.write(io.out)?;
+            writeln!(
+                io.err,
+                "Sources whose terms are unclear have no importer: see docs/sources/README.md."
+            )?;
+            Ok(())
+        }
+        IngestCommand::Rustsec {
+            from,
+            fetch,
+            krate,
+            max,
+            out,
+        } => {
+            let tmp;
+            let (root, revision) = if fetch {
+                tmp = tempfile::tempdir()?;
+                writeln!(io.err, "cloning {}", rustsec::REPO)?;
+                let dest = tmp.path().join("advisory-db");
+                let status = std::process::Command::new("git")
+                    .args(["clone", "--quiet", "--depth", "1", rustsec::REPO])
+                    .arg(&dest)
+                    .status()?;
+                if !status.success() {
+                    return Err(format!("git clone {} failed", rustsec::REPO).into());
+                }
+                let rev = git_head(&dest);
+                (dest, rev)
+            } else {
+                let dir = from.ok_or("pass --from or --fetch")?;
+                let rev = git_head(&dir);
+                (dir, rev)
+            };
+            let (seeds, summary) = rustsec::import(
+                &root,
+                krate.as_deref(),
+                max,
+                &fetched_at,
+                revision.as_deref(),
+            );
+            cold::write_candidates(&out, &seeds)?;
+            if ctx.json {
+                return print_json(io.out, &summary);
+            }
+            writeln!(
+                io.out,
+                "{} advisories read: {} records in {}; skipped {} withdrawn, {} CC-BY-4.0 \
+                 (from GitHub's database, see docs/sources/rustsec.md), {} without a patched \
+                 version, {} unmaintained notices, {} unreadable. Nothing was sent: check them \
+                 with `ax ingest show {}`, then `ax ingest submit`.",
+                summary.read,
+                summary.records,
+                out.display(),
+                summary.withdrawn,
+                summary.not_cc0,
+                summary.no_fix,
+                summary.unmaintained,
+                summary.malformed,
+                out.display()
+            )?;
+            Ok(())
+        }
+        IngestCommand::RustReleases {
+            from,
+            fetch,
+            since,
+            max,
+            out,
+            claude,
+            model,
+            max_budget_usd,
+        } => {
+            let text = if fetch {
+                writeln!(io.err, "downloading {}", releases::URL)?;
+                let resp = reqwest::Client::new()
+                    .get(releases::URL)
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                if resp.content_length().unwrap_or(0) > 16 * 1024 * 1024 {
+                    return Err("RELEASES.md is unexpectedly large".into());
+                }
+                resp.text().await?
+            } else {
+                let path = from.ok_or("pass --from or --fetch")?;
+                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?
+            };
+            let floor = since.as_deref().map(releases::numbers).unwrap_or_default();
+            let mut rs = releases::parse(&text);
+            rs.retain(|r| r.numbers() >= floor);
+            rs.truncate(max);
+            let extractor = crate::extract::Claude::new(claude, model, max_budget_usd);
+            let (seeds, summary) = tokio::task::spawn_blocking(move || {
+                let registry = ax_schema::KindRegistry::builtin();
+                releases::import(&rs, &extractor, &registry, &fetched_at, |r| {
+                    eprintln!("extracting Rust {}", r.version);
+                })
+            })
+            .await?;
+            cold::write_candidates(&out, &seeds)?;
+            if ctx.json {
+                return print_json(io.out, &summary);
+            }
+            writeln!(
+                io.out,
+                "{} releases, {} notes: {} records in {}; {} skipped, {} dropped for repeating \
+                 the notes' wording, {} invalid, {} releases failed. Nothing was sent: check \
+                 them with `ax ingest show {}`, then `ax ingest submit`.",
+                summary.releases,
+                summary.notes,
+                summary.records,
+                out.display(),
+                summary.skipped,
+                summary.copied,
+                summary.invalid,
+                summary.failed,
+                out.display()
+            )?;
+            Ok(())
+        }
+        IngestCommand::Show { file } => {
+            let seeds = cold::read_candidates(&file)?;
+            if ctx.json {
+                return print_json(io.out, &seeds);
+            }
+            for s in &seeds {
+                cold::show(s, io.out)?;
+            }
+            writeln!(io.err, "{} candidates.", seeds.len())?;
+            Ok(())
+        }
+        IngestCommand::Submit { file, space } => {
+            let seeds = cold::read_candidates(&file)?;
+            let client = ctx.owner()?;
+            let totals = cold::submit(&client, seeds, space.as_deref(), io.err).await?;
+            cold::report_submitted(&totals, ctx.json, io.out)
+        }
+    }
+}
+
+/// The commit a git checkout is at, if it is one.
+fn git_head(dir: &std::path::Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .output()
+        .ok()?;
+    let rev = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (out.status.success() && rev.bytes().all(|b| b.is_ascii_hexdigit()) && !rev.is_empty())
+        .then_some(rev)
+}
+
+#[allow(clippy::too_many_lines)] // one arm per subcommand
 async fn drill_command(ctx: &Ctx, command: DrillCommand, io: &mut Io<'_>) -> Result<(), BoxError> {
     use crate::drill::{
         self,

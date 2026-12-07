@@ -13,6 +13,7 @@ pub mod drill;
 pub mod extract;
 pub mod harvest;
 pub mod hooks;
+pub mod ingest;
 pub mod mcp;
 pub mod output;
 pub mod setup;

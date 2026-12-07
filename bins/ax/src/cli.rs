@@ -147,6 +147,81 @@ pub enum Command {
         #[command(subcommand)]
         command: DrillCommand,
     },
+    /// Seed the hub from public sources whose terms were reviewed
+    /// (`docs/sources/`): facts only, each record with its source URL and
+    /// license (`source: public`).
+    Ingest {
+        /// The subcommand.
+        #[command(subcommand)]
+        command: IngestCommand,
+    },
+}
+
+/// `ax ingest …`.
+#[derive(Debug, Subcommand)]
+pub enum IngestCommand {
+    /// List the importers, their licenses, and their terms reviews.
+    List,
+    /// Import `RustSec` advisories that have patched versions (CC0-1.0 only).
+    Rustsec {
+        /// A clone of github.com/rustsec/advisory-db.
+        #[arg(long, conflicts_with = "fetch", required_unless_present = "fetch")]
+        from: Option<PathBuf>,
+        /// Clone the database now (`git clone --depth 1`) into a
+        /// temporary directory.
+        #[arg(long)]
+        fetch: bool,
+        /// Only this crate's advisories.
+        #[arg(long = "crate")]
+        krate: Option<String>,
+        /// At most this many records.
+        #[arg(long, default_value_t = 500)]
+        max: usize,
+        /// Where to write the candidates (JSON Lines).
+        #[arg(short, long, default_value = "ax-ingest.jsonl")]
+        out: PathBuf,
+    },
+    /// Import the compatibility notes of Rust releases, restated as facts
+    /// by headless `claude -p` (one call per release).
+    RustReleases {
+        /// A copy of RELEASES.md from github.com/rust-lang/rust.
+        #[arg(long, conflicts_with = "fetch", required_unless_present = "fetch")]
+        from: Option<PathBuf>,
+        /// Download RELEASES.md now.
+        #[arg(long)]
+        fetch: bool,
+        /// Only releases at or after this version, e.g. `1.80`.
+        #[arg(long)]
+        since: Option<String>,
+        /// At most this many releases (one `claude -p` call each).
+        #[arg(long, default_value_t = 5)]
+        max: usize,
+        /// Where to write the candidates (JSON Lines).
+        #[arg(short, long, default_value = "ax-ingest.jsonl")]
+        out: PathBuf,
+        /// The Claude Code program.
+        #[arg(long, env = "AX_CLAUDE", default_value = "claude")]
+        claude: PathBuf,
+        /// The model (`--model` of `claude -p`).
+        #[arg(long)]
+        model: Option<String>,
+        /// A spending cap per release, in US dollars.
+        #[arg(long)]
+        max_budget_usd: Option<f64>,
+    },
+    /// Show the candidates in a file.
+    Show {
+        /// The candidates file.
+        file: PathBuf,
+    },
+    /// Send the candidates in a file to your review queue.
+    Submit {
+        /// The candidates file.
+        file: PathBuf,
+        /// A space for them (default: `default`).
+        #[arg(long)]
+        space: Option<String>,
+    },
 }
 
 /// Which agent fixes a drill.
