@@ -1,6 +1,6 @@
 # Running a hub in production
 
-How to run agentExchange on one Linux server with Docker Compose ([ADR-0033](../adr/0033-production-single-host.md)): Caddy for TLS, the hub, Postgres, and pgBackRest backups, plus how to check that backups restore. Everything here runs on the server, from a checkout of this repository (or a copy of its `deploy/` directory).
+How to run agentExchange on one Linux server with Docker Compose ([ADR-0033](../adr/0033-production-single-host.md)): Caddy for TLS, the hub, Postgres, and pgBackRest backups, plus how to check that backups restore, and the monitoring that watches it all ([ADR-0034](../adr/0034-observability.md)): metrics, traces, a Grafana dashboard, and alerts. Everything here runs on the server, from a checkout of this repository (or a copy of its `deploy/` directory).
 
 ## What you need
 - A Linux server with Docker Engine 24+ and the Compose plugin 2.20+ (`docker compose version`), 2 CPUs and 4 GB of memory or more, and disk for the database, one more copy of it during restore drills, and the backups if they stay on this host.
@@ -90,7 +90,7 @@ deploy/scripts/restore-drill.sh --target backup   # stop where the backup ended
 ```
 The drill does not touch production. It restores into a throwaway database and checks the audit entry and record count recorded with the backup. It then verifies the whole audit hash chain, starts a hub on the copy with the production keys, and checks that it is healthy and has the production hub's ID. Then it removes the copy. It prints progress on stderr, and one JSON line on stdout with the result and timings (`restore_seconds` is the restore and recovery time). A non-zero exit means the drill failed: read the message, and fix the backups before you need them.
 
-Run it on a schedule, for example monthly with a systemd timer:
+Run it weekly with a systemd timer: the `AxRestoreDrillStale` alert fires when no drill has passed for 8 days.
 ```ini
 # /etc/systemd/system/agentexchange-drill.service
 [Unit]
@@ -102,7 +102,7 @@ ExecStart=/srv/agentexchange/deploy/scripts/restore-drill.sh
 
 # /etc/systemd/system/agentexchange-drill.timer
 [Timer]
-OnCalendar=monthly
+OnCalendar=weekly
 Persistent=true
 [Install]
 WantedBy=timers.target
@@ -130,3 +130,50 @@ The hub runs any new migrations at start. To roll back, set the old version agai
 
 ## Logs
 Every container logs to Docker's `json-file` driver, rotated at 10 MB × 5 files (`axc logs <service>`). The hub never logs record bodies or hook payloads. Caddy's access log redacts `Authorization` and `Cookie`. The hub logs the audit log's head hash at every start; keep the logs, since they let you detect a later edit to the audit table.
+
+## Monitoring
+The stack includes an OpenTelemetry Collector, Prometheus, Tempo, Alertmanager, and Grafana ([ADR-0034](../adr/0034-observability.md)). The hub sends its metrics and request traces to the collector. The backup container reports backups, WAL archiving, and restore drills. The collector adds the host's CPU, memory, disk, and network, and checks the hub and the site through Caddy every 30 seconds.
+
+**The dashboard.** Grafana listens on the server's loopback (port 3000). From your machine:
+```sh
+ssh -L 3000:localhost:3000 you@server
+```
+Open http://localhost:3000 and sign in as `admin` with the password in `deploy/secrets/grafana_admin_password`. The agentExchange dashboard is the home page. Its top row shows the hub and the site (up or down), the alerts firing now, the age of the last backup and of the last passed drill, and the time left on the certificate. Below that are rows for requests and MCP tools, data and queued work, storage and backups, and the host. Traces are under Explore → Tempo; filter by `service.name = ax-hub`. To change the dashboard, edit `deploy/monitoring/grafana/dashboards/agentexchange.json`: changes made in the UI are not saved.
+
+**Alerts.** Prometheus evaluates the rules in `deploy/monitoring/rules/agentexchange.yml`; each has a summary and a description saying where to look. Alertmanager sends them to one sink:
+1. In `deploy/prod.env`, set `AX_ALERT_SINK` to `webhook` (any URL that accepts Alertmanager's JSON), `slack` (an incoming webhook), `teams` (a Workflows webhook), or `email` (also set `AX_ALERT_EMAIL_TO`, `AX_ALERT_EMAIL_FROM`, `AX_ALERT_SMTP_HOST` as `host:port`, and `AX_ALERT_SMTP_USER` if the server needs it).
+2. Write the webhook URL, or the SMTP password, to `deploy/secrets/alert_secret`, replacing the placeholder.
+3. Restart Alertmanager and send a test alert:
+   ```sh
+   axc up -d alertmanager
+   deploy/scripts/alert-test.sh
+   ```
+   The test raises `AxAlertTest` through the whole path (backup container → collector → Prometheus → Alertmanager → the sink) and waits until Alertmanager has sent it. It prints a JSON summary; then check that the message arrived. A "resolved" message follows within about a minute. With `AX_ALERT_SINK=none`, alerts show only in Grafana, and the test stops once Alertmanager has the alert.
+
+What to do when an alert fires:
+
+| Alert | What to do |
+|---|---|
+| `AxHubDown`, `AxSiteDown` | `axc ps`, then `axc logs hub` or `axc logs caddy`. `AxSiteDown` alone means Caddy or TLS. |
+| `AxCertificateExpiring` | Caddy failed to renew: `axc logs caddy`. In `files` mode, install a new certificate and `axc restart caddy`. |
+| `AxHubTelemetryMissing`, `AxCollectorDown`, `AxCollectorDroppingData` | Monitoring is blind: `axc logs collector hub`. |
+| `AxHighErrorRate`, `AxSearchSlow`, `AxDatabasePoolSaturated` | The dashboard's request rows show which routes; `axc logs hub`; the host row shows CPU and memory. |
+| `AxEmbeddingBacklogStuck` | The indexer is failing: `axc logs hub`. |
+| `AxQuarantineWaiting` | Review the quarantined revisions on the web UI's Review page. |
+| `AxWebhookDeliveriesFailing`, `AxPeerPullsFailing` | The web UI's Webhooks and Peers pages show each error. |
+| `AxBackupFailed`, `AxBackupStale`, `AxBackupRepositoryUnhealthy`, `AxBackupMetricsMissing` | `axc logs backup` and `axc exec backup pgbackrest --stanza=ax info`; check the repository's disk or bucket; then `axc exec backup ax-backup full`. |
+| `AxWalArchiveFailing` | `axc logs db`. Until it is fixed, recent writes can't be restored and WAL fills the database's disk. |
+| `AxRestoreDrillFailed`, `AxRestoreDrillStale`, `AxRestoreDrillNeverRun` | Run `deploy/scripts/restore-drill.sh` and read its output; check the timer (`systemctl list-timers agentexchange-drill.timer`). |
+| `AxDiskFilling`, `AxMemoryLow` | Free space or memory on the host: `docker system df`, `docker stats`. |
+| `AxAlertsUndelivered` | The sink refuses the alerts: check `AX_ALERT_SINK`, `deploy/secrets/alert_secret`, and `axc logs alertmanager`. |
+| `AxAlertTest` | Sent by `alert-test.sh`; nothing is wrong. |
+
+To silence an alert during planned work, for example for two hours:
+```sh
+axc exec alertmanager amtool --alertmanager.url=http://localhost:9093 silence add alertname=AxHubDown --duration=2h --comment="upgrade"
+axc exec alertmanager amtool --alertmanager.url=http://localhost:9093 silence query
+```
+
+**Retention.** Metrics are kept for `AX_METRICS_RETENTION` (30 days) or up to `AX_METRICS_RETENTION_SIZE` (5 GB), and traces for `AX_TRACES_RETENTION` (7 days). `AX_TRACE_SAMPLE_RATIO` traces a share of requests (default: all).
+
+**What it can't see.** If the server itself goes down, so does its monitoring. Add an outside uptime check of `AX_PUBLIC_URL/healthz` from another machine or a hosted service.
