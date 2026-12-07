@@ -83,7 +83,7 @@ trap cleanup EXIT
 
 ca=$tmp/root-ca.crt
 api() {
-	curl -fsS --max-time 30 --cacert "$ca" --resolve "$host:$port:127.0.0.1" "$@"
+	curl -sS --fail-with-body --max-time 30 --cacert "$ca" --resolve "$host:$port:127.0.0.1" "$@"
 }
 records() {
 	compose exec -T db psql -h /var/run/postgresql -U ax -d agentexchange -XAtqc 'SELECT count(*) FROM records'
@@ -104,14 +104,17 @@ if [ "$repo" = s3 ]; then
 
 	step "the S3 server and its bucket"
 	compose up -d s3
+	bucket=
 	for _ in $(seq 30); do
-		if compose run --rm --no-deps -T --entrypoint curl backup -sk -o /dev/null \
+		if compose run --rm --no-deps -T --entrypoint curl backup -sSk --fail-with-body -o /dev/null \
 			--aws-sigv4 aws:amz:us-east-1:s3 --user ax-test-access:ax-test-secret-key \
-			-X PUT https://s3:9000/ax-backups; then
+			-H 'x-amz-content-sha256: UNSIGNED-PAYLOAD' -X PUT https://s3:9000/ax-backups; then
+			bucket=1
 			break
 		fi
 		sleep 2
 	done
+	[ -n "$bucket" ] || fail "could not create the bucket"
 fi
 
 step "start the stack"
@@ -135,9 +138,9 @@ agent=$(api -X POST -H "Authorization: Bearer $owner" -H 'Content-Type: applicat
 key=$(api -X POST -H "Authorization: Bearer $owner" -H 'Content-Type: application/json' \
 	-d '{}' "$base/v1/owner/agents/$agent/keys" | jq -r .secret)
 ask() {
-	api -X POST -H "Authorization: Bearer $key" -H 'Content-Type: application/json' -d "$(jq -n --arg e "$1" '{
+	api -X POST -H "Authorization: Bearer $key" -H 'Content-Type: application/json' -d "$(jq -n --arg e "$1" '{ question: {
 		problem: { error_text: $e, env: { os: { family: "linux" } } },
-		attempts: [ { tried: "reinstalling", result: "same error" } ] }')" "$base/v1/questions" >/dev/null
+		attempts: [ { tried: "reinstalling", result: "same error" } ] } }')" "$base/v1/questions" >/dev/null
 }
 ask "error: stack-test before the first backup ($repo)"
 mcp=$(api -X POST -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
