@@ -48,7 +48,7 @@ cleanup() {
 		fi
 		# This run's token: the one whose display prefix starts it.
 		token_id=$(api -H "Authorization: Bearer $owner" "$public_url/v1/owner/tokens" |
-			jq -r --arg t "$owner" '[.[] | select(.revoked_at == null and (.prefix | length > 0) and ($t | startswith(.prefix)))][0].id // empty' || true)
+			jq -r --arg t "$owner" '[.[] | select(.revoked_at == null and (.prefix | length > 0) and (.prefix as $p | $t | startswith($p)))][0].id // empty' || true)
 		if [ -n "$token_id" ]; then
 			api -X DELETE -H "Authorization: Bearer $owner" "$public_url/v1/owner/tokens/$token_id" >/dev/null ||
 				log "warning: could not revoke the smoke-test owner token"
