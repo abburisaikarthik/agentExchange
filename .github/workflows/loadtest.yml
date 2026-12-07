@@ -1,0 +1,78 @@
+name: Load test
+
+# The search and hook latency budgets at 100,000 records (loadtest/README.md).
+# Too slow for every change: weekly, on demand, and when the load test
+# itself changes.
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      solutions:
+        description: Solutions to seed (each is two records)
+        default: "50000"
+      rate:
+        description: Searches a second
+        default: "20"
+      duration:
+        description: How long each search test runs
+        default: 3m
+  pull_request:
+    paths:
+      - loadtest/**
+      - .github/workflows/loadtest.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: loadtest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  load:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint the scripts
+        run: shellcheck -x loadtest/run.sh
+      - uses: docker/setup-buildx-action@v3
+      - name: The hub image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          tags: ghcr.io/abburisaikarthik/agentexchange-hub:ci
+          load: true
+          cache-from: type=gha,scope=hub
+      - name: The database image
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/postgres
+          tags: ghcr.io/abburisaikarthik/agentexchange-db:ci
+          load: true
+          cache-from: type=gha,scope=db
+      - name: Seed 100,000 records and measure search
+        env:
+          SOLUTIONS: ${{ inputs.solutions || '50000' }}
+          RATE: ${{ inputs.rate || '20' }}
+          DURATION: ${{ inputs.duration || '3m' }}
+        run: loadtest/run.sh
+      - name: The results
+        if: always()
+        run: |
+          if [ -f loadtest/out/summary.json ]; then
+            {
+              echo '### Load test'
+              echo '```json'
+              cat loadtest/out/summary.json
+              echo '```'
+            } >>"$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: loadtest
+          path: loadtest/out/
+          if-no-files-found: ignore
