@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "bins/*", "eval"]
+members = ["crates/*", "bins/*", "eval", "sdks/typescript/native"]
 
 [workspace.package]
 version = "0.0.0"
@@ -19,6 +19,7 @@ ax-embed = { path = "crates/ax-embed", default-features = false }
 ax-schema = { path = "crates/ax-schema" }
 ax-sig = { path = "crates/ax-sig" }
 ax-scan = { path = "crates/ax-scan" }
+ax-sdk-core = { path = "crates/ax-sdk-core" }
 ax-store = { path = "crates/ax-store" }
 ax-core = { path = "crates/ax-core" }
 ax-fed = { path = "crates/ax-fed" }
@@ -64,6 +65,9 @@ ulid = { version = "3.0", features = ["serde"] }
 url = "2.5"
 uuid = { version = "1.29", features = ["v7", "serde"] }
 utoipa = { version = "6.0", features = ["uuid"] }
+# The TypeScript SDK's bindings. `wasm-bindgen-cli` must be this exact
+# version (sdks/typescript/scripts/build-native.mjs checks).
+wasm-bindgen = "=0.2.130"
 # Passkeys (ADR-0014, ADR-0025). Ceremony state is kept in Postgres, which
 # needs `danger-allow-state-serialisation`; `conditional-ui` provides
 # discoverable (user-name-less) sign-in.
@@ -82,3 +86,9 @@ pedantic = { level = "warn", priority = -1 }
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# The TypeScript SDK's WebAssembly (sdks/typescript/scripts/build-native.mjs):
+# release, keeping the custom sections wasm-bindgen reads.
+[profile.wasm]
+inherits = "release"
+strip = "none"

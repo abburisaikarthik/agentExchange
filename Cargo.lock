@@ -465,6 +465,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ax-sdk-core"
+version = "0.0.0"
+dependencies = [
+ "ax-scan",
+ "ax-schema",
+ "ax-sig",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ax-sdk-wasm"
+version = "0.0.0"
+dependencies = [
+ "ax-sdk-core",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "ax-sig"
 version = "0.0.0"
 dependencies = [

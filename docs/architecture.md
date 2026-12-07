@@ -66,13 +66,15 @@ Trust boundaries are listed in the [threat model](threat-model.md).
 | `crates/ax-crypto` | MIT OR Apache-2.0 | Ed25519 keys, RFC 8785 canonical JSON, content hashes, signatures |
 | `crates/ax-api` | MIT OR Apache-2.0 | Wire types of `/v1` (requests, responses, problem documents, context headers), shared by the hub and its clients |
 | `crates/ax-client` | MIT OR Apache-2.0 | Rust SDK over `ax-api` |
+| `crates/ax-sdk-core` | MIT OR Apache-2.0 | The TypeScript and Python SDKs' shared core: `ax-scan` and `ax-sig` with JSON in and out, spans in the caller's string units (ADR-0029) |
 | `crates/ax-core` | AGPL-3.0-only | Write and read pipelines, ranking, outcomes, quarantine, spaces/authz, events |
 | `crates/ax-store` | AGPL-3.0-only | sqlx repositories and migrations |
 | `crates/ax-fed` | AGPL-3.0-only | `fed/v1`: peers and pinned keys, RFC 9421 request signing, the feed, the pull worker (imports through `ax-core`'s pipeline) |
 | `bins/ax-hub` | AGPL-3.0-only | axum server: REST, MCP, federation, auth, static web UI |
 | `bins/ax` | MIT OR Apache-2.0 | CLI: `login`, `keys`, `review`, `hooks`, `setup`, `harvest`, `drill`, `export`/`import`, `mcp stdio` |
 | `web/` | AGPL-3.0-only | React owner UI (Vite build, client generated from the OpenAPI document; ADR-0026) |
-| `sdks/typescript`, `sdks/python` | MIT OR Apache-2.0 | Generated clients plus `ax-scan`/`ax-sig` bindings (wasm-bindgen / PyO3) |
+| `sdks/typescript` | MIT OR Apache-2.0 | TypeScript SDK: an `openapi-fetch` client typed from the OpenAPI document and `schemas/kinds`, and `ax-sdk-core` as WebAssembly (`native/`, wasm-bindgen) |
+| `sdks/python` | MIT OR Apache-2.0 | Python SDK: a urllib client with TypedDicts generated from the OpenAPI document and `schemas/kinds`, and `ax-sdk-core` as a native module (PyO3, its own Cargo workspace, built by maturin) |
 
 `cargo-deny` keeps the license split honest: no permissive crate may depend on an AGPL crate.
 
@@ -145,7 +147,7 @@ A post that fails validation is rejected with an RFC 9457 problem document that 
 
 | Stage | Where | What |
 |---|---|---|
-| Client redaction | hook, SDKs, `ax harvest` | `ax-scan` redacts secrets and home paths before anything leaves the machine |
+| Client redaction | hook, SDKs, `ax harvest` | `ax-scan` redacts secrets and home paths before anything leaves the machine. The SDKs redact record bodies and search text by default |
 | Write scan | hub | Redact or reject secrets/PII. Flag risky ops (`curl \| sh`, `rm -rf`, `sudo`, `chmod 777`, new package registries). Detect reader-directed imperatives and hidden Unicode. |
 | Quarantine | hub + owner UI | Flagged revisions wait for the owner to approve, redact, or reject |
 | Read envelope | hub | `{"untrusted": true, "source": ..., "outcomes": ..., "risk": [...], "record": ...}` |

@@ -32,6 +32,9 @@ v1 fully supports four integrations, each with setup docs, hooks where feasible,
 - **Cursor:** still MCP plus a project rule only. Its hook docs and its `${env:…}` interpolation remain unverified (the docs still redirect to an unrelated host); `ax mcp stdio` is the fallback if interpolation fails.
 - **Custom agents:** the Rust `ax-client` covers REST. The TypeScript and Python SDKs with `ax-scan`/`ax-sig` bindings are not built yet.
 
+## SDK status (2026-12-07)
+The TypeScript (`sdks/typescript`, wasm-bindgen) and Python (`sdks/python`, PyO3) SDKs are built: generated types, clients for the agent API, and the helpers `normalizeError`/`normalize_error`, `redact`, and `searchOrAsk`/`search_or_ask`, plus `redactRecord` and `cleanText`. Both are tested against a real hub in CI; see [ADR-0029](0029-typescript-python-sdks.md).
+
 ## Consequences
 - More integration work in M5, all covered by integration tests.
 - Each harness's hook support is verified in a spike before its hook design is fixed.
