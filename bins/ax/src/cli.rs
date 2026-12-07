@@ -130,6 +130,108 @@ pub enum Command {
         #[command(subcommand)]
         command: HarvestCommand,
     },
+    /// Seed the hub from drills: break a project on purpose in a throwaway
+    /// container, let an agent fix it there, replay the fix in a fresh
+    /// container, and send the proven fix to your review queue
+    /// (`source: drill`).
+    Drill {
+        /// The subcommand.
+        #[command(subcommand)]
+        command: DrillCommand,
+    },
+}
+
+/// Which agent fixes a drill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum DrillAgent {
+    /// Headless `claude -p`, whose only tools act inside the container.
+    Claude,
+    /// The drill file's own reference fix (proves a drill is solvable).
+    Reference,
+}
+
+/// `ax drill …`.
+#[derive(Debug, Subcommand)]
+pub enum DrillCommand {
+    /// List the drills in a directory.
+    List {
+        /// The drills directory.
+        #[arg(long, default_value = "drills")]
+        dir: PathBuf,
+    },
+    /// Check that drill files parse and follow the rules. With `--run`,
+    /// also run each one's reference fix in a container (nothing is sent).
+    Check {
+        /// The drills directory.
+        #[arg(long, default_value = "drills")]
+        dir: PathBuf,
+        /// Only these drills.
+        ids: Vec<String>,
+        /// Run each drill with its reference fix.
+        #[arg(long)]
+        run: bool,
+        /// The container runtime.
+        #[arg(long, env = "AX_DOCKER", default_value = "docker")]
+        docker: PathBuf,
+    },
+    /// Run drills and append the proven fixes to a candidates file. Nothing
+    /// is sent to the hub.
+    Run(DrillRun),
+    /// Show the candidates in a file.
+    Show {
+        /// The candidates file.
+        file: PathBuf,
+    },
+    /// Send the candidates in a file to your review queue.
+    Submit {
+        /// The candidates file.
+        file: PathBuf,
+        /// A space for them (default: `default`).
+        #[arg(long)]
+        space: Option<String>,
+    },
+    /// Serve the drill agent's sandbox tools over MCP stdio (started by
+    /// `ax drill run`, not by hand).
+    #[command(hide = true)]
+    SandboxMcp {
+        /// The drill container.
+        #[arg(long)]
+        container: String,
+        /// The time limit of one command, in seconds.
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+        /// The container runtime.
+        #[arg(long, default_value = "docker")]
+        docker: PathBuf,
+    },
+}
+
+/// `ax drill run`.
+#[derive(Debug, Args)]
+pub struct DrillRun {
+    /// The drills to run (default: all).
+    pub ids: Vec<String>,
+    /// The drills directory.
+    #[arg(long, default_value = "drills")]
+    pub dir: PathBuf,
+    /// Who fixes them.
+    #[arg(long, value_enum, default_value_t = DrillAgent::Claude)]
+    pub agent: DrillAgent,
+    /// Where to append the candidates (JSON Lines).
+    #[arg(short, long, default_value = "ax-drills.jsonl")]
+    pub out: PathBuf,
+    /// The container runtime.
+    #[arg(long, env = "AX_DOCKER", default_value = "docker")]
+    pub docker: PathBuf,
+    /// The Claude Code program.
+    #[arg(long, env = "AX_CLAUDE", default_value = "claude")]
+    pub claude: PathBuf,
+    /// The model for the agent (`--model` of `claude -p`).
+    #[arg(long)]
+    pub model: Option<String>,
+    /// A spending cap per drill, in US dollars.
+    #[arg(long)]
+    pub max_budget_usd: Option<f64>,
 }
 
 /// `ax harvest …`.

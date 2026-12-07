@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::{
     BoxError,
     cli::{
-        AgentsCommand, Cli, Command, Decision, Event, Harness, HarvestCommand, HarvestScan,
+        AgentsCommand, Cli, Command, Decision, DrillAgent, DrillCommand, DrillRun, Event, Harness, HarvestCommand, HarvestScan,
         HookPlace, HooksCommand, KeysCommand, Login, McpCommand, ReviewCommand, Setup,
         SpacesCommand, Stdio, Target, TokensCommand, Visibility, WebhooksCommand,
     },
@@ -167,6 +167,12 @@ pub async fn run_with_env(
             | Command::Mcp { .. }
             | Command::Hooks { .. }
             | Command::Setup(_)
+            | Command::Drill {
+                command: DrillCommand::SandboxMcp { .. }
+                    | DrillCommand::List { .. }
+                    | DrillCommand::Check { .. }
+                    | DrillCommand::Show { .. }
+            }
     ) {
         refresh_if_due(&mut ctx, io).await?;
     }
@@ -188,7 +194,187 @@ pub async fn run_with_env(
         Command::Hooks { command } => hooks_command(&ctx, command, &env, io),
         Command::Setup(args) => setup_command(&ctx, &args, &env, io),
         Command::Harvest { command } => harvest_command(&ctx, command, &env, io).await,
+        Command::Drill { command } => drill_command(&ctx, command, io).await,
     }
+}
+
+async fn drill_command(ctx: &Ctx, command: DrillCommand, io: &mut Io<'_>) -> Result<(), BoxError> {
+    use crate::drill::{
+        self,
+        sandbox::{Docker, DockerBox},
+        spec::Drill,
+    };
+    match command {
+        DrillCommand::List { dir } => {
+            let drills = Drill::load_dir(&dir)?;
+            if ctx.json {
+                let list: Vec<Value> = drills
+                    .iter()
+                    .map(|d| {
+                        json!({
+                            "id": d.id,
+                            "title": d.title,
+                            "image": d.image,
+                            "network": d.network.as_str(),
+                        })
+                    })
+                    .collect();
+                return print_json(io.out, &list);
+            }
+            let mut t = Table::new(&["ID", "IMAGE", "NETWORK", "TITLE"]);
+            for d in &drills {
+                t.row(vec![
+                    d.id.clone(),
+                    d.image.clone(),
+                    d.network.as_str().into(),
+                    d.title.clone(),
+                ]);
+            }
+            t.write(io.out)?;
+            Ok(())
+        }
+        DrillCommand::Check {
+            dir,
+            ids,
+            run,
+            docker,
+        } => {
+            let drills = selected(Drill::load_dir(&dir)?, &ids)?;
+            if !run {
+                writeln!(io.out, "{} drills parse and follow the rules.", drills.len())?;
+                return Ok(());
+            }
+            let runtime = Docker { bin: docker };
+            runtime.check()?;
+            let mut failed = 0;
+            for d in drills {
+                writeln!(io.err, "checking {} with its reference fix", d.id)?;
+                let rt = runtime.clone();
+                let r = tokio::task::spawn_blocking(move || {
+                    drill::run(&d, &rt, &drill::agent::Reference).map(|o| (d.id, o))
+                })
+                .await?;
+                match r {
+                    Ok((id, o)) => writeln!(io.out, "ok    {id} ({} steps replayed)", o.steps)?,
+                    Err(e) => {
+                        failed += 1;
+                        writeln!(io.out, "FAIL  {}", clean(&e.to_string()))?;
+                    }
+                }
+            }
+            if failed > 0 {
+                return Err(format!("{failed} drills failed").into());
+            }
+            Ok(())
+        }
+        DrillCommand::Run(args) => drill_run(ctx, args, io).await,
+        DrillCommand::Show { file } => {
+            let seeds = cold::read_candidates(&file)?;
+            if ctx.json {
+                return print_json(io.out, &seeds);
+            }
+            for s in &seeds {
+                cold::show(s, io.out)?;
+            }
+            writeln!(io.err, "{} candidates.", seeds.len())?;
+            Ok(())
+        }
+        DrillCommand::Submit { file, space } => {
+            let seeds = cold::read_candidates(&file)?;
+            let client = ctx.owner()?;
+            let totals = cold::submit(&client, seeds, space.as_deref(), io.err).await?;
+            cold::report_submitted(&totals, ctx.json, io.out)
+        }
+        DrillCommand::SandboxMcp {
+            container,
+            timeout,
+            docker,
+        } => {
+            let sandbox = DockerBox::attach(Docker { bin: docker }, &container)?;
+            let tools = drill::mcp::SandboxTools::new(
+                sandbox,
+                Duration::from_secs(timeout.clamp(1, 3600)),
+            );
+            drill::mcp::serve_stdio(tools).await?;
+            Ok(())
+        }
+    }
+}
+
+/// The drills named by `ids` (all if none), in order.
+fn selected(
+    drills: Vec<crate::drill::spec::Drill>,
+    ids: &[String],
+) -> Result<Vec<crate::drill::spec::Drill>, BoxError> {
+    if ids.is_empty() {
+        return Ok(drills);
+    }
+    let mut out = Vec::new();
+    for id in ids {
+        let d = drills
+            .iter()
+            .find(|d| &d.id == id)
+            .ok_or_else(|| format!("no drill {}", clean(id)))?;
+        out.push(d.clone());
+    }
+    Ok(out)
+}
+
+async fn drill_run(ctx: &Ctx, args: DrillRun, io: &mut Io<'_>) -> Result<(), BoxError> {
+    use crate::drill::{
+        self,
+        agent::{Agent, ClaudeAgent, Reference},
+        sandbox::Docker,
+        spec::Drill,
+    };
+    let drills = selected(Drill::load_dir(&args.dir)?, &args.ids)?;
+    let runtime = Docker {
+        bin: args.docker.clone(),
+    };
+    runtime.check()?;
+    let agent: std::sync::Arc<dyn Agent> = match args.agent {
+        DrillAgent::Reference => std::sync::Arc::new(Reference),
+        DrillAgent::Claude => std::sync::Arc::new(ClaudeAgent::new(
+            args.claude.clone(),
+            std::env::current_exe()?,
+            args.docker.clone(),
+            args.model.clone(),
+            args.max_budget_usd,
+        )),
+    };
+    let mut seeds = Vec::new();
+    let mut failed = 0usize;
+    for d in drills {
+        writeln!(io.err, "running {} with {}", d.id, clean(&agent.name()))?;
+        let rt = runtime.clone();
+        let a = std::sync::Arc::clone(&agent);
+        let r = tokio::task::spawn_blocking(move || drill::run(&d, &rt, a.as_ref())).await?;
+        match r {
+            Ok(o) => {
+                writeln!(io.err, "  fixed and replayed ({} steps)", o.steps)?;
+                seeds.push(o.seed);
+            }
+            Err(e) => {
+                failed += 1;
+                writeln!(io.err, "  no seed: {}", clean(&e.to_string()))?;
+            }
+        }
+    }
+    cold::append_candidates(&args.out, &seeds)?;
+    if ctx.json {
+        return print_json(
+            io.out,
+            &json!({ "candidates": seeds.len(), "failed": failed, "out": args.out }),
+        );
+    }
+    writeln!(
+        io.out,
+        "{} drills fixed and replayed, {failed} failed; candidates appended to {}. Nothing \
+         was sent: check them with `ax drill show {1}`, then `ax drill submit {1}`.",
+        seeds.len(),
+        args.out.display()
+    )?;
+    Ok(())
 }
 
 async fn harvest_command(
@@ -219,7 +405,8 @@ async fn harvest_command(
             if edits > 0 {
                 writeln!(
                     io.err,
-                    "{edits} of {} candidates carry diffs from your code. They go to a private                      space and wait for your review; nothing is published until you approve it.",
+                    "{edits} of {} candidates carry diffs from your code. They go to a private \
+                     space and wait for your review; nothing is published until you approve it.",
                     seeds.len()
                 )?;
             }
@@ -320,7 +507,8 @@ async fn harvest_scan(
     }
     writeln!(
         io.out,
-        "{} transcripts, {} resolved errors, {} extracted: {} candidates in {}, {} skipped, {}          not usable, {} failed.",
+        "{} transcripts, {} resolved errors, {} extracted: {} candidates in {}, {} skipped, {} \
+         not usable, {} failed.",
         summary.sessions,
         summary.episodes,
         summary.extracted,
@@ -332,7 +520,8 @@ async fn harvest_scan(
     )?;
     writeln!(
         io.err,
-        "Nothing was sent to the hub. Check them with `ax harvest show {0}`, then send them for          review with `ax harvest submit {0}`.",
+        "Nothing was sent to the hub. Check them with `ax harvest show {0}`, then send them for \
+         review with `ax harvest submit {0}`.",
         args.out.display()
     )?;
     Ok(())

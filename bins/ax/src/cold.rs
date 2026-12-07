@@ -33,6 +33,27 @@ pub fn write_candidates(path: &Path, seeds: &[SeedRequest]) -> Result<(), BoxErr
     Ok(())
 }
 
+/// Append seeds as JSON Lines, creating the file.
+///
+/// # Errors
+/// I/O errors.
+pub fn append_candidates(path: &Path, seeds: &[SeedRequest]) -> Result<(), BoxError> {
+    use std::io::Write as _;
+    let mut text = String::new();
+    for s in seeds {
+        text.push_str(&serde_json::to_string(s)?);
+        text.push('\n');
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all(text.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(())
+}
+
 /// Read seeds written by [`write_candidates`].
 ///
 /// # Errors
