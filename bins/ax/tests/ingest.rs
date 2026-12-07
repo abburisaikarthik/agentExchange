@@ -32,24 +32,43 @@ fn the_rustsec_importer_keeps_only_cc0_advisories_with_a_fix() {
     write(
         "fake-a",
         "RUSTSEC-2031-0001",
-        advisory("RUSTSEC-2031-0001", "fake-a", "", "\">= 2.0.1\", \"^1.9.4\""),
+        advisory(
+            "RUSTSEC-2031-0001",
+            "fake-a",
+            "",
+            "\">= 2.0.1\", \"^1.9.4\"",
+        ),
     );
     write(
         "fake-a",
         "RUSTSEC-2031-0002",
-        advisory("RUSTSEC-2031-0002", "fake-a", "license = \"CC-BY-4.0\"", "\">= 3\""),
+        advisory(
+            "RUSTSEC-2031-0002",
+            "fake-a",
+            "license = \"CC-BY-4.0\"",
+            "\">= 3\"",
+        ),
     );
     write(
         "fake-b",
         "RUSTSEC-2031-0003",
-        advisory("RUSTSEC-2031-0003", "fake-b", "withdrawn = \"2031-02-01\"", "\">= 1\""),
+        advisory(
+            "RUSTSEC-2031-0003",
+            "fake-b",
+            "withdrawn = \"2031-02-01\"",
+            "\">= 1\"",
+        ),
     );
     write(
         "fake-b",
         "RUSTSEC-2031-0004",
         advisory("RUSTSEC-2031-0004", "fake-b", "", ""),
     );
-    std::fs::write(dir.path().join("crates/fake-b/README.md"), "not an advisory").unwrap();
+    std::fs::write(
+        dir.path().join("crates/fake-b/README.md"),
+        "not an advisory",
+    )
+    .unwrap();
 
     let (seeds, s) = rustsec::import(dir.path(), None, 100, AT, None);
     assert_eq!(
@@ -60,13 +79,18 @@ fn the_rustsec_importer_keeps_only_cc0_advisories_with_a_fix() {
     assert_eq!(seed.source, SeedSource::Public);
     assert_eq!(seed.license.as_deref(), Some("CC0-1.0"));
     assert!(seed.question.to_string().contains("RUSTSEC-2031-0001"));
-    assert!(seed.answer["cause"].as_str().unwrap().contains(">= 2.0.1 or ^1.9.4"));
+    assert!(
+        seed.answer["cause"]
+            .as_str()
+            .unwrap()
+            .contains(">= 2.0.1 or ^1.9.4")
+    );
     assert!(!seed.answer.to_string().contains("prose that stays out"));
 
     let only_b = rustsec::import(dir.path(), Some("fake-b"), 100, AT, None).1;
     assert_eq!(only_b.read, 2);
     let capped = rustsec::import(dir.path(), None, 0, AT, None).0;
-    assert!(capped.is_empty());
+    assert_eq!(capped.len(), 0);
 
     // Candidates round-trip, and the review view names source and license.
     let file = dir.path().join("out.jsonl");
@@ -76,7 +100,10 @@ fn the_rustsec_importer_keeps_only_cc0_advisories_with_a_fix() {
     let mut shown = Vec::new();
     cold::show(&back[0], &mut shown).unwrap();
     let shown = String::from_utf8(shown).unwrap();
-    assert!(shown.contains("rustsec") && shown.contains("CC0-1.0"), "{shown}");
+    assert!(
+        shown.contains("rustsec") && shown.contains("CC0-1.0"),
+        "{shown}"
+    );
     assert!(shown.contains("https://rustsec.org/advisories/RUSTSEC-2031-0001.html"));
 }
 
@@ -159,21 +186,27 @@ fn release_notes_become_facts_and_copied_wording_is_dropped() {
     let (seeds, s) = releases::import(&newer, &fake, &registry, AT, |_| {});
     assert_eq!(fake.asked.lock().unwrap().len(), 1, "only 9.3.0 was sent");
     assert_eq!(
-        (s.releases, s.notes, s.records, s.skipped, s.copied, s.invalid),
+        (
+            s.releases, s.notes, s.records, s.skipped, s.copied, s.invalid
+        ),
         (1, 3, 1, 1, 1, 2)
     );
     let seed = &seeds[0];
     assert_eq!(seed.license.as_deref(), Some("MIT OR Apache-2.0"));
     assert_eq!(
         seed.source_url.as_deref(),
-        Some(
-            "https://github.com/rust-lang/rust/blob/master/RELEASES.md#version-930-2031-07-01"
-        )
+        Some("https://github.com/rust-lang/rust/blob/master/RELEASES.md#version-930-2031-07-01")
     );
     assert_eq!(seed.answer["applies_to"]["languages"]["rust"], ">=9.3.0");
-    assert_eq!(seed.question["problem"]["env"]["languages"]["rust"], "9.3.0");
+    assert_eq!(
+        seed.question["problem"]["env"]["languages"]["rust"],
+        "9.3.0"
+    );
     let tags = seed.question["tags"].to_string();
-    assert!(tags.contains("rust-9.3") && tags.contains("lints"), "{tags}");
+    assert!(
+        tags.contains("rust-9.3") && tags.contains("lints"),
+        "{tags}"
+    );
     let Provenance::Public(p) = &seed.provenance else {
         panic!()
     };
@@ -188,7 +221,12 @@ fn every_shipped_importer_has_a_terms_review_and_a_redistributable_license() {
     for i in ingest::IMPORTERS {
         let review = std::fs::read_to_string(root.join(i.terms_review))
             .unwrap_or_else(|e| panic!("{}: {e}", i.terms_review));
-        assert!(review.contains(i.license), "{} doesn't state {}", i.terms_review, i.license);
+        assert!(
+            review.contains(i.license),
+            "{} doesn't state {}",
+            i.terms_review,
+            i.license
+        );
         assert!(
             ax_schema::License::new(i.license).allows_redistribution(),
             "{}",

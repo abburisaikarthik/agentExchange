@@ -364,3 +364,77 @@ async fn a_seed_for_a_known_error_joins_the_published_question() {
     assert_eq!(r.body["question"]["id"], live_question.as_str());
     assert_eq!(r.body["answer"]["status"], "quarantined");
 }
+
+/// Run `ax` in process against `hub` as the owner.
+async fn ax_owner(hub: &str, owner: &str, args: &[&str]) -> String {
+    use clap::Parser as _;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let owner = owner.to_owned();
+    let env = move |name: &str| (name == ax::commands::OWNER_TOKEN_ENV).then(|| owner.clone());
+    let mut words = vec!["ax", "--config", config.to_str().unwrap(), "--hub", hub];
+    words.extend(args);
+    let cli = ax::Cli::try_parse_from(words).unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut input: &[u8] = b"";
+    ax::run_with_env(
+        cli,
+        &mut ax::Io {
+            stdin: &mut input,
+            out: &mut out,
+            err: &mut err,
+        },
+        &env,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("ax {args:?}: {e}\n{}", String::from_utf8_lossy(&err)));
+    String::from_utf8(out).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn review_show_puts_provenance_and_diffs_first() {
+    let Some(w) = world().await else { return };
+    let hub = w.serve().await;
+    let mut harvest = harvest_seed("diffs");
+    harvest["answer"]["fix"] = json!([
+        { "op": "edit", "path_hint": "src/app.py",
+          "diff": "--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n-import imp\n+import importlib\n" }
+    ]);
+    harvest["provenance"]["has_edits"] = json!(true);
+    let r = w
+        .call(
+            Method::POST,
+            "/v1/owner/seeds",
+            Some(&w.owner),
+            Some(harvest),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let id = r.body["answer"]["id"].as_str().unwrap().to_owned();
+    let shown = ax_owner(&hub, &w.owner, &["review", "show", &id]).await;
+    assert!(shown.contains("source    harvested (CC0-1.0)"), "{shown}");
+    assert!(shown.contains("claude-code transcript"), "{shown}");
+    let warning = shown.find("this diff comes from your code").expect(&shown);
+    assert!(shown.contains("   | +import importlib"), "{shown}");
+    // The warning and diff come before the raw body.
+    assert!(warning < shown.find("body (written by an agent").unwrap());
+
+    let mut drill = harvest_seed("drill-show");
+    drill["source"] = json!("drill");
+    drill["provenance"] = drill_provenance();
+    let r = w
+        .call(Method::POST, "/v1/owner/seeds", Some(&w.owner), Some(drill))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let id = r.body["answer"]["id"].as_str().unwrap().to_owned();
+    let shown = ax_owner(&hub, &w.owner, &["review", "show", &id]).await;
+    for want in [
+        "source    drill",
+        "sandbox   python:3.12-slim@sha256:0000 on docker 29.1",
+        "user 1000:1000, capabilities dropped: ALL, network: none",
+        "versions  python 3.12.8",
+        "`python main.py` exited 1 before the fix, 0 after it, replayed in a fresh sandbox",
+    ] {
+        assert!(shown.contains(want), "{want} missing from\n{shown}");
+    }
+}

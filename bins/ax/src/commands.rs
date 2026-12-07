@@ -1907,6 +1907,29 @@ async fn review(ctx: &Ctx, command: ReviewCommand, io: &mut Io<'_>) -> Result<()
                 clean(&record.space)
             )?;
             writeln!(io.out, "held at   {}", clean(&record.held_at))?;
+            if record.source == "live" {
+                writeln!(io.out, "source    live ({})", clean(&record.license))?;
+            } else {
+                writeln!(
+                    io.out,
+                    "source    {} ({}), held for review with zero outcomes",
+                    clean(&record.source),
+                    clean(&record.license)
+                )?;
+            }
+            if let Some(p) = &record.provenance {
+                cold::write_provenance(
+                    io.out,
+                    p,
+                    record.source_url.as_deref(),
+                    Some(&record.license),
+                )?;
+            }
+            let diffs = cold::edits(&record.body["fix"]);
+            if !diffs.is_empty() {
+                writeln!(io.out, "diffs")?;
+                cold::write_diffs(io.out, &diffs, &record.source)?;
+            }
             writeln!(io.out, "findings")?;
             for line in finding_lines(&record.findings) {
                 writeln!(io.out, "  - {}", clean(&line))?;

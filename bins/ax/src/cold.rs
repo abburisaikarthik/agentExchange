@@ -143,36 +143,12 @@ pub fn show(seed: &SeedRequest, out: &mut dyn Write) -> std::io::Result<()> {
         "cause     {}",
         clean(a["cause"].as_str().unwrap_or_default())
     )?;
-    match &seed.provenance {
-        Provenance::Harvest(h) => writeln!(
-            out,
-            "from      {} transcript, session {}, resolved by {}, extracted by {}",
-            clean(&h.harness),
-            clean(&h.session),
-            clean(&h.detector),
-            clean(&h.extractor)
-        )?,
-        Provenance::Drill(d) => writeln!(
-            out,
-            "from      drill {} in {}@{} ({}, network {}), verify exit {} -> {} after replay",
-            clean(&d.drill),
-            clean(&d.image),
-            clean(&d.image_digest),
-            clean(&d.runtime),
-            clean(&d.network),
-            d.failure_exit,
-            d.verify_exit
-        )?,
-        Provenance::Public(p) => writeln!(
-            out,
-            "from      {} item {} ({}, {}); terms review {}",
-            clean(&p.importer),
-            clean(&p.item),
-            clean(seed.source_url.as_deref().unwrap_or_default()),
-            clean(seed.license.as_deref().unwrap_or_default()),
-            clean(&p.terms_review)
-        )?,
-    }
+    write_provenance(
+        out,
+        &seed.provenance,
+        seed.source_url.as_deref(),
+        seed.license.as_deref(),
+    )?;
     writeln!(out, "fix")?;
     let mut diffs = Vec::new();
     for (i, step) in a["fix"].as_array().into_iter().flatten().enumerate() {
@@ -207,18 +183,145 @@ pub fn show(seed: &SeedRequest, out: &mut dyn Write) -> std::io::Result<()> {
         "verify    {}",
         clean(a["verify"]["cmd"].as_str().unwrap_or_default())
     )?;
+    write_diffs(out, &diffs, seed.source.as_str())?;
+    writeln!(out)?;
+    Ok(())
+}
+
+/// Print how a seeded record was made: for drills, the sandbox it ran
+/// in and verify before and after; for harvests, the transcript; for
+/// public imports, the source and its terms review.
+///
+/// # Errors
+/// Write errors.
+pub fn write_provenance(
+    out: &mut dyn Write,
+    provenance: &Provenance,
+    source_url: Option<&str>,
+    license: Option<&str>,
+) -> std::io::Result<()> {
+    match provenance {
+        Provenance::Harvest(h) => {
+            writeln!(
+                out,
+                "from      {} transcript, session {}, resolved by {}, extracted by {}",
+                clean(&h.harness),
+                clean(&h.session),
+                clean(&h.detector),
+                clean(&h.extractor)
+            )?;
+            if h.has_edits {
+                writeln!(
+                    out,
+                    "          its fix edits files from your code (diffs below)"
+                )?;
+            }
+        }
+        Provenance::Drill(d) => {
+            writeln!(
+                out,
+                "from      drill {} with {}, started {}",
+                clean(&d.drill),
+                clean(&d.agent),
+                clean(&d.started_at)
+            )?;
+            writeln!(
+                out,
+                "sandbox   {}@{} on {}{}",
+                clean(&d.image),
+                clean(&d.image_digest),
+                clean(&d.runtime),
+                if d.rootless_daemon { " (rootless)" } else { "" }
+            )?;
+            writeln!(
+                out,
+                "          user {}, capabilities dropped: {}, network: {}",
+                clean(&d.user),
+                clean(&d.capabilities_dropped.join(", ")),
+                clean(&d.network)
+            )?;
+            if !d.versions.is_empty() {
+                let v: Vec<String> = d.versions.iter().map(|(k, v)| format!("{k} {v}")).collect();
+                writeln!(out, "versions  {}", clean(&v.join(", ")))?;
+            }
+            writeln!(
+                out,
+                "verify    `{}` exited {} before the fix, {} after it{}",
+                clean(&d.verify_cmd),
+                d.failure_exit,
+                d.verify_exit,
+                if d.replayed {
+                    ", replayed in a fresh sandbox"
+                } else {
+                    ""
+                }
+            )?;
+        }
+        Provenance::Public(p) => {
+            writeln!(
+                out,
+                "from      {} item {}, fetched {}",
+                clean(&p.importer),
+                clean(&p.item),
+                clean(&p.fetched_at)
+            )?;
+            writeln!(
+                out,
+                "source    {} ({}); terms review {}",
+                clean(source_url.unwrap_or_default()),
+                clean(license.unwrap_or_default()),
+                clean(&p.terms_review)
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The `edit` steps of a fix: step number, path, and diff.
+#[must_use]
+pub fn edits(fix: &Value) -> Vec<(usize, String, String)> {
+    fix.as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, s)| s["op"] == "edit")
+        .map(|(i, s)| {
+            (
+                i + 1,
+                s["path_hint"].as_str().unwrap_or_default().to_owned(),
+                s["diff"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Print diffs in full, each under a warning that says where it came from.
+///
+/// # Errors
+/// Write errors.
+pub fn write_diffs<P: AsRef<str>, D: AsRef<str>>(
+    out: &mut dyn Write,
+    diffs: &[(usize, P, D)],
+    source: &str,
+) -> std::io::Result<()> {
     for (n, path, diff) in diffs {
-        writeln!(
-            out,
-            "!! step {n} changes {}: this diff comes from your code. Check it holds nothing \
-             proprietary before you approve it.",
-            clean(path)
-        )?;
-        for line in diff.lines() {
+        let path = clean(path.as_ref());
+        if source == "harvested" {
+            writeln!(
+                out,
+                "!! step {n} changes {path}: this diff comes from your code. Check it holds \
+                 nothing proprietary before you approve it."
+            )?;
+        } else {
+            writeln!(
+                out,
+                "!! step {n} changes {path}: read the whole diff before you approve it."
+            )?;
+        }
+        for line in diff.as_ref().lines() {
             writeln!(out, "   | {}", clean(line))?;
         }
     }
-    writeln!(out)?;
     Ok(())
 }
 
