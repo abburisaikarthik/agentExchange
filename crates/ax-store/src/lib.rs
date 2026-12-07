@@ -17,6 +17,7 @@ pub mod records;
 pub mod search;
 pub mod seeds;
 pub mod signals;
+pub mod stats;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod webhooks;

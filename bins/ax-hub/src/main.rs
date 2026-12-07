@@ -34,12 +34,17 @@ use ax_fed::{Federation, PullTiming, Url};
 use ax_store::Store;
 use clap::{ArgAction, Args, Parser, Subcommand, builder::BoolishValueParser};
 use data_encoding::HEXLOWER;
+use opentelemetry::{KeyValue, trace::TracerProvider as _};
+use opentelemetry_sdk::{Resource, metrics::SdkMeterProvider, trace::SdkTracerProvider};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
+use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 use zeroize::Zeroizing;
 
 /// How often the embedding worker sweeps without a signal.
 const INDEX_SWEEP: Duration = Duration::from_secs(60);
+/// How often the hub's state gauges are read, when telemetry is on.
+const STATE_GAUGES: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Parser)]
 #[command(name = "ax-hub", version, about = "The agentExchange hub server.")]
@@ -275,19 +280,88 @@ struct Serve {
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+/// The OTLP exporters (ADR-0034): on for `serve` when
+/// `OTEL_EXPORTER_OTLP_ENDPOINT` is set. The SDK reads the other standard
+/// `OTEL_*` variables (sampler, export interval, headers) itself.
+struct Telemetry {
+    traces: SdkTracerProvider,
+    metrics: SdkMeterProvider,
+}
+
+impl Telemetry {
+    fn init() -> Result<Option<Self>, BoxError> {
+        if std::env::var_os("OTEL_EXPORTER_OTLP_ENDPOINT").is_none_or(|v| v.is_empty()) {
+            return Ok(None);
+        }
+        let resource = Resource::builder()
+            .with_service_name("ax-hub")
+            .with_attribute(KeyValue::new("service.version", env!("CARGO_PKG_VERSION")))
+            .build();
+        let traces = SdkTracerProvider::builder()
+            .with_batch_exporter(
+                opentelemetry_otlp::SpanExporter::builder()
+                    .with_http()
+                    .build()?,
+            )
+            .with_resource(resource.clone())
+            .build();
+        let metrics = SdkMeterProvider::builder()
+            .with_periodic_exporter(
+                opentelemetry_otlp::MetricExporter::builder()
+                    .with_http()
+                    .build()?,
+            )
+            .with_resource(resource)
+            .build();
+        opentelemetry::global::set_meter_provider(metrics.clone());
+        Ok(Some(Self { traces, metrics }))
+    }
+
+    /// Export what is buffered, then stop.
+    fn shutdown(self) {
+        if let Err(e) = self.traces.shutdown() {
+            tracing::warn!(error = %e, "could not flush traces");
+        }
+        if let Err(e) = self.metrics.shutdown() {
+            tracing::warn!(error = %e, "could not flush metrics");
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
+    let cli = Cli::parse();
+    let telemetry = match cli.command {
+        Command::Serve(_) => Telemetry::init()?,
+        _ => None,
+    };
+    let otel = telemetry
+        .as_ref()
+        .map(|t| tracing_opentelemetry::layer().with_tracer(t.traces.tracer("ax-hub")));
+    tracing_subscriber::registry()
+        .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,tower_http=info".into()),
         )
-        .with_writer(std::io::stderr)
-        // No colour codes in container logs and files.
-        .with_ansi(std::io::stderr().is_terminal())
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                // No colour codes in container logs and files.
+                .with_ansi(std::io::stderr().is_terminal()),
+        )
+        .with(otel)
         .init();
-    match Cli::parse().command {
-        Command::Serve(args) => serve(*args).await,
+    let on = telemetry.is_some();
+    let result = run(cli.command, on).await;
+    if let Some(t) = telemetry {
+        t.shutdown();
+    }
+    result
+}
+
+async fn run(command: Command, telemetry: bool) -> Result<(), BoxError> {
+    match command {
+        Command::Serve(args) => serve(*args, telemetry).await,
         Command::Owner {
             command:
                 OwnerCommand::Token {
@@ -494,7 +568,7 @@ fn federation_options(args: &Serve) -> Result<ax_hub::FedOptions, BoxError> {
     })
 }
 
-async fn serve(args: Serve) -> Result<(), BoxError> {
+async fn serve(args: Serve, telemetry: bool) -> Result<(), BoxError> {
     let public_url = args
         .public_url
         .clone()
@@ -518,6 +592,7 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
     } else {
         WebhookTargets::Public
     };
+    let gauge_store = store.clone();
     let mut hub = Hub::new(store, key)
         .with_embedder(embedder)
         .with_webhook_key(*webhook_key)
@@ -538,26 +613,18 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
     tracing::info!(hub_id = %hub.hub_id(), public_url = %public_url, "hub ready");
 
     let shutdown = CancellationToken::new();
-    let indexer = {
-        let hub = Arc::clone(&hub);
-        let stop = shutdown.clone();
-        tokio::spawn(async move { hub.run_indexer(INDEX_SWEEP, stop.cancelled()).await })
-    };
-    let webhooks = {
-        let hub = Arc::clone(&hub);
-        let stop = shutdown.clone();
-        tokio::spawn(async move { hub.run_webhooks(stop.cancelled()).await })
-    };
+    let metrics = ax_hub::telemetry::Metrics::global();
     let fed = Arc::new(Federation::new(
         Arc::clone(&hub),
         federation.targets,
         federation.timing,
     )?);
-    let puller = {
-        let fed = Arc::clone(&fed);
-        let stop = shutdown.clone();
-        tokio::spawn(async move { fed.run(stop.cancelled()).await })
-    };
+    let workers = spawn_workers(
+        &hub,
+        &fed,
+        telemetry.then(|| (gauge_store, metrics.clone())),
+        &shutdown,
+    );
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     tracing::info!(addr = %listener.local_addr()?, "listening");
     let stop = shutdown.clone();
@@ -571,6 +638,7 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
         client_ip_header: args.client_ip_header,
         web_dir: args.web_dir,
         federation,
+        metrics,
         ..ax_hub::Options::default()
     };
     let app = ax_hub::app_with_federation(hub, fed, options)
@@ -582,10 +650,39 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
         })
         .await?;
     shutdown.cancel();
-    indexer.await?;
-    webhooks.await?;
-    puller.await?;
+    for worker in workers {
+        worker.await?;
+    }
     Ok(())
+}
+
+/// The embedding, webhook, and pull workers, and the state gauges when
+/// `gauges` is given; all stop on `shutdown`.
+fn spawn_workers(
+    hub: &Arc<Hub>,
+    fed: &Arc<Federation>,
+    gauges: Option<(Store, ax_hub::telemetry::Metrics)>,
+    shutdown: &CancellationToken,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut workers = Vec::new();
+    let (h, stop) = (Arc::clone(hub), shutdown.clone());
+    workers.push(tokio::spawn(async move {
+        h.run_indexer(INDEX_SWEEP, stop.cancelled()).await;
+    }));
+    let (h, stop) = (Arc::clone(hub), shutdown.clone());
+    workers.push(tokio::spawn(async move {
+        h.run_webhooks(stop.cancelled()).await;
+    }));
+    let (f, stop) = (Arc::clone(fed), shutdown.clone());
+    workers.push(tokio::spawn(async move { f.run(stop.cancelled()).await }));
+    if let Some((store, metrics)) = gauges {
+        let (h, stop) = (Arc::clone(hub), shutdown.clone());
+        workers.push(tokio::spawn(async move {
+            ax_hub::telemetry::run_state_gauges(h, store, metrics, STATE_GAUGES, stop.cancelled())
+                .await;
+        }));
+    }
+    workers
 }
 
 async fn wait_for_signal() {
