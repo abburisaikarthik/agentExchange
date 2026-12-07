@@ -867,6 +867,10 @@ async fn question_listings() {
 async fn audit_chain_is_contiguous_under_concurrency() {
     let Some(f) = fixture().await else { return };
     let store = f.db.store().clone();
+    {
+        let mut conn = store.acquire().await.unwrap();
+        assert_eq!(audit::head(&mut conn).await.unwrap(), None);
+    }
     let mut tasks = Vec::new();
     for i in 0..8 {
         let store = store.clone();
@@ -916,6 +920,8 @@ async fn audit_chain_is_contiguous_under_concurrency() {
     let last = audit::list(&mut conn, 39, 10).await.unwrap();
     assert_eq!(last.len(), 1);
     assert_eq!(last[0].entry_hash, head);
+    // The stored head is the verified one.
+    assert_eq!(audit::head(&mut conn).await.unwrap(), Some((40, head)));
 }
 
 #[tokio::test]

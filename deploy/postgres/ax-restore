@@ -1,0 +1,70 @@
+#!/bin/bash
+# Restore a pgBackRest backup into the data directory (ADR-0033). Run as
+# the postgres user, with Postgres stopped and the config written
+# (ax-pgbackrest-config).
+#
+# Usage: ax-restore [--target latest|backup] [--set LABEL] [--delta] [--drill]
+#   --target latest  (default) replay every archived WAL segment after the
+#                    backup: the newest state the repository holds
+#   --target backup  stop where the backup ended (a consistent point)
+#   --set LABEL      restore this backup set (default: the newest)
+#   --delta          reuse an existing data directory, rewriting only
+#                    files that differ (a real restore over a damaged
+#                    database); without it the directory must be empty
+#   --drill          never archive from the restored copy, so a drill
+#                    can't write into the production repository
+set -euo pipefail
+
+usage() {
+	sed -n '5,16p' "$0" | sed 's/^# \{0,1\}//' >&2
+	exit 2
+}
+
+target=latest
+set_label=
+delta=
+drill=
+while [ $# -gt 0 ]; do
+	case $1 in
+	--target)
+		target=${2:-}
+		shift 2 || usage
+		;;
+	--set)
+		set_label=${2:-}
+		shift 2 || usage
+		;;
+	--delta)
+		delta=1
+		shift
+		;;
+	--drill)
+		drill=1
+		shift
+		;;
+	*) usage ;;
+	esac
+done
+
+args=(--stanza="${AX_BACKUP_STANZA:-ax}")
+if [ -n "$set_label" ]; then
+	[[ $set_label =~ ^[0-9]{8}-[0-9]{6}F(_[0-9]{8}-[0-9]{6}[DI])?$ ]] || {
+		echo "ax-restore: '$set_label' is not a backup label" >&2
+		exit 2
+	}
+	args+=(--set="$set_label")
+fi
+case $target in
+latest) ;;
+backup) args+=(--type=immediate --target-action=promote) ;;
+*) usage ;;
+esac
+if [ -n "$delta" ]; then
+	args+=(--delta)
+fi
+if [ -n "$drill" ]; then
+	args+=(--archive-mode=off)
+fi
+
+echo "ax-restore: restoring (target: $target${set_label:+, set: $set_label})" >&2
+exec pgbackrest "${args[@]}" restore

@@ -26,7 +26,7 @@ rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["net", "signal"] }
+tokio = { workspace = true, features = ["io-util", "net", "signal"] }
 tokio-util.workspace = true
 tower.workspace = true
 tower-http.workspace = true

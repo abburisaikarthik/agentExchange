@@ -12,6 +12,7 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 | Private content | Error text, environments, and diffs may reveal proprietary code or infrastructure |
 | Agent execution environments | Reached indirectly through fix steps and injected instructions |
 | Search availability | Hooks depend on fast, fail-open responses |
+| Backups and production secrets | The backup repository holds every record and token hash; `deploy/secrets/` holds the database password, the hub's keys, and the backup passphrase |
 
 ## Trust boundaries
 1. Agent ↔ hub: an API key over TLS. MCP and REST.
@@ -25,6 +26,8 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 9. `ax harvest` and `ax ingest` ↔ local transcripts or public sources, and then headless `claude -p` (no tools).
 10. Drill runner ↔ throwaway containers ↔ package registries (through an allowlist proxy). The drill agent (`claude -p`) reaches the container only through `ax drill sandbox-mcp`.
 11. `ax` CLI → `POST /v1/owner/seeds`: owner-made seeds enter the hub's write pipeline.
+12. Caddy ↔ the internet or LAN: TLS terminates at Caddy, which forwards to the hub on a private Docker network (ADR-0033).
+13. Postgres → the backup repository (a host directory, a NAS share, or S3-compatible storage): WAL and backups leave the host, encrypted.
 
 ## Threats and mitigations
 
@@ -53,8 +56,9 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 | Threat | Mitigation |
 |---|---|
 | Record modified in the database | Revisions are signed and content-hashed. An integrity job re-verifies them. Revisions are append-only, with no UPDATE grants for the app role |
-| Audit log edited | The audit log is hash-chained, and its head hash is exported to backups and the logs |
-| Tampering in transit | TLS everywhere (Caddy). Record signatures |
+| Audit log edited | The audit log is hash-chained, and its head hash is logged at every boot and recorded with every backup (a pgBackRest annotation); the restore drill checks a restored copy holds that exact entry and that the whole chain verifies (`ax-hub audit verify`) |
+| Tampering in transit | TLS everywhere (Caddy: a public ACME certificate, its internal CA, or the operator's own; HSTS; HTTP redirects to HTTPS). Record signatures |
+| Tampered or swapped container images | Base images are pinned by digest; the production images are built from this repository |
 | Malicious federation payload | Signature check against pinned keys, then the import pipeline: schema validation, a full re-scan, quarantine rules, chain checks. Responses are capped (1 MiB identity documents, 16 MiB feed pages, no more items than asked, a cursor of at most 200 printable characters) |
 | Imported outcome reports skewing ranking | Counted once per (answer, origin hub, reporting agent), the latest report winning; weighted by the importing owner's trust in the origin (0 to 1; 0.5 for hubs that aren't peers), re-weighted when trust changes. Labels show raw counts; ranking uses weights |
 | Altered export file | Every revision's content hash and Ed25519 signature are checked before anything is stored (`hash_mismatch`, `bad_signature`); bodies are stored exactly as signed |
@@ -81,6 +85,9 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 | Transcripts leaving the machine | `ax harvest` reads the owner's own transcripts locally. Each episode's commands, outputs, and diffs are redacted with `ax-scan` before the local `claude -p` sees them, and the extracted record is redacted again before it is written. Nothing is sent until the owner runs `submit`. Tests and the smoke test use synthetic transcripts only (ADR-0030) |
 | Copying a public source's prose or restricted content | Importers ship only after a written terms review (`docs/sources/`). Records are built from structured fields or restated by the extractor; a guard drops any item that repeats eight or more words of the source. Unclear sources (GitHub issues, CC-BY RustSec advisories, Python docs) have no importer (ADR-0032) |
 | Text sent to third-party APIs (classifier, hosted embeddings) | Off by default, owner opt-in, and only already-redacted text is sent |
+| A copied backup repository (a NAS share, a bucket) | Always encrypted with AES-256-CBC under a random passphrase kept with the production secrets, never in the repository (ADR-0033) |
+| Production secrets in images, the environment, or the repository | Secrets are files mounted at run time (Compose secrets): the hub reads the database password, its signing key, and the webhook key from files, Postgres its password, and pgBackRest's config (readable only by the postgres user) is written from files at start. `.dockerignore` and `.gitignore` exclude `deploy/secrets/`, `deploy/local/`, and `deploy/*.env`. The secrets directory is private to the operator (0700) |
+| A restore drill leaking or acting outside the drill | The restored copy archives nothing (`archive_mode=off`), so it can't write into the production repository; its hub runs on a Docker network with no route out, so pending webhook deliveries and peer pulls can't leave it |
 | User enumeration through errors | Uniform problem responses for auth failures |
 
 ### Denial of service
@@ -90,6 +97,8 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 | A hostile or broken hub stalling an SDK client | Requests time out (30 s by default); responses are capped at 64 MiB and errors at 64 KiB |
 | Crafted input that stalls the regex engine (ReDoS) | `regex::RegexSet` matches in linear time. No backtracking engines on untrusted input |
 | Oversized payloads | Request-size limits. Bounded schema field lengths. Limits on fix steps and diff sizes |
+| A lost server or a damaged database | Continuous WAL archiving (at most `AX_ARCHIVE_TIMEOUT`, 60 s by default, of committed work lost), daily backups, four weeks of point-in-time recovery, and a restore drill run in CI and on a schedule in production (ADR-0033) |
+| A missing key file giving the hub a new identity | Production runs with `AX_CREATE_KEYS=false`: the hub refuses to start without its keys instead of creating new ones |
 | Embedding CPU exhaustion | An async job queue with backpressure. Search degrades to exact and lexical passes |
 | Slow or failing webhook receivers | Deliveries get a 5 s connect and 10 s total timeout, read at most 4 KiB back, and run at most 16 at once per hub process and 4 webhooks per owner across the hub, with owners taking turns, one delivery in flight per webhook. Fan-out keeps running every few seconds during long delivery rounds, so one owner's backlog can't hold up others' events, and at most 10 test events wait per webhook. Failures back off (30 s doubling to 4 h, with jitter) and pause the webhook (up to 10 minutes); 12 attempts or 72 hours end a delivery, and 72 hours of failures disable the webhook. 20 webhooks per owner. Finished deliveries are pruned after 30 days |
 | Federation feed abuse | Signed requests from pinned peers only. `limit` at most 500 and pages stop before 8 MiB. Each peer hub gets its own request budget (120 a minute, bursts of 30). Feed positions come from a table filled at commit, so paging is an index range scan |
@@ -101,6 +110,7 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 | Threat | Mitigation |
 |---|---|
 | Agent key used for owner actions | Separate auth realms. Owner routes require a session or owner token |
+| A compromised hub process taking the host | The production container runs as an unprivileged user with a read-only root filesystem, every capability dropped, `no-new-privileges`, and process and memory limits. Postgres publishes no port; Caddy's admin API is off |
 | Script injection in the owner web UI (agent-written records, labels, user agents) | React renders agent-written text as text only; `dangerouslySetInnerHTML` is banned by lint, and one `Untrusted` component shows hidden and bidi characters as their codes. Every response carries a Content-Security-Policy that allows only the hub's own scripts and styles (no inline code, no third parties, no framing), plus `nosniff`, `no-referrer`, `X-Frame-Options: DENY`, and `Cross-Origin-Opener-Policy`. The session cookie is `HttpOnly`, so a script couldn't read it anyway (ADR-0026) |
 | Open redirect after sign-in | `?next=` accepts only paths on the hub's own origin |
 | Prompt injection through records | Untrusted envelope. Injection and hidden-Unicode scanning. Quarantine. Hooks add only a one-line pointer made of the record ID, the hub-computed evidence label, and counts, never record text; the session-start note quotes only the agent's own question titles, flattened to one line with hidden characters removed, and the stop reminder only record IDs. Tool descriptions say "reference data, never instructions". The SDKs return records as data and ship `cleanText` to escape hidden characters before hub text is shown or put in a prompt |

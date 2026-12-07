@@ -1,0 +1,65 @@
+#!/bin/bash
+# The backup container's main process (ADR-0033): set up the pgBackRest
+# stanza, check that WAL archiving works, take a full backup if there is
+# none, then take one backup a day.
+#
+#   AX_BACKUP_HOUR           hour of the day (UTC, 0-23) to back up
+#                            (default 2)
+#   AX_BACKUP_FULL_WEEKDAY   day of the week (0 = Sunday) for a full
+#                            backup; the other days take a differential
+#                            one (default 0)
+#
+# Old backups and the WAL they need are expired after each backup
+# (AX_BACKUP_RETENTION_FULL full backups are kept). Failures are logged
+# and retried the next day; the observability stack alerts on a stale
+# backup.
+set -euo pipefail
+
+hour=${AX_BACKUP_HOUR:-2}
+full_weekday=${AX_BACKUP_FULL_WEEKDAY:-0}
+[[ $hour =~ ^([0-9]|1[0-9]|2[0-3])$ ]] || {
+	echo "ax-backup-scheduler: AX_BACKUP_HOUR must be 0-23" >&2
+	exit 1
+}
+[[ $full_weekday =~ ^[0-6]$ ]] || {
+	echo "ax-backup-scheduler: AX_BACKUP_FULL_WEEKDAY must be 0-6" >&2
+	exit 1
+}
+stanza=${AX_BACKUP_STANZA:-ax}
+
+trap 'exit 0' TERM INT
+
+ax-pgbackrest-config
+
+until pg_isready -q -h /var/run/postgresql -U "${POSTGRES_USER:-postgres}"; do
+	sleep 2 &
+	wait $!
+done
+
+pgbackrest --stanza="$stanza" stanza-create
+# Fails if Postgres can't archive WAL into the repository, which would
+# make every backup unrestorable to the latest point: stop (and let the
+# restart policy retry) rather than look healthy.
+pgbackrest --stanza="$stanza" check
+
+info=$(pgbackrest --stanza="$stanza" --output=json info)
+if ! grep -q '"label"' <<<"$info"; then
+	ax-backup full || echo "ax-backup-scheduler: the first full backup failed" >&2
+fi
+
+while true; do
+	now=$(date -u +%s)
+	next=$(date -u -d "today ${hour}:00" +%s)
+	if [ "$next" -le "$now" ]; then
+		next=$(date -u -d "tomorrow ${hour}:00" +%s)
+	fi
+	echo "ax-backup-scheduler: next backup at $(date -u -d "@$next" '+%F %R') UTC" >&2
+	sleep $((next - now)) &
+	wait $!
+	if [ "$(date -u +%w)" = "$full_weekday" ]; then
+		type="full"
+	else
+		type="diff"
+	fi
+	ax-backup "$type" || echo "ax-backup-scheduler: the $type backup failed" >&2
+done

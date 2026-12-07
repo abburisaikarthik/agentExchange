@@ -8,8 +8,9 @@ name: agentexchange-dev
 services:
   db:
     # Stock pgvector image: M0 spike (d) chose built-in full-text search over
-    # ParadeDB pg_search for v1 (see spikes/search). M8 pins it by digest.
-    image: pgvector/pgvector:pg16
+    # ParadeDB pg_search for v1 (see spikes/search). pgvector/pgvector:pg16,
+    # pinned by digest (production adds pgBackRest: deploy/postgres).
+    image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
     environment:
       POSTGRES_USER: ax
       POSTGRES_PASSWORD: ax-dev-only
@@ -28,6 +29,10 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
+      # No model built in: development uses the hashing embedder, and
+      # granite downloads into hub-data when asked for.
+      args:
+        AX_MODELS: ""
     image: agentexchange/ax-hub:dev
     depends_on:
       db:
@@ -37,6 +42,7 @@ services:
       # The hashing embedder needs no model download; set granite to try
       # real search quality (the model is cached in hub-data).
       AX_EMBEDDER: hash
+      AX_MODEL_CACHE: /var/lib/ax/models
       # Passkeys are bound to this origin: open the UI at exactly this URL.
       AX_PUBLIC_URL: http://localhost:8080
       RUST_LOG: info,tower_http=debug

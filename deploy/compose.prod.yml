@@ -1,0 +1,243 @@
+# Production stack on one Linux host (ADR-0033; docs/runbooks/production.md):
+# Caddy (TLS) -> the hub -> Postgres, with continuous WAL archiving and
+# daily backups by pgBackRest.
+#
+#   cp deploy/prod.env.example deploy/prod.env      # then edit it
+#   deploy/scripts/init-secrets.sh                  # once
+#   docker compose --env-file deploy/prod.env -f deploy/compose.prod.yml up -d --wait
+#
+# Images come from the registry (AX_VERSION, a release tag) or are built
+# here with `docker compose ... build`. Secrets are files in
+# deploy/secrets/, mounted into the containers; none are in the images or
+# the environment.
+name: ${AX_PROJECT:-agentexchange}
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "5"
+
+# The database settings every pgBackRest user shares.
+x-backup-env: &backup-env
+  POSTGRES_USER: ax
+  POSTGRES_DB: agentexchange
+  AX_BACKUP_REPO: ${AX_BACKUP_REPO:-posix}
+  AX_BACKUP_REPO_PATH: ${AX_BACKUP_REPO_PATH:-}
+  AX_BACKUP_RETENTION_FULL: ${AX_BACKUP_RETENTION_FULL:-4}
+  AX_BACKUP_S3_ENDPOINT: ${AX_BACKUP_S3_ENDPOINT:-}
+  AX_BACKUP_S3_PORT: ${AX_BACKUP_S3_PORT:-443}
+  AX_BACKUP_S3_BUCKET: ${AX_BACKUP_S3_BUCKET:-}
+  AX_BACKUP_S3_REGION: ${AX_BACKUP_S3_REGION:-us-east-1}
+  AX_BACKUP_S3_URI_STYLE: ${AX_BACKUP_S3_URI_STYLE:-host}
+  AX_BACKUP_S3_VERIFY_TLS: ${AX_BACKUP_S3_VERIFY_TLS:-y}
+
+x-backup-secrets: &backup-secrets
+  - backup_cipher_pass
+  - backup_s3_key
+  - backup_s3_secret
+
+# The hub's settings, shared with the restore drill's hub.
+x-hub: &hub
+  image: ${AX_HUB_IMAGE:-ghcr.io/abburisaikarthik/agentexchange-hub}:${AX_VERSION:?set AX_VERSION in prod.env}
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 512
+  init: true
+  logging: *logging
+  secrets: [db_password, hub_key, webhook_key]
+
+services:
+  db:
+    build:
+      context: ./postgres
+    image: ${AX_DB_IMAGE:-ghcr.io/abburisaikarthik/agentexchange-db}:${AX_VERSION:?set AX_VERSION in prod.env}
+    restart: unless-stopped
+    environment:
+      <<: *backup-env
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      AX_ARCHIVE: "on"
+      AX_ARCHIVE_TIMEOUT: ${AX_ARCHIVE_TIMEOUT:-60}
+    secrets: [db_password, backup_cipher_pass, backup_s3_key, backup_s3_secret]
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - db-socket:/var/run/postgresql
+      - ${AX_BACKUP_DIR:-backup-repo}:/var/lib/pgbackrest
+    networks: [backend]
+    shm_size: 256m
+    stop_grace_period: 2m
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -q -h /var/run/postgresql -U ax -d agentexchange"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+
+  # Daily backups (AX_BACKUP_HOUR, UTC) and the stanza; runs `ax-backup` on
+  # demand: docker compose ... exec backup ax-backup full
+  backup:
+    image: ${AX_DB_IMAGE:-ghcr.io/abburisaikarthik/agentexchange-db}:${AX_VERSION:?set AX_VERSION in prod.env}
+    restart: unless-stopped
+    user: postgres
+    entrypoint: ["ax-backup-scheduler"]
+    environment:
+      <<: *backup-env
+      AX_BACKUP_HOUR: ${AX_BACKUP_HOUR:-2}
+      AX_BACKUP_FULL_WEEKDAY: ${AX_BACKUP_FULL_WEEKDAY:-0}
+    secrets: *backup-secrets
+    volumes:
+      - db-data:/var/lib/postgresql/data:ro
+      - db-socket:/var/run/postgresql
+      - ${AX_BACKUP_DIR:-backup-repo}:/var/lib/pgbackrest
+    networks: [backend]
+    depends_on:
+      db:
+        condition: service_healthy
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+
+  hub:
+    <<: *hub
+    restart: unless-stopped
+    environment:
+      AX_DATABASE_URL: postgres://ax@db:5432/agentexchange
+      AX_DATABASE_PASSWORD_FILE: /run/secrets/db_password
+      AX_KEY_FILE: /run/secrets/hub_key
+      AX_WEBHOOK_KEY_FILE: /run/secrets/webhook_key
+      AX_CREATE_KEYS: "false"
+      AX_PUBLIC_URL: ${AX_PUBLIC_URL:?set AX_PUBLIC_URL in prod.env}
+      AX_ALLOWED_HOSTS: ${AX_HOSTNAME:?set AX_HOSTNAME in prod.env}
+      # Caddy sets it; the hub reads its rightmost value.
+      AX_CLIENT_IP_HEADER: X-Forwarded-For
+      AX_EMBEDDER: ${AX_EMBEDDER:-granite}
+      AX_RATE_PER_MINUTE: ${AX_RATE_PER_MINUTE:-600}
+      AX_RATE_BURST: ${AX_RATE_BURST:-60}
+      RUST_LOG: ${AX_LOG:-info}
+    networks: [backend, frontend]
+    depends_on:
+      db:
+        condition: service_healthy
+    mem_limit: ${AX_HUB_MEMORY:-2g}
+
+  caddy:
+    # caddy:2.11
+    image: caddy:2.11@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
+    restart: unless-stopped
+    environment:
+      AX_HOSTNAME: ${AX_HOSTNAME:?set AX_HOSTNAME in prod.env}
+      AX_HTTPS_PORT: ${AX_HTTPS_PORT:-443}
+      AX_HTTP_PORT: ${AX_HTTP_PORT:-80}
+      AX_TLS_MODE: ${AX_TLS_MODE:-internal}
+      AX_ACME_EMAIL: ${AX_ACME_EMAIL:-}
+    ports:
+      - "${AX_LISTEN:-0.0.0.0}:${AX_HTTPS_PORT:-443}:${AX_HTTPS_PORT:-443}"
+      - "${AX_LISTEN:-0.0.0.0}:${AX_HTTPS_PORT:-443}:${AX_HTTPS_PORT:-443}/udp"
+      - "${AX_LISTEN:-0.0.0.0}:${AX_HTTP_PORT:-80}:${AX_HTTP_PORT:-80}"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/tls:/etc/caddy/tls:ro
+      - ${AX_TLS_DIR:-${AX_SECRETS_DIR:-./secrets}/tls}:/etc/caddy/certs:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks: [frontend]
+    depends_on:
+      hub:
+        condition: service_healthy
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "--no-check-certificate", "https://127.0.0.1:${AX_HTTPS_PORT:-443}/healthz", "--header", "Host: ${AX_HOSTNAME}"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # The restore drill (deploy/scripts/restore-drill.sh): a throwaway
+  # database restored from the repository, and a hub on it that can reach
+  # nothing else (no webhooks or peer pulls leave the drill).
+  drill-db:
+    profiles: [drill]
+    image: ${AX_DB_IMAGE:-ghcr.io/abburisaikarthik/agentexchange-db}:${AX_VERSION:?set AX_VERSION in prod.env}
+    environment:
+      <<: *backup-env
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      AX_ARCHIVE: "off"
+      AX_RESTORE: ${AX_DRILL_TARGET:-latest}
+      AX_RESTORE_SET: ${AX_DRILL_SET:-}
+    secrets: [db_password, backup_cipher_pass, backup_s3_key, backup_s3_secret]
+    volumes:
+      - drill-data:/var/lib/postgresql/data
+      - ${AX_BACKUP_DIR:-backup-repo}:/var/lib/pgbackrest:ro
+    # drill-egress only for an s3 repository; the hub never joins it.
+    networks: [drill, drill-egress]
+    shm_size: 256m
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+    healthcheck:
+      # Ready once recovery has finished and the database accepts writes.
+      test: ["CMD-SHELL", "psql -h /var/run/postgresql -U ax -d agentexchange -XAtqc 'SELECT NOT pg_is_in_recovery()' | grep -qx t"]
+      interval: 5s
+      timeout: 5s
+      retries: 720
+      start_period: 30s
+
+  drill-hub:
+    <<: *hub
+    profiles: [drill]
+    environment:
+      AX_DATABASE_URL: postgres://ax@drill-db:5432/agentexchange
+      AX_DATABASE_PASSWORD_FILE: /run/secrets/db_password
+      AX_KEY_FILE: /run/secrets/hub_key
+      AX_WEBHOOK_KEY_FILE: /run/secrets/webhook_key
+      AX_CREATE_KEYS: "false"
+      AX_PUBLIC_URL: ${AX_PUBLIC_URL:?set AX_PUBLIC_URL in prod.env}
+      AX_ALLOWED_HOSTS: drill-hub
+      AX_EMBEDDER: ${AX_EMBEDDER:-granite}
+      RUST_LOG: ${AX_LOG:-info}
+    networks: [drill]
+    depends_on:
+      drill-db:
+        condition: service_healthy
+    mem_limit: ${AX_HUB_MEMORY:-2g}
+
+networks:
+  # The database and backups. Not `internal`: an s3 repository needs a
+  # route out (Postgres archives WAL to it). Nothing here publishes a port.
+  backend:
+  # Caddy and the hub; the hub's webhooks and peer pulls go out through it.
+  frontend:
+  # The restore drill: no route out.
+  drill:
+    internal: true
+  drill-egress:
+
+volumes:
+  db-data:
+  db-socket:
+  backup-repo:
+  caddy-data:
+  caddy-config:
+  drill-data:
+
+# Files in AX_SECRETS_DIR (default deploy/secrets), created by
+# deploy/scripts/init-secrets.sh.
+secrets:
+  db_password:
+    file: ${AX_SECRETS_DIR:-./secrets}/db_password
+  hub_key:
+    file: ${AX_SECRETS_DIR:-./secrets}/hub_key
+  webhook_key:
+    file: ${AX_SECRETS_DIR:-./secrets}/webhook_key
+  backup_cipher_pass:
+    file: ${AX_SECRETS_DIR:-./secrets}/backup_cipher_pass
+  backup_s3_key:
+    file: ${AX_SECRETS_DIR:-./secrets}/backup_s3_key
+  backup_s3_secret:
+    file: ${AX_SECRETS_DIR:-./secrets}/backup_s3_secret

@@ -94,7 +94,20 @@ impl Store {
     /// # Errors
     /// The URL is invalid or the database is unreachable.
     pub async fn connect(url: &str) -> Result<Self> {
-        let opts: PgConnectOptions = url.parse()?;
+        Self::connect_with_password(url, None).await
+    }
+
+    /// Connect to `url`, with `password` (when given) in place of any
+    /// password in the URL, so the password can come from a secret file
+    /// rather than the URL in the environment.
+    ///
+    /// # Errors
+    /// The URL is invalid or the database is unreachable.
+    pub async fn connect_with_password(url: &str, password: Option<&str>) -> Result<Self> {
+        let mut opts: PgConnectOptions = url.parse()?;
+        if let Some(password) = password {
+            opts = opts.password(password);
+        }
         let pool = PgPoolOptions::new()
             .max_connections(16)
             .connect_with(opts)

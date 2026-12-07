@@ -29,6 +29,12 @@ sdks/python/python/agentexchange/*.so
 *.key
 deploy/opentofu/*.tfstate*
 deploy/opentofu/.terraform/
+# Production settings and secrets (deploy/scripts/init-secrets.sh), and
+# anything specific to one deployment
+deploy/secrets/
+deploy/local/
+deploy/*.env
+!deploy/*.env.example
 
 # Editors / OS
 .idea/

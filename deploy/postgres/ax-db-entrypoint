@@ -1,0 +1,55 @@
+#!/bin/bash
+# The database container's entrypoint (ADR-0033): write the pgBackRest
+# config, optionally restore a backup into an empty data directory, then
+# run the stock Postgres entrypoint with WAL archiving on or off.
+#
+#   AX_ARCHIVE         on (default): every WAL segment goes to the backup
+#                      repository; off: nothing is archived (restore drills,
+#                      so a restored copy never writes into the repository)
+#   AX_ARCHIVE_TIMEOUT seconds before a partly filled WAL segment is
+#                      archived anyway (default 60): at most this much
+#                      committed work is lost with the server
+#   AX_RESTORE         latest or backup: when the data directory is empty,
+#                      restore into it first (see ax-restore); unset for a
+#                      normal start
+#   AX_RESTORE_SET     the backup set to restore (default: the newest)
+set -euo pipefail
+
+ax-pgbackrest-config
+stanza=${AX_BACKUP_STANZA:-ax}
+pgdata=${PGDATA:-/var/lib/postgresql/data}
+
+if [ -n "${AX_RESTORE:-}" ] && [ ! -s "$pgdata/PG_VERSION" ]; then
+	install -d -o postgres -g postgres -m 0700 "$pgdata"
+	restore_args=(--target "$AX_RESTORE")
+	if [ -n "${AX_RESTORE_SET:-}" ]; then
+		restore_args+=(--set "$AX_RESTORE_SET")
+	fi
+	if [ "${AX_ARCHIVE:-on}" = off ]; then
+		restore_args+=(--drill)
+	fi
+	gosu postgres ax-restore "${restore_args[@]}"
+fi
+
+if [ "${1:-}" = postgres ]; then
+	shift
+	case ${AX_ARCHIVE:-on} in
+	on)
+		set -- postgres \
+			-c wal_level=replica \
+			-c archive_mode=on \
+			-c "archive_command=pgbackrest --stanza=$stanza archive-push %p" \
+			-c "archive_timeout=${AX_ARCHIVE_TIMEOUT:-60}" \
+			"$@"
+		;;
+	off)
+		set -- postgres -c archive_mode=off "$@"
+		;;
+	*)
+		echo "ax-db-entrypoint: AX_ARCHIVE must be on or off" >&2
+		exit 1
+		;;
+	esac
+fi
+
+exec docker-entrypoint.sh "$@"
