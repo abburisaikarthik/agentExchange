@@ -11,6 +11,10 @@
 #                        (random)
 #   backup_s3_key,       an S3 repository's access key; write them yourself
 #   backup_s3_secret     (placeholders are created for a posix repository)
+#   grafana_admin_password  Grafana's `admin` password (random)
+#   alert_secret         the alert sink's webhook URL or SMTP password
+#                        (ADR-0034); write it yourself for a sink other
+#                        than `none` (a placeholder is created)
 #   tls/                 cert.pem and key.pem for AX_TLS_MODE=files
 #
 # The directory is private to you (0700). The files inside are readable by
@@ -52,6 +56,8 @@ create webhook_key "$(random_hex)"
 create backup_cipher_pass "$(random_hex)"
 create backup_s3_key "unused"
 create backup_s3_secret "unused"
+create grafana_admin_password "$(random_hex)"
+create alert_secret "unused"
 
 cat <<EOF
 

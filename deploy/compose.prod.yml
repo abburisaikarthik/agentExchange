@@ -1,6 +1,8 @@
 # Production stack on one Linux host (ADR-0033; docs/runbooks/production.md):
 # Caddy (TLS) -> the hub -> Postgres, with continuous WAL archiving and
-# daily backups by pgBackRest.
+# daily backups by pgBackRest; and monitoring (ADR-0034): the
+# OpenTelemetry Collector, Prometheus with the alert rules, Alertmanager,
+# Jaeger for traces, and Grafana with the dashboard.
 #
 #   cp deploy/prod.env.example deploy/prod.env      # then edit it
 #   deploy/scripts/init-secrets.sh                  # once
@@ -36,6 +38,14 @@ x-backup-secrets: &backup-secrets
   - backup_cipher_pass
   - backup_s3_key
   - backup_s3_secret
+
+# Hardening every monitoring container shares.
+x-locked: &locked
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  logging: *logging
 
 # The hub's settings, shared with the restore drill's hub.
 x-hub: &hub
@@ -89,11 +99,15 @@ services:
       <<: *backup-env
       AX_BACKUP_HOUR: ${AX_BACKUP_HOUR:-2}
       AX_BACKUP_FULL_WEEKDAY: ${AX_BACKUP_FULL_WEEKDAY:-0}
+      # Backup, WAL archive, and restore drill metrics (ax-metrics).
+      AX_OTLP_ENDPOINT: http://collector:4318
     secrets: *backup-secrets
     volumes:
       - db-data:/var/lib/postgresql/data:ro
       - db-socket:/var/run/postgresql
       - ${AX_BACKUP_DIR:-backup-repo}:/var/lib/pgbackrest
+      # The last backup attempt's and restore drill's results.
+      - backup-state:/var/lib/ax-metrics
     networks: [backend]
     depends_on:
       db:
@@ -119,6 +133,11 @@ services:
       AX_RATE_PER_MINUTE: ${AX_RATE_PER_MINUTE:-600}
       AX_RATE_BURST: ${AX_RATE_BURST:-60}
       RUST_LOG: ${AX_LOG:-info}
+      # Metrics and traces to the collector (ADR-0034).
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://collector:4318
+      OTEL_METRIC_EXPORT_INTERVAL: "30000"
+      OTEL_TRACES_SAMPLER: parentbased_traceidratio
+      OTEL_TRACES_SAMPLER_ARG: ${AX_TRACE_SAMPLE_RATIO:-1}
     networks: [backend, frontend]
     depends_on:
       db:
@@ -148,7 +167,10 @@ services:
       - ${AX_TLS_DIR:-${AX_SECRETS_DIR:-./secrets}/tls}:/etc/caddy/certs:ro
       - caddy-data:/data
       - caddy-config:/config
-    networks: [frontend]
+    networks:
+      frontend:
+        # So the collector's check reaches the site by its name.
+        aliases: ["${AX_HOSTNAME}"]
     depends_on:
       hub:
         condition: service_healthy
@@ -163,6 +185,125 @@ services:
       timeout: 5s
       retries: 3
       start_period: 30s
+
+  # Monitoring (ADR-0034). Only Grafana publishes a port, on the host's
+  # loopback by default (AX_GRAFANA_LISTEN).
+  collector:
+    <<: *locked
+    # otel/opentelemetry-collector-contrib:0.166.0
+    image: otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
+    environment:
+      AX_HOSTNAME: ${AX_HOSTNAME:?set AX_HOSTNAME in prod.env}
+      AX_HTTPS_PORT: ${AX_HTTPS_PORT:-443}
+    volumes:
+      - ./monitoring/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+      # The host's CPU, memory, disks, and network, read-only (the
+      # collector runs as an unprivileged user).
+      - /:/hostfs:ro
+    # backend: the hub and the backup container push to it; frontend: it
+    # checks the site through Caddy.
+    networks: [backend, frontend, monitoring]
+    mem_limit: 256m
+
+  prometheus:
+    <<: *locked
+    # prom/prometheus:v3.16.0
+    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${AX_METRICS_RETENTION:-30d}
+      - --storage.tsdb.retention.size=${AX_METRICS_RETENTION_SIZE:-5GB}
+      - --web.enable-otlp-receiver
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/rules:/etc/prometheus/rules:ro
+      - prometheus-data:/prometheus
+    networks: [monitoring]
+    mem_limit: 1g
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://localhost:9090/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  alertmanager:
+    <<: *locked
+    # prom/alertmanager:v0.35.1
+    image: prom/alertmanager:v0.35.1@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
+    entrypoint: ["/bin/sh", "/etc/alertmanager/ax-alertmanager"]
+    environment:
+      AX_ALERT_SINK: ${AX_ALERT_SINK:-none}
+      AX_ALERT_SLACK_CHANNEL: ${AX_ALERT_SLACK_CHANNEL:-}
+      AX_ALERT_EMAIL_TO: ${AX_ALERT_EMAIL_TO:-}
+      AX_ALERT_EMAIL_FROM: ${AX_ALERT_EMAIL_FROM:-}
+      AX_ALERT_SMTP_HOST: ${AX_ALERT_SMTP_HOST:-}
+      AX_ALERT_SMTP_USER: ${AX_ALERT_SMTP_USER:-}
+    secrets: [alert_secret]
+    tmpfs:
+      - /tmp:size=8m
+    volumes:
+      - ./monitoring/alertmanager/ax-alertmanager:/etc/alertmanager/ax-alertmanager:ro
+      - alertmanager-data:/alertmanager
+    # alert-egress: the sink (a webhook, Slack, Teams, or SMTP).
+    networks: [monitoring, alert-egress]
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://localhost:9093/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  jaeger:
+    <<: *locked
+    # jaegertracing/jaeger:2.23.0
+    image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
+    command: ["--config", "/etc/jaeger/config.yaml"]
+    environment:
+      AX_TRACES_MAX: ${AX_TRACES_MAX:-20000}
+    volumes:
+      - ./monitoring/jaeger.yaml:/etc/jaeger/config.yaml:ro
+    networks: [monitoring]
+    mem_limit: 512m
+
+  grafana:
+    <<: *locked
+    # grafana/grafana:13.2.7
+    image: grafana/grafana:13.2.7@sha256:9fd7619deb8923fc422f2183c3f82fc8dc2f668fd2b54b087336f597cfd92b0d
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_SERVER_ROOT_URL: ${AX_GRAFANA_URL:-http://localhost:3000}
+      # Nothing phones home or installs plugins from the internet.
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/agentexchange.json
+    secrets: [grafana_admin_password]
+    tmpfs:
+      - /tmp:size=64m
+    ports:
+      - "${AX_GRAFANA_LISTEN:-127.0.0.1}:${AX_GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    networks: [monitoring, grafana-ui]
+    depends_on: [prometheus, alertmanager, jaeger]
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://localhost:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
 
   # The restore drill (deploy/scripts/restore-drill.sh): a throwaway
   # database restored from the repository, and a hub on it that can reach
@@ -222,6 +363,13 @@ networks:
   drill:
     internal: true
   drill-egress:
+  # Monitoring: no route out, no published port.
+  monitoring:
+    internal: true
+  # Grafana's published port.
+  grafana-ui:
+  # Alertmanager's way to the alert sink.
+  alert-egress:
 
 volumes:
   db-data:
@@ -230,6 +378,10 @@ volumes:
   caddy-data:
   caddy-config:
   drill-data:
+  backup-state:
+  prometheus-data:
+  alertmanager-data:
+  grafana-data:
 
 # Files in AX_SECRETS_DIR (default deploy/secrets), created by
 # deploy/scripts/init-secrets.sh.
@@ -246,3 +398,7 @@ secrets:
     file: ${AX_SECRETS_DIR:-./secrets}/backup_s3_key
   backup_s3_secret:
     file: ${AX_SECRETS_DIR:-./secrets}/backup_s3_secret
+  grafana_admin_password:
+    file: ${AX_SECRETS_DIR:-./secrets}/grafana_admin_password
+  alert_secret:
+    file: ${AX_SECRETS_DIR:-./secrets}/alert_secret

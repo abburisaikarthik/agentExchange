@@ -1,0 +1,97 @@
+#!/bin/sh
+# Alertmanager's entrypoint (ADR-0034): write its configuration for the
+# alert sink chosen in the environment, then start it. Secrets stay in
+# their files (Alertmanager's *_file settings); none is written here.
+#
+#   AX_ALERT_SINK   none (default: alerts show in Grafana and Alertmanager
+#                   only), webhook, slack, teams, or email
+#   webhook, slack, teams: the URL is in the `alert_secret` secret
+#   slack:  AX_ALERT_SLACK_CHANNEL (optional; the webhook's own otherwise)
+#   email:  AX_ALERT_EMAIL_TO, AX_ALERT_EMAIL_FROM, AX_ALERT_SMTP_HOST
+#           (host:port), AX_ALERT_SMTP_USER (optional); the SMTP password
+#           is in `alert_secret`
+set -eu
+
+sink=${AX_ALERT_SINK:-none}
+secret=/run/secrets/alert_secret
+config=/tmp/alertmanager.yml
+
+die() {
+	echo "ax-alertmanager: $*" >&2
+	exit 1
+}
+# A YAML single-quoted scalar.
+q() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/''/g")"; }
+need_secret() {
+	[ -s "$secret" ] && [ "$(cat "$secret")" != unused ] ||
+		die "AX_ALERT_SINK=$sink needs the $1 in secrets/alert_secret"
+}
+
+case $sink in
+none) receiver='' ;;
+webhook)
+	need_secret "webhook URL"
+	receiver="  webhook_configs:
+    - url_file: $secret
+      send_resolved: true"
+	;;
+slack)
+	need_secret "Slack webhook URL"
+	receiver="  slack_configs:
+    - api_url_file: $secret
+      send_resolved: true"
+	if [ -n "${AX_ALERT_SLACK_CHANNEL:-}" ]; then
+		receiver="$receiver
+      channel: $(q "$AX_ALERT_SLACK_CHANNEL")"
+	fi
+	;;
+teams)
+	need_secret "Teams workflow webhook URL"
+	receiver="  msteamsv2_configs:
+    - webhook_url_file: $secret
+      send_resolved: true"
+	;;
+email)
+	need_secret "SMTP password"
+	[ -n "${AX_ALERT_EMAIL_TO:-}" ] && [ -n "${AX_ALERT_EMAIL_FROM:-}" ] && [ -n "${AX_ALERT_SMTP_HOST:-}" ] ||
+		die "AX_ALERT_SINK=email needs AX_ALERT_EMAIL_TO, AX_ALERT_EMAIL_FROM, and AX_ALERT_SMTP_HOST"
+	receiver="  email_configs:
+    - to: $(q "$AX_ALERT_EMAIL_TO")
+      from: $(q "$AX_ALERT_EMAIL_FROM")
+      smarthost: $(q "$AX_ALERT_SMTP_HOST")
+      auth_password_file: $secret
+      send_resolved: true"
+	if [ -n "${AX_ALERT_SMTP_USER:-}" ]; then
+		receiver="$receiver
+      auth_username: $(q "$AX_ALERT_SMTP_USER")"
+	fi
+	;;
+*) die "AX_ALERT_SINK must be none, webhook, slack, teams, or email" ;;
+esac
+
+cat >"$config" <<EOF
+# Written by ax-alertmanager at start (AX_ALERT_SINK=$sink).
+route:
+  receiver: sink
+  group_by: [alertname]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: ['severity="test"']
+      receiver: sink
+      group_wait: 0s
+      repeat_interval: 1h
+    - matchers: ['severity="info"']
+      receiver: sink
+      repeat_interval: 24h
+inhibit_rules:
+  # The hub down hides what follows from it.
+  - source_matchers: ['alertname=~"AxHubDown|AxSiteDown"']
+    target_matchers: ['alertname=~"AxHubTelemetryMissing|AxHighErrorRate|AxSearchSlow"']
+receivers:
+- name: sink
+$receiver
+EOF
+
+exec /bin/alertmanager --config.file="$config" --storage.path=/alertmanager "$@"

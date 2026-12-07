@@ -36,8 +36,15 @@ case $target in latest | backup) ;; *) die "--target must be latest or backup" ;
 project=$(setting AX_PROJECT)
 project=${project:-agentexchange}
 log() { echo "restore-drill: $*" >&2; }
+# The result, for the monitoring stack (ADR-0034); best effort.
+report() {
+	compose exec -T backup ax-metrics drill "$1" "$(($(date +%s) - started))" >/dev/null 2>&1 ||
+		log "warning: could not record the result for monitoring"
+}
+started=$(date +%s)
 fail() {
 	log "FAILED: $*"
+	report failed
 	exit 1
 }
 
@@ -53,8 +60,6 @@ psql_drill() {
 	compose --profile drill exec -T drill-db \
 		psql -h /var/run/postgresql -U ax -d agentexchange -X -A -t -q -v ON_ERROR_STOP=1 -c "$1"
 }
-
-started=$(date +%s)
 
 # The newest backup and what was recorded when it started.
 newest=$(compose exec -T backup sh -c \
@@ -109,6 +114,7 @@ elif [ "$drill_id" != "$prod_id" ]; then
 fi
 finished=$(date +%s)
 log "PASSED: hub $drill_id healthy on the restored copy; $((finished - started)) s in all"
+report passed
 
 printf '{"result":"passed","backup":"%s","target":"%s","audit_entries":%s,"records":%s,"hub_id":"%s","restore_seconds":%s,"total_seconds":%s,"finished_at":%s}\n' \
 	"$label" "$target" "$audit_entries" "$records" "$drill_id" \

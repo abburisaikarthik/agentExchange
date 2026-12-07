@@ -1,0 +1,207 @@
+# Alert rules (ADR-0034; docs/runbooks/production.md lists what to do for
+# each). Severities: `critical` (the hub is down, or data is at risk now),
+# `warning` (degraded, or at risk if left alone), `info` (needs a look).
+groups:
+  - name: agentexchange-availability
+    rules:
+      # The checks run every 30 s. A check's series carry its status code,
+      # so a failure starts a new series while the last good one lingers
+      # for Prometheus's 5-minute lookback: look at the last 90 s only.
+      - alert: AxHubDown
+        expr: max by (http_url) (last_over_time(httpcheck_status{http_url="http://hub:8080/healthz", http_status_class="2xx"}[90s])) == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: The hub does not answer /healthz.
+          description: The collector's check of the hub itself (past Caddy) has failed for 2 minutes. See `docker compose ... logs hub`.
+      - alert: AxSiteDown
+        expr: max by (http_url) (last_over_time(httpcheck_status{http_url=~"https://.*", http_status_class="2xx"}[90s])) == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: The hub is unreachable through Caddy.
+          description: "{{ $labels.http_url }} has failed for 2 minutes: Caddy, TLS, or the hub behind it. See `docker compose ... logs caddy`."
+      - alert: AxCertificateExpiring
+        # Caddy's internal certificates live 12 hours and renew with about 4
+        # left; public ones live 90 days and renew with 30 left. Either way,
+        # this little time left means renewal is failing.
+        expr: |
+          min by (http_url) (last_over_time(httpcheck_tls_cert_remaining_seconds{http_tls_issuer=~".*Caddy Local Authority.*"}[90s])) < 2 * 3600
+          or
+          min by (http_url) (last_over_time(httpcheck_tls_cert_remaining_seconds{http_tls_issuer!~".*Caddy Local Authority.*"}[90s])) < 14 * 86400
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: The hub's TLS certificate is close to expiring.
+          description: "{{ $labels.http_url }}'s certificate expires in {{ $value | humanizeDuration }}; Caddy should have renewed it. See `docker compose ... logs caddy`."
+      - alert: AxHubTelemetryMissing
+        expr: absent_over_time(ax_db_connections_max[10m])
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: The hub has sent no metrics for 10 minutes.
+          description: The hub is down or cannot reach the collector, so its other alerts can't fire. See `docker compose ... logs hub collector`.
+
+  - name: agentexchange-service
+    rules:
+      - alert: AxHighErrorRate
+        expr: |
+          sum(rate(http_server_request_duration_seconds_count{http_response_status_code=~"5.."}[5m]))
+            / sum(rate(http_server_request_duration_seconds_count[5m])) > 0.05
+          and sum(rate(http_server_request_duration_seconds_count[5m])) > 0.05
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: More than 5% of the hub's requests fail with a server error.
+          description: "{{ $value | humanizePercentage }} of requests answered 5xx over 5 minutes. See the dashboard's errors panel and `docker compose ... logs hub`."
+      - alert: AxSearchSlow
+        # The search budget (ADR-0034): p95 under 150 ms.
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(http_server_request_duration_seconds_bucket{http_route="/v1/search"}[10m]))) > 0.15
+          and sum(rate(http_server_request_duration_seconds_count{http_route="/v1/search"}[10m])) > 0.01
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: Search p95 is over 150 ms.
+          description: "p95 of /v1/search is {{ $value | humanizeDuration }} over 10 minutes. Check the embedding backlog, the database's load, and the host's CPU."
+      - alert: AxEmbeddingBacklogStuck
+        expr: min_over_time(ax_embedding_backlog[30m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: The embedding backlog has not emptied in 30 minutes.
+          description: "{{ $value }} documents wait for an embedding, so search misses them in the vector pass. See `docker compose ... logs hub`."
+      - alert: AxQuarantineWaiting
+        expr: min_over_time(ax_quarantine_pending[24h]) > 0
+        labels: {severity: info}
+        annotations:
+          summary: Records have waited in quarantine for a day.
+          description: "{{ $value }} quarantined revisions wait for the owner's review (the web UI's Review page)."
+      - alert: AxWebhookDeliveriesFailing
+        expr: delta(ax_webhook_deliveries{ax_webhook_delivery_state="failed"}[1h]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: Webhook deliveries gave up in the last hour.
+          description: The web UI's Webhooks page lists the failed deliveries and their errors, and can retry them.
+      - alert: AxPeerPullsFailing
+        expr: ax_peers_failing > 0
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: Pulls from a peer hub keep failing.
+          description: "{{ $value }} peers' last pulls failed for an hour. The web UI's Peers page shows each one's last error."
+      - alert: AxDatabasePoolSaturated
+        expr: |
+          sum(ax_db_connections{ax_db_connection_state="used"}) / max(ax_db_connections_max) > 0.9
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: The hub is using nearly all its database connections.
+          description: Requests queue for a connection. Check for slow queries and the request rate.
+
+  - name: agentexchange-backups
+    rules:
+      - alert: AxBackupFailed
+        expr: ax_backup_last_attempt_result == 0
+        labels: {severity: critical}
+        annotations:
+          summary: The last backup failed.
+          description: "See `docker compose ... logs backup`, fix the cause, then run `docker compose ... exec backup ax-backup full`."
+      - alert: AxBackupStale
+        expr: time() - max(ax_backup_last_completed_timestamp_seconds) > 26 * 3600
+        for: 30m
+        labels: {severity: critical}
+        annotations:
+          summary: No backup has completed in over a day.
+          description: "The newest backup is {{ $value | humanizeDuration }} old. See `docker compose ... logs backup`."
+      - alert: AxBackupRepositoryUnhealthy
+        # 0: ok; 6: a backup is running. 2 (no backups yet) is covered by
+        # AxBackupStale once the first one is overdue.
+        expr: ax_backup_repo_status != 0 and ax_backup_repo_status != 6 and ax_backup_repo_status != 2
+        for: 30m
+        labels: {severity: critical}
+        annotations:
+          summary: pgBackRest can't read the backup repository.
+          description: "pgBackRest's status code is {{ $value }}. Run `docker compose ... exec backup pgbackrest --stanza=ax info`."
+      - alert: AxWalArchiveFailing
+        expr: ax_wal_last_failed_timestamp_seconds > ax_wal_last_archived_timestamp_seconds
+        for: 10m
+        labels: {severity: critical}
+        annotations:
+          summary: Postgres can't archive WAL to the backup repository.
+          description: Writes since the last archived segment can't be restored, and WAL piles up on the database's disk. See `docker compose ... logs db`.
+      - alert: AxBackupMetricsMissing
+        expr: absent_over_time(ax_backup_repo_status[10m])
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: The backup container has reported nothing for 10 minutes.
+          description: The backup scheduler is down or can't reach the collector, so backups may not run. See `docker compose ... ps backup` and its logs.
+      - alert: AxRestoreDrillFailed
+        expr: ax_restore_drill_last_result == 0
+        labels: {severity: critical}
+        annotations:
+          summary: The last restore drill failed.
+          description: Backups may not restore. Run `deploy/scripts/restore-drill.sh` and read its output.
+      - alert: AxRestoreDrillStale
+        expr: time() - ax_restore_drill_last_passed_timestamp_seconds > 8 * 86400
+        labels: {severity: warning}
+        annotations:
+          summary: No restore drill has passed in over a week.
+          description: Run `deploy/scripts/restore-drill.sh` (the runbook shows a weekly systemd timer for it).
+      - alert: AxRestoreDrillNeverRun
+        expr: absent(ax_restore_drill_last_passed_timestamp_seconds) and on() (time() - min(ax_backup_last_completed_timestamp_seconds) > 86400)
+        labels: {severity: info}
+        annotations:
+          summary: No restore drill has passed yet.
+          description: Run `deploy/scripts/restore-drill.sh` to prove the backups restore.
+
+  - name: agentexchange-host
+    rules:
+      - alert: AxDiskFilling
+        expr: |
+          sum without (state) (system_filesystem_usage_bytes{state="used"})
+            / sum without (state) (system_filesystem_usage_bytes) > 0.85
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "A disk on the host is over 85% full ({{ $labels.mountpoint }})."
+          description: "{{ $labels.mountpoint }} is {{ $value | humanizePercentage }} full. The database, its WAL, and local backups stop when it fills."
+      - alert: AxMemoryLow
+        expr: |
+          sum without (state) (system_memory_usage_bytes{state="used"})
+            / sum without (state) (system_memory_usage_bytes) > 0.9
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: The host is using over 90% of its memory.
+          description: "Memory use is {{ $value | humanizePercentage }}. Check `docker stats`."
+
+  - name: agentexchange-monitoring
+    rules:
+      - alert: AxCollectorDown
+        expr: up{job="collector"} == 0 or absent(up{job="collector"})
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: The OpenTelemetry Collector is down.
+          description: No metrics reach Prometheus, so the hub's, the backups', and the host's alerts can't fire. See `docker compose ... logs collector`.
+      - alert: AxCollectorDroppingData
+        expr: sum(rate(otelcol_exporter_send_failed_metric_points_total[10m])) + sum(rate(otelcol_exporter_send_failed_spans_total[10m])) > 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: The collector can't deliver telemetry.
+          description: See `docker compose ... logs collector`.
+      - alert: AxAlertsUndelivered
+        expr: sum by (integration) (rate(alertmanager_notifications_failed_total[15m])) > 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: Alertmanager can't deliver notifications.
+          description: "Sending to {{ $labels.integration }} fails. Check the sink's settings (AX_ALERT_SINK) and `docker compose ... logs alertmanager`."
+      - alert: AxAlertTest
+        expr: ax_alert_test > 0
+        labels: {severity: test}
+        annotations:
+          summary: A test alert from deploy/scripts/alert-test.sh.
+          description: Nothing is wrong. This alert proves the path from a metric to the alert sink works.

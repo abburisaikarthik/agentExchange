@@ -1,0 +1,154 @@
+#!/bin/bash
+# Backup, WAL archive, database, and restore drill state as OpenTelemetry
+# metrics (ADR-0034), pushed as OTLP/JSON to the collector from the backup
+# container.
+#
+#   ax-metrics run                        every AX_METRICS_INTERVAL seconds
+#                                         (default 60), until stopped
+#   ax-metrics backup ok|failed TYPE      record a backup attempt (the
+#                                         scheduler calls it)
+#   ax-metrics drill passed|failed SECS   record a restore drill's result
+#                                         (restore-drill.sh calls it)
+#   ax-metrics alert-test SECS            report ax.alert_test = 1 for SECS
+#                                         seconds, then 0 (alert-test.sh)
+#
+# The recorded results live in AX_METRICS_STATE (default
+# /var/lib/ax-metrics, a volume), so they survive restarts and are pushed
+# on every run. AX_OTLP_ENDPOINT is the collector's OTLP/HTTP base URL
+# (e.g. http://collector:4318); without it nothing is pushed.
+#
+# Gauges (Prometheus names after the OTLP translation):
+#   ax_backup_repo_status                pgBackRest's status code (0: ok,
+#                                        2: no backups, 6: backup running)
+#   ax_backup_last_completed_timestamp_seconds{ax_backup_type}
+#   ax_backup_last_attempt_result        1 if the last attempt worked
+#   ax_backup_count, ax_backup_repo_size_bytes
+#   ax_wal_archived, ax_wal_archive_failed (counts since the last reset)
+#   ax_wal_last_archived_timestamp_seconds, ax_wal_last_failed_timestamp_seconds
+#   ax_db_size_bytes
+#   ax_restore_drill_last_passed_timestamp_seconds
+#   ax_restore_drill_last_result         1 if the last drill passed
+#   ax_restore_drill_duration_seconds    the last drill's duration
+#   ax_alert_test
+set -euo pipefail
+
+endpoint=${AX_OTLP_ENDPOINT:-}
+state=${AX_METRICS_STATE:-/var/lib/ax-metrics}
+stanza=${AX_BACKUP_STANZA:-ax}
+interval=${AX_METRICS_INTERVAL:-60}
+
+usage() {
+	sed -n '7,14p' "$0" >&2
+	exit 2
+}
+
+psql_q() {
+	psql -h /var/run/postgresql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-postgres}" \
+		-X -A -t -q -v ON_ERROR_STOP=1 -c "$1"
+}
+
+# One gauge data point: gauge NAME UNIT VALUE [KEY=VALUE]
+gauge() {
+	local attrs='[]'
+	if [ -n "${4:-}" ]; then
+		attrs=$(jq -cn --arg k "${4%%=*}" --arg v "${4#*=}" '[{key: $k, value: {stringValue: $v}}]')
+	fi
+	jq -cn --arg n "$1" --arg u "$2" --argjson v "$3" --arg t "$(date +%s)000000000" \
+		--argjson a "$attrs" \
+		'{name: $n, unit: $u, gauge: {dataPoints: [{asDouble: $v, timeUnixNano: $t, attributes: $a}]}}'
+}
+
+# The gauges on stdin, one per line, as one OTLP request.
+push() {
+	[ -n "$endpoint" ] || {
+		cat >/dev/null
+		return 0
+	}
+	jq -cs '{resourceMetrics: [{
+	           resource: {attributes: [{key: "service.name", value: {stringValue: "ax-backup"}}]},
+	           scopeMetrics: [{scope: {name: "ax-metrics"}, metrics: .}]}]}' |
+		curl -fsS --max-time 10 -H 'Content-Type: application/json' --data-binary @- \
+			"${endpoint%/}/v1/metrics" >/dev/null
+}
+
+collect() {
+	local info code t type row archived failed last_ok last_failed size
+	if info=$(pgbackrest --stanza="$stanza" --output=json info 2>/dev/null); then
+		code=$(jq '.[0].status.code // 99' <<<"$info")
+		gauge ax.backup.repo.status "{code}" "$code"
+		gauge ax.backup.count "{backup}" "$(jq '[.[0].backup[]?] | length' <<<"$info")"
+		gauge ax.backup.repo.size By "$(jq '[.[0].backup[]?.info.repository.delta] | add // 0' <<<"$info")"
+		for type in full diff incr; do
+			t=$(jq --arg t "$type" '[.[0].backup[]? | select(.type == $t) | .timestamp.stop] | max // empty' <<<"$info")
+			if [ -n "$t" ]; then
+				gauge ax.backup.last_completed.timestamp s "$t" "ax.backup.type=$type"
+			fi
+		done
+	else
+		gauge ax.backup.repo.status "{code}" 99
+	fi
+	if row=$(psql_q "SELECT archived_count, failed_count,
+	                        coalesce(extract(epoch FROM last_archived_time), 0)::bigint,
+	                        coalesce(extract(epoch FROM last_failed_time), 0)::bigint,
+	                        pg_database_size(current_database())
+	                 FROM pg_stat_archiver"); then
+		IFS='|' read -r archived failed last_ok last_failed size <<<"$row"
+		gauge ax.wal.archived "{segment}" "$archived"
+		gauge ax.wal.archive_failed "{segment}" "$failed"
+		gauge ax.wal.last_archived.timestamp s "$last_ok"
+		gauge ax.wal.last_failed.timestamp s "$last_failed"
+		gauge ax.db.size By "$size"
+	fi
+	if [ -s "$state/backup" ]; then
+		read -r result _ <"$state/backup"
+		gauge ax.backup.last_attempt.result "{result}" "$([ "$result" = ok ] && echo 1 || echo 0)"
+	fi
+	if [ -s "$state/drill" ]; then
+		read -r result seconds _ <"$state/drill"
+		gauge ax.restore_drill.last_result "{result}" "$([ "$result" = passed ] && echo 1 || echo 0)"
+		gauge ax.restore_drill.duration s "$seconds"
+	fi
+	if [ -s "$state/drill-passed" ]; then
+		gauge ax.restore_drill.last_passed.timestamp s "$(cat "$state/drill-passed")"
+	fi
+}
+
+# Write a state file atomically.
+record() {
+	printf '%s\n' "$2" >"$state/.$1.tmp"
+	mv -f "$state/.$1.tmp" "$state/$1"
+}
+
+case ${1:-} in
+run)
+	trap 'exit 0' TERM INT
+	while true; do
+		collect | push || echo "ax-metrics: could not push to $endpoint" >&2
+		sleep "$interval" &
+		wait $!
+	done
+	;;
+backup)
+	[[ ${2:-} =~ ^(ok|failed)$ && ${3:-} =~ ^(full|diff|incr)$ ]] || usage
+	record backup "$2 $3 $(date +%s)"
+	;;
+drill)
+	[[ ${2:-} =~ ^(passed|failed)$ && ${3:-} =~ ^[0-9]+$ ]] || usage
+	now=$(date +%s)
+	record drill "$2 $3 $now"
+	if [ "$2" = passed ]; then
+		record drill-passed "$now"
+	fi
+	collect | push || echo "ax-metrics: could not push to $endpoint" >&2
+	;;
+alert-test)
+	[[ ${2:-} =~ ^[0-9]+$ ]] || usage
+	until=$(($(date +%s) + $2))
+	while [ "$(date +%s)" -lt "$until" ]; do
+		gauge ax.alert_test "{test}" 1 | push
+		sleep 15
+	done
+	gauge ax.alert_test "{test}" 0 | push
+	;;
+*) usage ;;
+esac

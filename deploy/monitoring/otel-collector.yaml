@@ -1,0 +1,89 @@
+# The OpenTelemetry Collector (ADR-0034): the one place telemetry enters.
+#
+#   in:  OTLP/HTTP from the hub (metrics and traces) and from the backup
+#        container (backup, WAL archive, and restore drill state); the
+#        host's CPU, memory, disk, and network; and HTTP checks of the hub
+#        and of the site through Caddy (status, latency, certificate expiry)
+#   out: metrics to Prometheus (its OTLP receiver), traces to Jaeger
+#
+# Settings come from the environment (compose.prod.yml).
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+  hostmetrics:
+    # The host's root, mounted read-only.
+    root_path: /hostfs
+    collection_interval: 30s
+    scrapers:
+      cpu: {}
+      load: {}
+      memory: {}
+      network: {}
+      filesystem:
+        exclude_mount_points:
+          match_type: regexp
+          mount_points: ["/dev/.*", "/proc/.*", "/sys/.*", "/run/.*", "/var/lib/docker/.*", "/snap/.*", "/boot/efi"]
+        exclude_fs_types:
+          match_type: strict
+          fs_types: [autofs, binfmt_misc, bpf, cgroup, cgroup2, configfs, debugfs, devpts, devtmpfs, fusectl, hugetlbfs, iso9660, mqueue, nsfs, overlay, proc, procfs, pstore, rpc_pipefs, securityfs, selinuxfs, squashfs, sysfs, tmpfs, tracefs]
+
+  http_check:
+    collection_interval: 30s
+    targets:
+      # The hub itself, past Caddy.
+      - endpoint: http://hub:8080/healthz
+      # The site as clients reach it: Caddy, TLS, and the hub. The name
+      # resolves to Caddy on the frontend network. This check watches
+      # availability and the certificate's expiry; clients (and
+      # smoke-test.sh) verify the chain.
+      - endpoint: https://${env:AX_HOSTNAME}:${env:AX_HTTPS_PORT}/healthz
+        tls:
+          insecure_skip_verify: true
+    metrics:
+      httpcheck.tls.cert_remaining:
+        enabled: true
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+  batch: {}
+
+exporters:
+  otlp_http/prometheus:
+    metrics_endpoint: http://prometheus:9090/api/v1/otlp/v1/metrics
+  otlp_grpc/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+
+service:
+  extensions: [health_check]
+  pipelines:
+    metrics:
+      receivers: [otlp, hostmetrics, http_check]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http/prometheus]
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_grpc/jaeger]
+  telemetry:
+    metrics:
+      # The collector's own metrics (dropped or refused data), for
+      # Prometheus to scrape.
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
