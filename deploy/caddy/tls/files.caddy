@@ -1,0 +1,4 @@
+# A certificate you provide (from an internal PKI, say): mount AX_TLS_DIR
+# with cert.pem (the full chain) and key.pem. Caddy reads them at start;
+# reload or restart it after replacing them.
+tls /etc/caddy/certs/cert.pem /etc/caddy/certs/key.pem

@@ -26,7 +26,7 @@ To change a decision, add a new ADR that supersedes the old one, and set the old
 | [0018](0018-federation-sync-v1.md) | Federation sync protocol ships in v1 | Accepted |
 | [0019](0019-rust-core.md) | Rust core in one Cargo workspace | Accepted |
 | [0020](0020-web-ui-typescript.md) | Owner web UI in TypeScript, served by the hub | Accepted |
-| [0021](0021-hosted-from-v1.md) | Hosted production from v1 | Accepted |
+| [0021](0021-hosted-from-v1.md) | Hosted production from v1 | Accepted; deployment refined by 0033 |
 | [0022](0022-licensing-split.md) | AGPL hub, permissive clients | Accepted |
 | [0023](0023-space-export-import.md) | Signed JSONL export and import of a space | Accepted |
 | [0024](0024-webhooks.md) | Webhooks: Standard Webhooks signing, derived secrets, SSRF guard | Accepted |
@@ -38,3 +38,4 @@ To change a decision, add a new ADR that supersedes the old one, and set the old
 | [0030](0030-cold-start-seeds-and-harvest.md) | Cold-start seeds and `ax harvest` | Accepted |
 | [0031](0031-sandbox-drills.md) | Sandbox drills (`ax drill`) | Accepted |
 | [0032](0032-public-importers.md) | Public importers: terms reviews, facts only | Accepted |
+| [0033](0033-production-single-host.md) | Production on one host: Compose, Caddy, secret files, pgBackRest | Accepted |

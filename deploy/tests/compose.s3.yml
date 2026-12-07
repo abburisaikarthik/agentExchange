@@ -1,0 +1,18 @@
+# For deploy/tests/stack-test.sh s3: an S3-compatible server (versitygw,
+# Apache-2.0) with a self-signed certificate, reachable as `s3` by the
+# database, the backup scheduler, and the drill's database.
+services:
+  s3:
+    # versity/versitygw:v1.11.0
+    image: versity/versitygw:v1.11.0@sha256:8319a530d08d537426e2f855bae5280709795dc73a3f0c347973ef915d6343c5
+    command: [--port, ":9000", --cert, /certs/s3.crt, --key, /certs/s3.key, posix, /data]
+    environment:
+      ROOT_ACCESS_KEY_ID: ax-test-access
+      ROOT_SECRET_ACCESS_KEY: ax-test-secret-key
+    volumes:
+      - ${AX_TEST_S3_CERTS:?}:/certs:ro
+      - s3-data:/data
+    networks: [backend, drill-egress]
+
+volumes:
+  s3-data:

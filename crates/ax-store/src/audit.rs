@@ -221,6 +221,19 @@ pub async fn list(conn: &mut PgConnection, after: i64, limit: i64) -> Result<Vec
     rows.iter().map(entry_from_row).collect()
 }
 
+/// The newest entry's sequence number and hash, as stored (not
+/// recomputed; [`verify`] does that). `None` while the log is empty.
+///
+/// # Errors
+/// Database errors, or a stored hash that isn't 32 bytes.
+pub async fn head(conn: &mut PgConnection) -> Result<Option<(i64, [u8; 32])>> {
+    let row = sqlx::query("SELECT seq, entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1")
+        .fetch_optional(conn)
+        .await?;
+    row.map(|r| Ok((r.try_get("seq")?, hash32(r.try_get("entry_hash")?)?)))
+        .transpose()
+}
+
 /// Walk the whole chain and recompute every hash. Returns the number of
 /// entries and the head hash.
 ///

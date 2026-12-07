@@ -1,0 +1,4 @@
+# A LAN or private name or address: Caddy's internal CA signs a short-lived
+# certificate and renews it. Clients trust the CA's root certificate, which
+# deploy/scripts/export-ca.sh copies out of Caddy's data volume.
+tls internal

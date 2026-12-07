@@ -297,3 +297,45 @@ jobs:
           python-version: "3.12"
       - run: pip install jsonschema
       - run: python -I tools/validate_schemas.py .
+
+  # The production stack (ADR-0033) end to end, with a local-directory and
+  # an S3-compatible backup repository: TLS through Caddy's internal CA, an
+  # agent's writes and MCP through Caddy, WAL archiving and backups, both
+  # restore drills, and a real in-place restore (deploy/tests/stack-test.sh).
+  deploy:
+    strategy:
+      fail-fast: false
+      matrix:
+        repo: [posix, s3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint the scripts
+        run: shellcheck -x deploy/scripts/*.sh deploy/tests/*.sh deploy/postgres/ax-*
+      - uses: docker/setup-buildx-action@v3
+      - name: The hub image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          tags: ghcr.io/abburisaikarthik/agentexchange-hub:ci
+          load: true
+          cache-from: type=gha,scope=hub
+          cache-to: type=gha,scope=hub,mode=max
+      - name: The database image
+        uses: docker/build-push-action@v6
+        with:
+          context: deploy/postgres
+          tags: ghcr.io/abburisaikarthik/agentexchange-db:ci
+          load: true
+          cache-from: type=gha,scope=db
+          cache-to: type=gha,scope=db,mode=max
+      - name: Compose files are valid
+        run: |
+          touch deploy/ci.env
+          AX_VERSION=ci AX_HOSTNAME=hub.ax.test AX_PUBLIC_URL=https://hub.ax.test \
+            AX_ENV_FILE=deploy/ci.env docker compose --env-file deploy/ci.env \
+            -f deploy/compose.prod.yml --profile drill config --quiet
+          docker compose -f deploy/compose.dev.yml config --quiet
+      - run: deploy/tests/stack-test.sh ${{ matrix.repo }}

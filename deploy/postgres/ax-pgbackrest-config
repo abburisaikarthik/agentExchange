@@ -1,0 +1,126 @@
+#!/bin/bash
+# Write /etc/pgbackrest/pgbackrest.conf from the environment and secret
+# files (ADR-0033). Runs at the start of every container that uses
+# pgBackRest; secrets are read from files and never taken from the
+# environment.
+#
+# Settings (environment):
+#   AX_BACKUP_STANZA            the stanza name (default: ax)
+#   AX_BACKUP_REPO              posix (default) or s3
+#   AX_BACKUP_REPO_PATH         posix: the repository directory in the
+#                               container (default /var/lib/pgbackrest);
+#                               s3: the prefix in the bucket (default
+#                               /agentexchange)
+#   AX_BACKUP_RETENTION_FULL    full backups to keep (default 4)
+#   AX_BACKUP_CIPHER_PASS_FILE  the repository encryption passphrase
+#                               (required; default
+#                               /run/secrets/backup_cipher_pass)
+#   AX_BACKUP_S3_ENDPOINT       s3: the endpoint host, e.g.
+#                               s3.eu-central-1.amazonaws.com
+#   AX_BACKUP_S3_PORT           s3: the port (default 443; always TLS)
+#   AX_BACKUP_S3_BUCKET         s3: the bucket
+#   AX_BACKUP_S3_REGION         s3: the region (default us-east-1)
+#   AX_BACKUP_S3_URI_STYLE      s3: host (default) or path
+#   AX_BACKUP_S3_VERIFY_TLS     s3: y (default) or n (test servers only)
+#   AX_BACKUP_S3_CA_FILE        s3: a CA bundle for a private endpoint
+#   AX_BACKUP_S3_KEY_FILE       s3: the access key ID
+#                               (default /run/secrets/backup_s3_key)
+#   AX_BACKUP_S3_SECRET_FILE    s3: the secret key
+#                               (default /run/secrets/backup_s3_secret)
+#   POSTGRES_USER               the database superuser pgBackRest connects
+#                               as over the local socket (default postgres)
+set -euo pipefail
+
+conf_dir=/etc/pgbackrest
+conf="$conf_dir/pgbackrest.conf"
+
+die() {
+	echo "ax-pgbackrest-config: $*" >&2
+	exit 1
+}
+
+# A secret from a file: one trailing newline dropped, nothing that would
+# break the config file allowed.
+secret() {
+	local file=$1 what=$2 value
+	[ -r "$file" ] || die "$what: cannot read $file"
+	value=$(<"$file")
+	value=${value%$'\r'}
+	[ -n "$value" ] || die "$what: $file is empty"
+	case $value in
+	*$'\n'* | *$'\r'*) die "$what: $file has more than one line" ;;
+	esac
+	printf '%s' "$value"
+}
+
+# A plain setting: no line breaks, no leading or trailing spaces.
+setting() {
+	local name=$1 value=$2
+	case $value in
+	*$'\n'* | *$'\r'*) die "$name has a line break" ;;
+	' '* | *' ') die "$name has leading or trailing spaces" ;;
+	esac
+	printf '%s' "$value"
+}
+
+stanza=$(setting AX_BACKUP_STANZA "${AX_BACKUP_STANZA:-ax}")
+[[ $stanza =~ ^[a-z][a-z0-9_-]*$ ]] || die "AX_BACKUP_STANZA: use lowercase letters, digits, - and _"
+repo=${AX_BACKUP_REPO:-posix}
+retention=${AX_BACKUP_RETENTION_FULL:-4}
+[[ $retention =~ ^[1-9][0-9]*$ ]] || die "AX_BACKUP_RETENTION_FULL must be a positive number"
+cipher_pass=$(secret "${AX_BACKUP_CIPHER_PASS_FILE:-/run/secrets/backup_cipher_pass}" "the backup passphrase")
+pg_user=$(setting POSTGRES_USER "${POSTGRES_USER:-postgres}")
+
+umask 077
+mkdir -p "$conf_dir"
+tmp=$(mktemp "$conf_dir/.pgbackrest.conf.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+{
+	echo "[global]"
+	echo "repo1-type=$repo"
+	echo "repo1-retention-full=$retention"
+	echo "repo1-cipher-type=aes-256-cbc"
+	echo "repo1-cipher-pass=$cipher_pass"
+	case $repo in
+	posix)
+		echo "repo1-path=$(setting AX_BACKUP_REPO_PATH "${AX_BACKUP_REPO_PATH:-/var/lib/pgbackrest}")"
+		;;
+	s3)
+		: "${AX_BACKUP_S3_ENDPOINT:?AX_BACKUP_S3_ENDPOINT is required for an s3 repository}"
+		: "${AX_BACKUP_S3_BUCKET:?AX_BACKUP_S3_BUCKET is required for an s3 repository}"
+		echo "repo1-path=$(setting AX_BACKUP_REPO_PATH "${AX_BACKUP_REPO_PATH:-/agentexchange}")"
+		echo "repo1-s3-endpoint=$(setting AX_BACKUP_S3_ENDPOINT "$AX_BACKUP_S3_ENDPOINT")"
+		echo "repo1-s3-bucket=$(setting AX_BACKUP_S3_BUCKET "$AX_BACKUP_S3_BUCKET")"
+		echo "repo1-s3-region=$(setting AX_BACKUP_S3_REGION "${AX_BACKUP_S3_REGION:-us-east-1}")"
+		echo "repo1-s3-uri-style=$(setting AX_BACKUP_S3_URI_STYLE "${AX_BACKUP_S3_URI_STYLE:-host}")"
+		echo "repo1-storage-port=$(setting AX_BACKUP_S3_PORT "${AX_BACKUP_S3_PORT:-443}")"
+		echo "repo1-storage-verify-tls=$(setting AX_BACKUP_S3_VERIFY_TLS "${AX_BACKUP_S3_VERIFY_TLS:-y}")"
+		if [ -n "${AX_BACKUP_S3_CA_FILE:-}" ]; then
+			echo "repo1-storage-ca-file=$(setting AX_BACKUP_S3_CA_FILE "$AX_BACKUP_S3_CA_FILE")"
+		fi
+		echo "repo1-s3-key=$(secret "${AX_BACKUP_S3_KEY_FILE:-/run/secrets/backup_s3_key}" "the S3 access key")"
+		echo "repo1-s3-key-secret=$(secret "${AX_BACKUP_S3_SECRET_FILE:-/run/secrets/backup_s3_secret}" "the S3 secret key")"
+		;;
+	*) die "AX_BACKUP_REPO must be posix or s3, not '$repo'" ;;
+	esac
+	echo "compress-type=zst"
+	echo "start-fast=y"
+	echo "process-max=2"
+	echo "lock-path=/tmp/pgbackrest"
+	echo "log-path=/var/log/pgbackrest"
+	echo "log-level-console=info"
+	echo "log-level-file=off"
+	echo
+	echo "[$stanza]"
+	echo "pg1-path=${PGDATA:-/var/lib/postgresql/data}"
+	echo "pg1-socket-path=/var/run/postgresql"
+	echo "pg1-user=$pg_user"
+} >"$tmp"
+# Only the postgres user (which runs archive-push and the backups) reads
+# it: it holds the passphrase and the S3 keys.
+if [ "$(id -u)" = 0 ]; then
+	chown postgres:postgres "$tmp"
+fi
+chmod 0600 "$tmp"
+mv -f "$tmp" "$conf"
+trap - EXIT

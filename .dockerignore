@@ -7,3 +7,19 @@ spikes/**/target/
 spikes/**/out/
 .env
 .env.*
+# Secrets and local deployment settings never enter an image.
+deploy/secrets/
+deploy/local/
+deploy/*.env
+*.pem
+*.key
+sdks/python/target/
+web/dist/
+# Local tool state, caches, and spikes: never needed to build an image.
+.claude/
+**/.venv/
+**/.mypy_cache/
+**/.pytest_cache/
+**/.ruff_cache/
+**/target/
+spikes/

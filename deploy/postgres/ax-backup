@@ -1,0 +1,44 @@
+#!/bin/bash
+# Take one pgBackRest backup (ADR-0033). Runs as the postgres user in the
+# backup container, which shares the database's data directory (read-only)
+# and its socket.
+#
+# Usage: ax-backup [full|diff|incr]   (default: diff)
+#
+# Each backup is annotated with the audit log's newest entry (sequence
+# number and hash) and the record count, read just before it starts. A
+# restore of the backup must hold that exact audit entry, and at least
+# that many records: the restore drill checks both.
+set -euo pipefail
+
+type=${1:-diff}
+case $type in
+full | diff | incr) ;;
+*)
+	echo "usage: ax-backup [full|diff|incr]" >&2
+	exit 2
+	;;
+esac
+stanza=${AX_BACKUP_STANZA:-ax}
+
+psql_q() {
+	psql -h /var/run/postgresql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-postgres}" \
+		-X -A -t -q -v ON_ERROR_STOP=1 -c "$1"
+}
+
+# Idempotent: creates the stanza on first use, checks it afterwards.
+pgbackrest --stanza="$stanza" stanza-create
+
+annotations=()
+if [ "$(psql_q "SELECT to_regclass('public.audit_log') IS NOT NULL")" = t ]; then
+	head=$(psql_q "SELECT seq || ' ' || encode(entry_hash, 'hex') FROM audit_log ORDER BY seq DESC LIMIT 1")
+	if [ -n "$head" ]; then
+		annotations+=(--annotation="ax-audit-seq=${head%% *}" --annotation="ax-audit-head=${head#* }")
+	fi
+	annotations+=(--annotation="ax-records=$(psql_q "SELECT count(*) FROM records")")
+fi
+
+echo "ax-backup: starting a $type backup" >&2
+started=$(date +%s)
+pgbackrest --stanza="$stanza" --type="$type" "${annotations[@]}" backup
+echo "ax-backup: $type backup done in $(($(date +%s) - started)) s" >&2

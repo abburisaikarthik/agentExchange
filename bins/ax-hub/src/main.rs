@@ -10,10 +10,17 @@
 //!   lost (or on a hub set up before passkeys).
 //! - `ax-hub openapi`: print the OpenAPI document (for the web UI's
 //!   generated client).
+//! - `ax-hub healthcheck`: exit 0 if the hub on this host answers
+//!   `/healthz` (the container healthcheck; the image has no curl).
+//! - `ax-hub audit verify`: recompute the audit log's hash chain and print
+//!   its length and head (backups and restore drills record and compare
+//!   it).
+//! - `ax-hub models fetch`: download and check an embedding model into a
+//!   cache directory, so an image can ship it.
 
 use std::{
     io::{IsTerminal as _, Write as _},
-    net::SocketAddr,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
@@ -27,6 +34,7 @@ use ax_fed::{Federation, PullTiming, Url};
 use ax_store::Store;
 use clap::{ArgAction, Args, Parser, Subcommand, builder::BoolishValueParser};
 use data_encoding::HEXLOWER;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
@@ -51,6 +59,50 @@ enum Command {
     },
     /// Print the `/v1` OpenAPI document.
     Openapi,
+    /// Exit 0 if the hub listening on this host answers `/healthz` within
+    /// 5 seconds (it checks the database too). For container healthchecks.
+    Healthcheck {
+        /// The hub's listening address; an unspecified address
+        /// (`0.0.0.0`, `::`) is checked on loopback.
+        #[arg(long, env = "AX_BIND", default_value = "127.0.0.1:8080")]
+        bind: SocketAddr,
+    },
+    /// The audit log.
+    Audit {
+        #[command(subcommand)]
+        command: AuditCommand,
+    },
+    /// Embedding models.
+    Models {
+        #[command(subcommand)]
+        command: ModelsCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AuditCommand {
+    /// Recompute every hash in the audit log's chain and print
+    /// `{"entries": N, "head": "<hex>"}`. Fails, naming the first bad
+    /// entry, if the chain is broken. Read-only: it runs no migrations.
+    Verify {
+        #[command(flatten)]
+        database: Database,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelsCommand {
+    /// Download an embedding model at its pinned revision into the cache
+    /// and check that it loads. `serve` then finds it there without
+    /// network access.
+    Fetch {
+        /// The model: `granite` or `bge`.
+        #[arg(long, env = "AX_EMBEDDER", default_value = "granite")]
+        embedder: String,
+        /// The cache directory (defaults to the per-user cache).
+        #[arg(long, env = "AX_MODEL_CACHE")]
+        model_cache: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -81,13 +133,70 @@ enum OwnerCommand {
 }
 
 #[derive(Debug, Args)]
-struct Common {
-    /// Postgres URL.
+struct Database {
+    /// Postgres URL. To keep the password out of the environment, leave it
+    /// out of the URL and use `--database-password-file`.
     #[arg(long, env = "AX_DATABASE_URL", hide_env_values = true)]
     database_url: String,
-    /// The hub's Ed25519 signing key (hex seed). Created on first boot.
+    /// A file holding the database password (a container secret, say). It
+    /// replaces any password in the URL; one trailing newline is ignored.
+    #[arg(long, env = "AX_DATABASE_PASSWORD_FILE")]
+    database_password_file: Option<PathBuf>,
+}
+
+impl Database {
+    async fn connect(&self) -> Result<Store, BoxError> {
+        let password = self
+            .database_password_file
+            .as_deref()
+            .map(read_password_file)
+            .transpose()?;
+        Ok(Store::connect_with_password(
+            &self.database_url,
+            password.as_deref().map(String::as_str),
+        )
+        .await?)
+    }
+}
+
+/// A password from `path`, without one trailing newline (`\n` or
+/// `\r\n`), which editors and `echo` add.
+fn read_password_file(path: &Path) -> Result<Zeroizing<String>, BoxError> {
+    let mut text = Zeroizing::new(
+        std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
+    );
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    if text.is_empty() {
+        return Err(format!("{}: the password file is empty", path.display()).into());
+    }
+    Ok(text)
+}
+
+#[derive(Debug, Args)]
+struct Common {
+    #[command(flatten)]
+    database: Database,
+    /// The hub's Ed25519 signing key (hex seed). Created on first boot
+    /// unless `--create-keys false`.
     #[arg(long, env = "AX_KEY_FILE", default_value = "ax-data/hub.key")]
     key_file: PathBuf,
+    /// Create the signing key (and for `serve` the webhook key) when its
+    /// file is missing. Set it to false once the keys exist, as the
+    /// production Compose file does, so a missing or unmounted key file
+    /// stops the hub instead of giving it a new identity.
+    #[arg(
+        long,
+        env = "AX_CREATE_KEYS",
+        default_value_t = true,
+        action = ArgAction::Set,
+        value_parser = BoolishValueParser::new()
+    )]
+    create_keys: bool,
 }
 
 #[derive(Debug, Args)]
@@ -195,18 +304,83 @@ async fn main() -> Result<(), BoxError> {
             println!("{}", doc.to_pretty_json()?);
             Ok(())
         }
+        Command::Healthcheck { bind } => healthcheck(bind).await,
+        Command::Audit {
+            command: AuditCommand::Verify { database },
+        } => audit_verify(&database).await,
+        Command::Models {
+            command:
+                ModelsCommand::Fetch {
+                    embedder,
+                    model_cache,
+                },
+        } => {
+            if embedder == "hash" {
+                return Err("the hashing embedder has no model to fetch".into());
+            }
+            load_embedder(&embedder, model_cache).await?;
+            Ok(())
+        }
     }
 }
 
-/// Load the signing key, creating it (mode 0600 on Unix) if absent.
-fn load_or_create_key(path: &Path) -> Result<SigningKey, BoxError> {
-    let seed = load_or_create_secret(path, "the hub signing key")?;
+/// Ask the hub listening at `bind` for `/healthz` over plain HTTP/1.1.
+async fn healthcheck(bind: SocketAddr) -> Result<(), BoxError> {
+    let mut addr = bind;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() {
+            Ipv4Addr::LOCALHOST.into()
+        } else {
+            Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let check = async {
+        let mut stream = tokio::net::TcpStream::connect(addr).await?;
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut head = Vec::with_capacity(256);
+        stream.take(4096).read_to_end(&mut head).await?;
+        Ok::<_, std::io::Error>(head)
+    };
+    let response = tokio::time::timeout(Duration::from_secs(5), check)
+        .await
+        .map_err(|_| format!("{addr}: no answer within 5 seconds"))?
+        .map_err(|e| format!("{addr}: {e}"))?;
+    let status = response.split(|&b| b == b'\r').next().unwrap_or_default();
+    if status.starts_with(b"HTTP/1.1 200 ") {
+        Ok(())
+    } else {
+        Err(format!("{addr}: unhealthy: {}", String::from_utf8_lossy(status)).into())
+    }
+}
+
+/// Verify the audit chain and print its length and head as JSON.
+async fn audit_verify(database: &Database) -> Result<(), BoxError> {
+    let store = database.connect().await?;
+    let mut conn = store.acquire().await?;
+    let (entries, head) = ax_store::audit::verify(&mut conn).await?;
+    println!(
+        "{}",
+        serde_json::json!({ "entries": entries, "head": HEXLOWER.encode(&head) })
+    );
+    Ok(())
+}
+
+/// Load the signing key, creating it (mode 0600 on Unix) if absent and
+/// `create` is set.
+fn load_or_create_key(path: &Path, create: bool) -> Result<SigningKey, BoxError> {
+    let seed = load_or_create_secret(path, "the hub signing key", create)?;
     Ok(SigningKey::from_secret_bytes(&seed))
 }
 
 /// Load a 32-byte secret kept as hex in `path`, creating it (mode 0600 on
-/// Unix) if absent.
-fn load_or_create_secret(path: &Path, what: &str) -> Result<Zeroizing<[u8; 32]>, BoxError> {
+/// Unix) if absent and `create` is set.
+fn load_or_create_secret(
+    path: &Path,
+    what: &str,
+    create: bool,
+) -> Result<Zeroizing<[u8; 32]>, BoxError> {
     match std::fs::read_to_string(path) {
         Ok(text) => {
             let bytes = Zeroizing::new(
@@ -220,6 +394,12 @@ fn load_or_create_secret(path: &Path, what: &str) -> Result<Zeroizing<[u8; 32]>,
                 .map_err(|_| format!("{}: a key is 32 bytes", path.display()))?;
             Ok(Zeroizing::new(seed))
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !create => Err(format!(
+            "{}: {what} is missing and key creation is off (--create-keys false); \
+             mount the key file, or restore it from the backup of the hub's keys",
+            path.display()
+        )
+        .into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir)?;
@@ -246,10 +426,29 @@ fn load_or_create_secret(path: &Path, what: &str) -> Result<Zeroizing<[u8; 32]>,
 }
 
 async fn open(common: &Common) -> Result<(Store, SigningKey), BoxError> {
-    let store = Store::connect(&common.database_url).await?;
+    // The key first: a missing key must not leave a migrated database
+    // behind for a hub that can't start.
+    let key = load_or_create_key(&common.key_file, common.create_keys)?;
+    let store = common.database.connect().await?;
     store.migrate().await?;
-    let key = load_or_create_key(&common.key_file)?;
     Ok((store, key))
+}
+
+/// Log the audit log's stored head, so log archives keep a record of it
+/// that later edits to the database can't change (threat model:
+/// tampering).
+async fn log_audit_head(store: &Store) -> Result<(), BoxError> {
+    let mut conn = store.acquire().await?;
+    if let Some((seq, head)) = ax_store::audit::head(&mut conn).await? {
+        tracing::info!(
+            audit_entries = seq,
+            audit_head = %HEXLOWER.encode(&head),
+            "audit log head"
+        );
+    } else {
+        tracing::info!("the audit log is empty");
+    }
+    Ok(())
 }
 
 async fn load_embedder(name: &str, cache: Option<PathBuf>) -> Result<Arc<dyn Embedder>, BoxError> {
@@ -304,9 +503,15 @@ async fn serve(args: Serve) -> Result<(), BoxError> {
         ax_hub::web::WebUi::new(dir)?;
     }
     let federation = federation_options(&args)?;
+    // Both keys before the database: a missing one stops the hub at once.
+    let webhook_key = load_or_create_secret(
+        &args.webhook_key_file,
+        "the webhook key",
+        args.common.create_keys,
+    )?;
     let (store, key) = open(&args.common).await?;
+    log_audit_head(&store).await?;
     let embedder = load_embedder(&args.embedder, args.model_cache).await?;
-    let webhook_key = load_or_create_secret(&args.webhook_key_file, "the webhook key")?;
     let targets = if args.webhook_allow_loopback {
         tracing::warn!("webhooks may use http:// and loopback addresses: for development only");
         WebhookTargets::AllowLoopback
@@ -447,10 +652,76 @@ mod tests {
         .command
         {
             Command::Serve(s) => s,
-            Command::Owner { .. } | Command::Openapi => unreachable!(),
+            _ => unreachable!(),
         };
         assert!(!serve(&[]).peer_allow_loopback);
         let s = serve(&["--peer-allow-loopback", "--webhook-allow-loopback"]);
         assert!(s.peer_allow_loopback && s.webhook_allow_loopback);
+        assert!(serve(&[]).common.create_keys);
+        assert!(!serve(&["--create-keys", "false"]).common.create_keys);
+        assert!(!serve(&["--create-keys", "0"]).common.create_keys);
+    }
+
+    #[test]
+    fn password_files_lose_one_trailing_newline() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |text: &str| {
+            let path = dir.path().join("pw");
+            std::fs::write(&path, text).unwrap();
+            read_password_file(&path).map(|p| p.as_str().to_owned())
+        };
+        assert_eq!(read("s3cret").unwrap(), "s3cret");
+        assert_eq!(read("s3cret\n").unwrap(), "s3cret");
+        assert_eq!(read("s3cret\r\n").unwrap(), "s3cret");
+        assert_eq!(read(" s3cret \n\n").unwrap(), " s3cret \n");
+        assert!(read("\n").is_err());
+        assert!(read_password_file(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn missing_keys_are_created_only_when_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys").join("hub.key");
+        let err = load_or_create_key(&path, false).unwrap_err();
+        assert!(err.to_string().contains("key creation is off"), "{err}");
+        assert!(!path.exists());
+        let created = load_or_create_key(&path, true).unwrap();
+        let loaded = load_or_create_key(&path, false).unwrap();
+        assert_eq!(created.key_id(), loaded.key_id());
+    }
+
+    /// A one-shot HTTP server answering with `status_line`.
+    async fn serve_once(status_line: &'static str) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap();
+            assert!(buf[..n].starts_with(b"GET /healthz HTTP/1.1\r\n"));
+            let body = format!("{status_line}\r\nContent-Length: 2\r\n\r\nok");
+            stream.write_all(body.as_bytes()).await.unwrap();
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn healthcheck_passes_only_on_200() {
+        assert!(
+            healthcheck(serve_once("HTTP/1.1 200 OK").await)
+                .await
+                .is_ok()
+        );
+        let err = healthcheck(serve_once("HTTP/1.1 500 Internal Server Error").await)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unhealthy"), "{err}");
+        // Nothing listening.
+        let free = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        assert!(healthcheck(free).await.is_err());
     }
 }
