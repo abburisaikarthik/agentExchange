@@ -1089,7 +1089,7 @@ async fn lexical_pass_matches_on_rare_terms_and_ranks_on_all() {
         .execute(&mut *conn)
         .await
         .unwrap();
-    assert_eq!(lexical(&mut conn, &f, query).await, [rare.clone()]);
+    assert_eq!(lexical(&mut conn, &f, query).await, [rare]);
     // ... unless it is the rarest lexeme of the query.
     assert_eq!(lexical(&mut conn, &f, "ModuleNotFoundError").await.len(), 8);
     // Quotes and backslashes in lexemes are escaped; stop words alone
