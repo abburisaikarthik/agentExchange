@@ -38,6 +38,15 @@ See [eval](../../eval/README.md): 151 records, 379 labeled queries (327 positive
 - **Hook threshold: 0.90 for granite.** Exact-signature pointers alone cover 38% of positives at 99.2% precision. Adding similarity at 0.80 or below gives 83% precision, at 0.90 it gives 96% precision with 89% coverage, and at 0.95 it gives 99% precision with 46% coverage. Separation is 63%, so similarity alone still can't gate. A non-exact pointer also keeps requiring 3 `worked` reports.
 - **Latency:** search p50 26 ms and p95 35 ms in a debug build with cached query embeddings. That is well inside the hook budget. The 100k-record p95 target is measured with the load tests (M8).
 
+## Measurement (M8 load test, 100k records, 2026-12-08)
+See [loadtest](../../loadtest/README.md): 50,000 solved problems (100,000 records) through the real write pipeline, then searches at 20 a second through Caddy and TLS. The first run missed both budgets badly: full-search p95 10 s, with most requests timing out, and hook p95 2 s. There were four causes, all now fixed:
+- **The lexical OR query matched most of the hub.** Every lexeme of an error message ("error", "file", "line", "module") was ORed, so a typical query matched about 60% of the documents, and all of them were joined and ranked. Now `search_terms` holds each lexeme's document count (rebuilt from `ts_stat` by a hub worker as the corpus grows, and hourly). Documents are matched on the query's rarest lexemes, up to a budget of 2,000 documents, and capped at 4,000, then ranked by the whole query. A hub smaller than the budget behaves exactly as before, so the golden-set eval is unchanged. Dropping the lexical list entirely costs at most 0.004 MRR (above), which bounds what the budget can cost.
+- **The vector pass never used its HNSW index.** Its inner `ORDER BY` had a tie-breaking second key, so Postgres sorted all 100,000 embeddings on every query. The inner order is now the distance alone (the outer query still sorts by score, then record ID).
+- **The "answered question" filter hashed every answer in the hub.** Written as `NOT EXISTS`, it was planned as a hashed subplan over all published answers (about 70 ms a query). It is now a per-row `LATERAL` probe of `records_parent`.
+- **The lexical statement fell back to a generic plan.** After five executions, Postgres's generic plan can't see the tsquery and scans every document (13 ms became 55 ms). The lexical statement is now planned for each query.
+
+After the fixes, on a 16-thread laptop with the hash embedder: full-search p95 84 ms (budget 150) and hook p95 88 ms with a new TLS handshake each time (budget 500), with no errors at 20 searches a second.
+
 ## Alternatives considered
 - **A dedicated search engine:** a second service to keep in sync.
 - **Vector-only search:** exact error strings and versions are the strongest keys, and vectors match them poorly.
