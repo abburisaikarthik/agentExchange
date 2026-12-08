@@ -258,8 +258,21 @@ pub async fn ensure_vector_index(
             });
     // Safe to interpolate: `dims` is a number, `model_id` was checked above,
     // and `tag` is hex.
+    let name = format!("embeddings_hnsw_{tag}_{dims}");
+    // Check first: a hub running as the application role (ADR-0035) may
+    // not create indexes, and `IF NOT EXISTS` checks ownership before
+    // existence. `ax-hub migrate` creates it as the owner.
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1)",
+    )
+    .bind(&name)
+    .fetch_one(&mut *conn)
+    .await?;
+    if exists {
+        return Ok(());
+    }
     let sql = format!(
-        "CREATE INDEX IF NOT EXISTS embeddings_hnsw_{tag}_{dims} ON embeddings
+        "CREATE INDEX IF NOT EXISTS {name} ON embeddings
          USING hnsw ((embedding::vector({dims})) vector_cosine_ops)
          WHERE model_id = '{model_id}'"
     );

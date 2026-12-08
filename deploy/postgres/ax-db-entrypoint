@@ -13,6 +13,10 @@
 #                      restore into it first (see ax-restore); unset for a
 #                      normal start
 #   AX_RESTORE_SET     the backup set to restore (default: the newest)
+#   AX_DB_APP_ROLE     the role the hub connects as (default ax_hub): the
+#                      only role let in over TCP, to POSTGRES_DB, with a
+#                      password (ADR-0035); the superuser (POSTGRES_USER)
+#                      gets in only over the local socket
 set -euo pipefail
 
 ax-pgbackrest-config
@@ -50,6 +54,36 @@ if [ "${1:-}" = postgres ]; then
 		exit 1
 		;;
 	esac
+fi
+
+if [ "${1:-}" = postgres ]; then
+	# Client authentication (ADR-0035) from a file outside the data
+	# directory, so a restored backup gets the same rules. Containers
+	# that mount the socket volume (backups, `ax-hub migrate`) are the
+	# superuser's boundary.
+	hba=/etc/postgresql/ax_pg_hba.conf
+	superuser=${POSTGRES_USER:-postgres}
+	database=${POSTGRES_DB:-$superuser}
+	app_role=${AX_DB_APP_ROLE:-ax_hub}
+	for name in "$superuser" "$database" "$app_role"; do
+		[[ $name =~ ^[a-z_][a-z0-9_]*$ ]] || {
+			echo "ax-db-entrypoint: $name: use lower-case letters, digits and _" >&2
+			exit 1
+		}
+	done
+	install -d -m 0755 /etc/postgresql
+	{
+		echo "# Written by ax-db-entrypoint at every start (ADR-0035)."
+		echo "# TYPE DATABASE USER ADDRESS METHOD"
+		echo "local all $superuser trust"
+		echo "local all all reject"
+		echo "host $database $app_role all scram-sha-256"
+		echo "host all all all reject"
+	} >"$hba"
+	chown postgres:postgres "$hba"
+	chmod 0640 "$hba"
+	shift
+	set -- postgres -c "hba_file=$hba" -c password_encryption=scram-sha-256 "$@"
 fi
 
 exec docker-entrypoint.sh "$@"

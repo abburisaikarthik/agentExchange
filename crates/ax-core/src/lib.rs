@@ -12,6 +12,7 @@ mod auth;
 mod commands;
 mod error;
 pub mod events;
+pub mod integrity;
 pub mod net;
 mod owner;
 mod pipeline;

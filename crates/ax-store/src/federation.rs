@@ -718,3 +718,26 @@ pub async fn advance_cursor(
         .await?;
     Ok(done.rows_affected() == 1)
 }
+
+/// Every pinned key of every peer, with the peer's hub ID, for
+/// re-verifying stored revisions (ADR-0035). A hub pinned by several
+/// owners appears once per owner.
+///
+/// # Errors
+/// Database errors, or a stored key that doesn't parse.
+pub async fn all_pinned_keys(conn: &mut PgConnection) -> Result<Vec<(String, HubKey)>> {
+    let rows = sqlx::query(
+        "SELECT p.hub_id, k.key_id, k.public_key, k.valid_from, k.valid_to, k.revoked_at
+         FROM peer_keys k JOIN peers p ON p.id = k.peer_id
+         ORDER BY p.hub_id, k.valid_from, k.key_id",
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let hub_id: String = r.try_get("hub_id")?;
+            let key = peer_key(r, &hub_id)?;
+            Ok((hub_id, key))
+        })
+        .collect()
+}

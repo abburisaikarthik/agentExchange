@@ -1223,7 +1223,7 @@
     },
     {
       "type": "row",
-      "title": "Storage and backups",
+      "title": "Storage, backups and integrity",
       "id": 21,
       "collapsed": false,
       "gridPos": {
@@ -1245,7 +1245,7 @@
       },
       "gridPos": {
         "h": 8,
-        "w": 8,
+        "w": 6,
         "x": 0,
         "y": 37
       },
@@ -1313,8 +1313,8 @@
       },
       "gridPos": {
         "h": 8,
-        "w": 8,
-        "x": 8,
+        "w": 6,
+        "x": 6,
         "y": 37
       },
       "targets": [
@@ -1381,8 +1381,8 @@
       },
       "gridPos": {
         "h": 8,
-        "w": 8,
-        "x": 16,
+        "w": 6,
+        "x": 12,
         "y": 37
       },
       "targets": [
@@ -1430,9 +1430,68 @@
       }
     },
     {
+      "type": "timeseries",
+      "title": "Stored history",
+      "id": 25,
+      "description": "Revisions the hub's daily integrity check read, by result: verified, of other hubs whose keys it doesn't hold, or failed. Failed must stay 0 (AxIntegrityFailure).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 37
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (ax_integrity_state) (ax_integrity_revisions)",
+          "legendFormat": "{{ax_integrity_state}}",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            },
+            "axisSoftMin": 0
+          },
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
       "type": "row",
       "title": "Host",
-      "id": 25,
+      "id": 26,
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -1445,7 +1504,7 @@
     {
       "type": "timeseries",
       "title": "CPU",
-      "id": 26,
+      "id": 27,
       "description": "Share of the host's CPU time not idle.",
       "datasource": {
         "type": "prometheus",
@@ -1505,7 +1564,7 @@
     {
       "type": "timeseries",
       "title": "Load",
-      "id": 27,
+      "id": 28,
       "description": "The host's 1-minute load average.",
       "datasource": {
         "type": "prometheus",
@@ -1564,7 +1623,7 @@
     {
       "type": "timeseries",
       "title": "Memory",
-      "id": 28,
+      "id": 29,
       "description": "Share of the host's memory in use. Alert above 90%.",
       "datasource": {
         "type": "prometheus",
@@ -1624,7 +1683,7 @@
     {
       "type": "timeseries",
       "title": "Disk",
-      "id": 29,
+      "id": 30,
       "description": "Share of each filesystem in use. Alert above 85%.",
       "datasource": {
         "type": "prometheus",
@@ -1684,7 +1743,7 @@
     {
       "type": "timeseries",
       "title": "Network",
-      "id": 30,
+      "id": 31,
       "description": "The host's network traffic, excluding loopback.",
       "datasource": {
         "type": "prometheus",

@@ -14,6 +14,7 @@ pub mod outbox;
 pub mod owner_auth;
 pub mod quarantine;
 pub mod records;
+pub mod roles;
 pub mod search;
 pub mod seeds;
 pub mod signals;
@@ -56,6 +57,10 @@ pub enum StoreError {
     /// envelope, unexpected value).
     #[error("corrupt data: {0}")]
     Corrupt(String),
+    /// The database schema isn't the one this build expects: migrations
+    /// are pending, or the database is newer than this build.
+    #[error("{0}")]
+    Schema(String),
 }
 
 impl From<sqlx::Error> for StoreError {
@@ -134,6 +139,56 @@ impl Store {
     /// A migration failed or an applied migration was changed.
     pub async fn migrate(&self) -> Result<()> {
         MIGRATOR.run(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Check, without changing anything, that every migration this build
+    /// embeds has been applied, unchanged, and none it doesn't know: for a
+    /// hub that runs without the right to migrate (ADR-0035).
+    ///
+    /// # Errors
+    /// [`StoreError::Schema`] naming what differs, or database errors.
+    pub async fn check_migrated(&self) -> Result<()> {
+        let applied: Vec<(i64, Vec<u8>, bool)> = match sqlx::query_as(
+            "SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version",
+        )
+        .fetch_all(&self.pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42P01") => {
+                return Err(StoreError::Schema(
+                    "the database has no schema yet: run `ax-hub migrate` first".into(),
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let pending: Vec<i64> = MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+            .filter(|m| !applied.iter().any(|(v, _, ok)| *v == m.version && *ok))
+            .map(|m| m.version)
+            .collect();
+        if !pending.is_empty() {
+            return Err(StoreError::Schema(format!(
+                "migrations {pending:?} are not applied: run `ax-hub migrate` first"
+            )));
+        }
+        for (version, checksum, _) in &applied {
+            match MIGRATOR.iter().find(|m| m.version == *version) {
+                None => {
+                    return Err(StoreError::Schema(format!(
+                        "the database has migration {version}, which this build doesn't know:                          it was migrated by a newer hub"
+                    )));
+                }
+                Some(m) if m.checksum.as_ref() != checksum.as_slice() => {
+                    return Err(StoreError::Schema(format!(
+                        "migration {version} was changed after it was applied"
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
         Ok(())
     }
 

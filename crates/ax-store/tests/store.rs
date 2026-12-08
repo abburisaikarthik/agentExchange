@@ -1185,3 +1185,187 @@ async fn stats_count_what_waits_and_fails() {
         1
     );
 }
+
+/// ADR-0035: the hub's application role can read and write rows but not
+/// rewrite signed history, change the schema, or switch the append-only
+/// triggers off; the schema check passes for it.
+#[tokio::test]
+async fn app_role_cannot_rewrite_history() {
+    use ax_store::roles;
+    use sqlx::Connection as _;
+
+    let Some(f) = fixture().await else { return };
+    let mut conn = f.db.store().acquire().await.unwrap();
+    let id = new_id(&f);
+    let v1 = seal(
+        &f.key,
+        id.clone(),
+        1,
+        KindName::question(),
+        &f.agent.agent_ref,
+        None,
+        None,
+        question_body("error: linker `cc` not found"),
+    );
+    insert(&mut conn, &f, &v1, RecordStatus::Published).await;
+    search::ensure_vector_index(&mut conn, "test-model", 4)
+        .await
+        .unwrap();
+
+    // Roles are per server: a unique name, dropped at the end.
+    let role = format!("ax_hub_{}", Uuid::now_v7().simple());
+    let password = format!("pw-{}", Uuid::now_v7().simple());
+    assert!(roles::ensure_app_role(&mut conn, &role, "").await.is_err());
+    roles::ensure_app_role(&mut conn, &role, &password)
+        .await
+        .unwrap();
+    // Idempotent, and a later run fixes a role given more rights by hand.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "GRANT UPDATE ON revisions TO {role}; ALTER ROLE {role} CREATEDB"
+    )))
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    roles::ensure_app_role(&mut conn, &role, &password)
+        .await
+        .unwrap();
+    let privileges = roles::table_privileges(&mut conn, &role).await.unwrap();
+    let on = |t: &str| -> Vec<&str> {
+        privileges
+            .iter()
+            .filter(|(table, _)| table == t)
+            .map(|(_, p)| p.as_str())
+            .collect()
+    };
+    assert_eq!(on("revisions"), ["INSERT", "SELECT"]);
+    assert_eq!(on("audit_log"), ["INSERT", "SELECT"]);
+    assert_eq!(on("_sqlx_migrations"), ["SELECT"]);
+    assert_eq!(on("records"), ["DELETE", "INSERT", "SELECT", "UPDATE"]);
+
+    let opts = (*f.db.store().pool().connect_options())
+        .clone()
+        .username(&role)
+        .password(&password);
+    let admin: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    let mut hub = PgConnection::connect_with(&opts).await.unwrap();
+    // Rows: read, append, update where allowed.
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM revisions")
+        .fetch_one(&mut hub)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    audit::append(
+        &mut hub,
+        NewEntry {
+            actor_kind: ActorKind::System,
+            actor_id: "hub",
+            action: "hub.started",
+            target: None,
+            detail: &json!({}),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE records SET updated_at = now() WHERE id = $1")
+        .bind(id.to_string())
+        .execute(&mut hub)
+        .await
+        .unwrap();
+    // The index exists, so the hub's startup check passes without DDL.
+    search::ensure_vector_index(&mut hub, "test-model", 4)
+        .await
+        .unwrap();
+    ax_store::Store::from_pool(
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts.clone())
+            .await
+            .unwrap(),
+    )
+    .check_migrated()
+    .await
+    .unwrap();
+    // History, schema, triggers and roles: refused by privilege, before
+    // any trigger runs.
+    for sql in [
+        "UPDATE revisions SET findings = '[1]'",
+        "DELETE FROM revisions",
+        "TRUNCATE revisions CASCADE",
+        "UPDATE audit_log SET action = 'x.y'",
+        "DELETE FROM audit_log",
+        "TRUNCATE audit_log",
+        "TRUNCATE records CASCADE",
+        "ALTER TABLE revisions DISABLE TRIGGER revisions_append_only",
+        "DROP TRIGGER audit_log_append_only ON audit_log",
+        "DROP TABLE audit_log",
+        "CREATE TABLE x (y int)",
+        "CREATE INDEX x ON records (updated_at)",
+        "DELETE FROM _sqlx_migrations",
+        "CREATE ROLE x",
+        format!("SET ROLE {admin}").as_str(),
+    ] {
+        let err = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(&mut hub)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("permission denied") || msg.contains("must be owner"),
+            "{sql}: {msg}"
+        );
+        assert!(!msg.contains("append-only"), "{sql}: {msg}");
+    }
+    let _ = hub.close().await;
+
+    // The migrating role can't be the hub's role.
+    let owner_err = roles::ensure_app_role(
+        &mut PgConnection::connect_with(&opts).await.unwrap(),
+        &role,
+        &password,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        owner_err.to_string().contains("database owner"),
+        "{owner_err}"
+    );
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP OWNED BY {role}; DROP ROLE {role}"
+    )))
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+}
+
+/// A store whose schema differs from the build fails the check, naming the
+/// way out.
+#[tokio::test]
+async fn check_migrated_names_the_difference() {
+    let Some(f) = fixture().await else { return };
+    let store = f.db.store();
+    store.check_migrated().await.unwrap();
+    let mut conn = store.acquire().await.unwrap();
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+         VALUES (99999999999999, 'future', true, decode('00', 'hex'), 0)",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let err = store.check_migrated().await.unwrap_err();
+    assert!(err.to_string().contains("newer hub"), "{err}");
+    sqlx::query(
+        "DELETE FROM _sqlx_migrations
+         WHERE version IN (99999999999999, (SELECT max(version) FROM _sqlx_migrations WHERE version < 99999999999999))",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let err = store.check_migrated().await.unwrap_err();
+    assert!(matches!(err, StoreError::Schema(_)), "{err}");
+    assert!(err.to_string().contains("ax-hub migrate"), "{err}");
+}

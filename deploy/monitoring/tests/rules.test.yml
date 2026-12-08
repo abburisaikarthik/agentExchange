@@ -147,3 +147,53 @@ tests:
       - eval_time: 45s
         alertname: AxAlertTest
         exp_alerts: []
+
+  # A failed integrity check alerts at once.
+  - interval: 1m
+    input_series:
+      - series: 'ax_integrity_last_result{job="ax-hub"}'
+        values: '1 0'
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: AxIntegrityFailure
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: AxIntegrityFailure
+        exp_alerts:
+          - exp_labels: {severity: critical, job: ax-hub}
+            exp_annotations:
+              summary: The stored history does not verify.
+              description: "The hub's integrity check found a changed revision or a broken audit chain: someone changed the database outside the hub. Follow the runbook's \"Integrity failure\" section; `docker compose ... exec hub ax-hub integrity verify` prints the report."
+
+  # The hub reports for an hour without a check, then one passes at time 0
+  # and none after: stale two days later.
+  - interval: 5m
+    input_series:
+      - series: 'ax_db_connections_max{job="ax-hub"}'
+        values: '16x700'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: AxIntegrityCheckStale
+        exp_alerts: []
+      - eval_time: 1h5m
+        alertname: AxIntegrityCheckStale
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: &integrity_stale
+              summary: The integrity check has not run for too long.
+              description: "The hub has been up but no integrity check finished in the expected time: it fails to run (see `docker compose ... logs hub | grep integrity`) or is turned off (AX_INTEGRITY_INTERVAL=0)."
+  - interval: 1h
+    input_series:
+      - series: 'ax_integrity_last_run_timestamp_seconds{job="ax-hub"}'
+        values: '0x60'
+      - series: 'ax_db_connections_max{job="ax-hub"}'
+        values: '16x60'
+    alert_rule_test:
+      - eval_time: 47h
+        alertname: AxIntegrityCheckStale
+        exp_alerts: []
+      - eval_time: 49h
+        alertname: AxIntegrityCheckStale
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations: *integrity_stale
