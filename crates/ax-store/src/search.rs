@@ -325,6 +325,16 @@ pub async fn lexical(
     hits(&rows)
 }
 
+/// The number of search documents.
+///
+/// # Errors
+/// Database errors.
+pub async fn doc_count(conn: &mut PgConnection) -> Result<i64> {
+    Ok(sqlx::query_scalar("SELECT count(*) FROM search_docs")
+        .fetch_one(conn)
+        .await?)
+}
+
 /// Rebuild `search_terms` from the documents (a full scan; seconds at a
 /// million documents). Returns the number of documents.
 ///
