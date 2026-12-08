@@ -27,6 +27,11 @@ allow = [
   "MPL-2.0",
   "CDLA-Permissive-2.0",
 ]
+# libFuzzer's runtime is under the NCSA licence (permissive, OSI approved).
+# Only the fuzz targets (fuzz/, never shipped) link it.
+exceptions = [
+  { crate = "libfuzzer-sys", allow = ["NCSA"] },
+]
 
 [licenses.private]
 # Our own crates are checked by the license-split rules below, not by the allow list.

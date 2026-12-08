@@ -355,6 +355,10 @@ jobs:
   fuzz:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # The prebuilt cargo-fuzz is a musl binary and would default to its own
+      # target, which has no sanitizer support.
+      FUZZ_TARGET: x86_64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
@@ -371,13 +375,13 @@ jobs:
         run: cargo fmt --check
       - name: Build the targets
         working-directory: fuzz
-        run: cargo fuzz build -O
+        run: cargo fuzz build -O --target "$FUZZ_TARGET"
       - name: Fuzz each target for 60 seconds
         working-directory: fuzz
         run: |
           for target in $(cargo fuzz list); do
             echo "::group::$target"
-            cargo fuzz run -O "$target" -- -max_total_time=60 -rss_limit_mb=4096
+            cargo fuzz run -O --target "$FUZZ_TARGET" "$target" -- -max_total_time=60 -rss_limit_mb=4096
             echo "::endgroup::"
           done
       - uses: actions/upload-artifact@v4
