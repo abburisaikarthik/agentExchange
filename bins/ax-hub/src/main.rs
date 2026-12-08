@@ -47,6 +47,8 @@ use zeroize::Zeroizing;
 
 /// How often the embedding worker sweeps without a signal.
 const INDEX_SWEEP: Duration = Duration::from_secs(60);
+/// How often the term-statistics worker counts the search documents.
+const TERM_STATS_CHECK: Duration = Duration::from_secs(60);
 /// How often the hub's state gauges are read, when telemetry is on.
 const STATE_GAUGES: Duration = Duration::from_secs(30);
 
@@ -849,7 +851,7 @@ async fn serve(args: Serve, telemetry: bool) -> Result<(), BoxError> {
     Ok(())
 }
 
-/// The embedding, webhook, and pull workers, and the state gauges when
+/// The embedding, term-statistics, webhook, and pull workers, and the state gauges when
 /// `gauges` is given; all stop on `shutdown`.
 fn spawn_workers(
     hub: &Arc<Hub>,
@@ -861,6 +863,10 @@ fn spawn_workers(
     let (h, stop) = (Arc::clone(hub), shutdown.clone());
     workers.push(tokio::spawn(async move {
         h.run_indexer(INDEX_SWEEP, stop.cancelled()).await;
+    }));
+    let (h, stop) = (Arc::clone(hub), shutdown.clone());
+    workers.push(tokio::spawn(async move {
+        h.run_term_stats(TERM_STATS_CHECK, stop.cancelled()).await;
     }));
     let (h, stop) = (Arc::clone(hub), shutdown.clone());
     workers.push(tokio::spawn(async move {

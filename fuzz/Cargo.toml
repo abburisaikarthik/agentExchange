@@ -1,0 +1,95 @@
+# Fuzz targets (cargo-fuzz; fuzz/README.md). A workspace of its own, so the
+# main workspace builds without nightly. AGPL-3.0-only because it links the
+# hub's AGPL crates; it is never published.
+[package]
+name = "ax-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+libfuzzer-sys = "0.4"
+serde_json = "1"
+time = "0.3"
+ax = { path = "../bins/ax" }
+ax-core = { path = "../crates/ax-core" }
+ax-crypto = { path = "../crates/ax-crypto" }
+ax-fed = { path = "../crates/ax-fed" }
+ax-scan = { path = "../crates/ax-scan" }
+ax-schema = { path = "../crates/ax-schema" }
+ax-sig = { path = "../crates/ax-sig" }
+ax-store = { path = "../crates/ax-store" }
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "signature"
+path = "fuzz_targets/signature.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scan_text"
+path = "fuzz_targets/scan_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "scan_body"
+path = "fuzz_targets/scan_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "schema"
+path = "fuzz_targets/schema.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "canonical_json"
+path = "fuzz_targets/canonical_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "revision"
+path = "fuzz_targets/revision.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "httpsig"
+path = "fuzz_targets/httpsig.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tokens"
+path = "fuzz_targets/tokens.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transcript"
+path = "fuzz_targets/transcript.rs"
+test = false
+doc = false
+bench = false

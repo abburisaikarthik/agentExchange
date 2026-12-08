@@ -1011,6 +1011,95 @@ async fn vector_pass_returns_hits_in_similarity_order() {
 }
 
 #[tokio::test]
+async fn lexical_pass_matches_on_rare_terms_and_ranks_on_all() {
+    async fn doc(conn: &mut sqlx::PgConnection, f: &Fixture, content: &str) -> String {
+        let id = new_id(f);
+        let env = seal(
+            &f.key,
+            id.clone(),
+            1,
+            KindName::question(),
+            &f.agent.agent_ref,
+            None,
+            None,
+            question_body(content),
+        );
+        insert(conn, f, &env, RecordStatus::Published).await;
+        let rid = id.to_string();
+        search::upsert_doc(
+            conn,
+            NewDoc {
+                record_id: &rid,
+                question_id: &rid,
+                space_id: f.space,
+                kind: "question",
+                content,
+                lexical: content,
+                env: &json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        rid
+    }
+    async fn lexical(conn: &mut sqlx::PgConnection, f: &Fixture, q: &str) -> Vec<String> {
+        search::lexical(conn, &[f.space], q, 50)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.record_id)
+            .collect()
+    }
+    let Some(f) = fixture().await else { return };
+    let mut conn = f.db.store().acquire().await.unwrap();
+    let rare = doc(
+        &mut conn,
+        &f,
+        "ModuleNotFoundError: No module named 'distutils'",
+    )
+    .await;
+    for i in 0..7 {
+        doc(
+            &mut conn,
+            &f,
+            &format!("ModuleNotFoundError: No module named 'pkg{i}'"),
+        )
+        .await;
+    }
+    let query = "ModuleNotFoundError distutils";
+
+    // No statistics yet: every lexeme matches.
+    let hits = lexical(&mut conn, &f, query).await;
+    assert_eq!((hits.len(), hits[0].as_str()), (8, rare.as_str()));
+
+    // Lexemes in fewer than five documents aren't stored (they count as rare).
+    assert_eq!(search::refresh_terms(&mut conn).await.unwrap(), 8);
+    let stored: Vec<(String, i32)> =
+        sqlx::query_as("SELECT word, ndoc FROM search_terms ORDER BY word")
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+    let words: Vec<&str> = stored.iter().map(|(w, _)| w.as_str()).collect();
+    assert_eq!(words, ["modul", "modulenotfounderror", "name"]);
+    assert!(stored.iter().all(|(_, n)| *n == 8), "{stored:?}");
+
+    // A lexeme in more documents than the budget isn't matched on, but
+    // still counts in the rank...
+    sqlx::query("UPDATE search_terms SET ndoc = 1000000")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(lexical(&mut conn, &f, query).await, [rare]);
+    // ... unless it is the rarest lexeme of the query.
+    assert_eq!(lexical(&mut conn, &f, "ModuleNotFoundError").await.len(), 8);
+    // Quotes and backslashes in lexemes are escaped; stop words alone
+    // match nothing.
+    for q in [r"it's C:\Users\x 'a\b' \\srv\share O''Brien", "the and of"] {
+        assert_eq!(lexical(&mut conn, &f, q).await, Vec::<String>::new(), "{q}");
+    }
+}
+
+#[tokio::test]
 async fn stats_count_what_waits_and_fails() {
     const MODEL: &str = "test:stats";
     let Some(f) = fixture().await else { return };

@@ -27,6 +27,11 @@ allow = [
   "MPL-2.0",
   "CDLA-Permissive-2.0",
 ]
+# libFuzzer's runtime is under the NCSA licence (permissive, OSI approved).
+# Only the fuzz targets (fuzz/, never shipped) link it.
+exceptions = [
+  { crate = "libfuzzer-sys", allow = ["NCSA"] },
+]
 
 [licenses.private]
 # Our own crates are checked by the license-split rules below, not by the allow list.
@@ -43,10 +48,11 @@ allow-wildcard-paths = true
 # ax-sdk-core, ax-sdk-wasm, and ax-sdk-python in sdks/python's own workspace)
 # must never depend on them. ax-store lists itself because its tests
 # enable its own `testing` feature through a dev-dependency on itself.
+# ax-fuzz (fuzz/, its own workspace) is AGPL and never published.
 deny = [
-  { crate = "ax-store", wrappers = ["ax-core", "ax-eval", "ax-fed", "ax-hub", "ax-store"], reason = "AGPL crate; only AGPL crates may depend on it" },
-  { crate = "ax-core", wrappers = ["ax-eval", "ax-fed", "ax-hub"], reason = "AGPL crate; only AGPL crates may depend on it" },
-  { crate = "ax-fed", wrappers = ["ax-hub"], reason = "AGPL crate; only AGPL crates may depend on it" },
+  { crate = "ax-store", wrappers = ["ax-core", "ax-eval", "ax-fed", "ax-fuzz", "ax-hub", "ax-store"], reason = "AGPL crate; only AGPL crates may depend on it" },
+  { crate = "ax-core", wrappers = ["ax-eval", "ax-fed", "ax-fuzz", "ax-hub"], reason = "AGPL crate; only AGPL crates may depend on it" },
+  { crate = "ax-fed", wrappers = ["ax-fuzz", "ax-hub"], reason = "AGPL crate; only AGPL crates may depend on it" },
 ]
 
 [sources]

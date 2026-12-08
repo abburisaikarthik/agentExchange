@@ -111,6 +111,26 @@ fn evidence(kind: &str, source: &str, worked: i64, failed: i64, partial: i64) ->
     }
 }
 
+/// When the term-statistics worker rebuilds `search_terms`: at start, when
+/// the number of search documents moves by a tenth (at least
+/// [`TERMS_MIN_CHANGE`]), and every [`TERMS_MAX_AGE`] for edits.
+#[derive(Debug, Default)]
+struct TermStats {
+    at: Option<std::time::Instant>,
+    docs: i64,
+}
+
+const TERMS_MIN_CHANGE: i64 = 200;
+const TERMS_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+impl TermStats {
+    fn due(&self, docs: i64) -> bool {
+        let Some(at) = self.at else { return true };
+        (docs - self.docs).abs() >= (self.docs / 10).max(TERMS_MIN_CHANGE)
+            || at.elapsed() >= TERMS_MAX_AGE
+    }
+}
+
 #[derive(Debug, Default)]
 struct Candidate {
     question_id: String,
@@ -402,6 +422,48 @@ impl Hub {
                 () = tokio::time::sleep(sweep) => {}
             }
         }
+    }
+
+    /// The term-statistics worker: every `check`, count the search
+    /// documents, and rebuild the lexical pass's `search_terms`
+    /// (`search::refresh_terms`) at start, when the count has moved by a
+    /// tenth, and hourly. Runs until `shutdown` resolves; errors are logged
+    /// and retried at the next check.
+    pub async fn run_term_stats(
+        &self,
+        check: std::time::Duration,
+        shutdown: impl Future<Output = ()>,
+    ) {
+        let mut stats = TermStats::default();
+        tokio::pin!(shutdown);
+        loop {
+            if let Err(e) = self.term_stats_step(&mut stats).await {
+                tracing::warn!(error = %e, "refreshing search term statistics failed; retrying later");
+            }
+            tokio::select! {
+                () = &mut shutdown => return,
+                () = tokio::time::sleep(check) => {}
+            }
+        }
+    }
+
+    async fn term_stats_step(&self, stats: &mut TermStats) -> Result<()> {
+        let mut conn = self.store.acquire().await?;
+        let docs = search::doc_count(&mut conn).await?;
+        if stats.due(docs) {
+            let started = std::time::Instant::now();
+            let docs = search::refresh_terms(&mut conn).await?;
+            tracing::debug!(
+                docs,
+                seconds = started.elapsed().as_secs_f64(),
+                "refreshed search term statistics"
+            );
+            *stats = TermStats {
+                at: Some(std::time::Instant::now()),
+                docs,
+            };
+        }
+        Ok(())
     }
 
     async fn embed_query(&self, query: &str) -> Option<Vec<f32>> {
@@ -749,6 +811,31 @@ pub(crate) fn question_query(body: &Value) -> Option<(String, kinds::Env)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn term_stats_refresh_at_start_on_a_tenth_and_hourly() {
+        assert!(TermStats::default().due(0));
+        let now = std::time::Instant::now();
+        let stats = TermStats {
+            at: Some(now),
+            docs: 100_000,
+        };
+        assert!(!stats.due(100_000));
+        assert!(!stats.due(109_999));
+        assert!(stats.due(110_000));
+        assert!(stats.due(90_000));
+        let small = TermStats {
+            at: Some(now),
+            docs: 50,
+        };
+        assert!(!small.due(249));
+        assert!(small.due(250));
+        let old = TermStats {
+            at: now.checked_sub(TERMS_MAX_AGE),
+            docs: 10,
+        };
+        assert!(old.due(10));
+    }
 
     #[test]
     fn wilson_orders_evidence() {
