@@ -1,0 +1,241 @@
+# Releases (ADR-0036). Pushing a tag vX.Y.Z (the workspace version)
+# publishes:
+#   - the hub and database images to GHCR, with an SBOM and provenance
+#     attached, signed with cosign (keyless, this workflow's identity);
+#   - the `ax` CLI for Linux, macOS, and Windows, with SHA-256 sums, an
+#     SBOM, and a Sigstore bundle per file;
+#   - a GitHub release with all of it.
+# Servers then move to the release with deploy/scripts/update.sh, which
+# checks the image signatures.
+#
+# A pull request that changes this file runs it as a dry run: everything
+# is built and the CLI smoke-tested; nothing is pushed, signed, or
+# released.
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  pull_request:
+    paths: [.github/workflows/release.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io/abburisaikarthik
+  # Only a tag publishes.
+  PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  # The tag must name the workspace version, so `ax --version`, the image
+  # labels, and the release agree.
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          tag=${GITHUB_REF_NAME}
+          want=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          [ -n "$want" ] || { echo "::error::no workspace version in Cargo.toml"; exit 1; }
+          [ "$PUBLISH" = true ] || tag=v$want
+          [ "$tag" = "v$want" ] || {
+            echo "::error::tag $tag does not match the workspace version $want (bump [workspace.package] version first)"
+            exit 1
+          }
+          echo "version=$want" >>"$GITHUB_OUTPUT"
+
+  images:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: agentexchange-hub
+            context: .
+            file: deploy/Dockerfile
+          - name: agentexchange-db
+            context: deploy/postgres
+            file: deploy/postgres/Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: env.PUBLISH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/amd64
+          push: ${{ env.PUBLISH == 'true' }}
+          tags: ${{ env.REGISTRY }}/${{ matrix.name }}:v${{ needs.check.outputs.version }}
+          build-args: |
+            VERSION=v${{ needs.check.outputs.version }}
+            REVISION=${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=v${{ needs.check.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          # SBOM and SLSA provenance, attached to the image in the registry.
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha,scope=release-${{ matrix.name }}
+          cache-to: type=gha,scope=release-${{ matrix.name }},mode=max
+      - uses: sigstore/cosign-installer@v3
+        if: env.PUBLISH == 'true'
+      # Keyless: the signature names this workflow and tag; update.sh and
+      # the runbook check exactly that.
+      - name: Sign
+        if: env.PUBLISH == 'true'
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ matrix.name }}@${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "$IMAGE"
+      - name: Verify
+        if: env.PUBLISH == 'true'
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ matrix.name }}:${{ github.ref_name }}
+        run: |
+          cosign verify "$IMAGE" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "${{ github.server_url }}/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}" >/dev/null
+      - run: echo "${{ matrix.name }}@${{ steps.build.outputs.digest }}" >"digest-${{ matrix.name }}.txt"
+        if: env.PUBLISH == 'true'
+      - uses: actions/upload-artifact@v4
+        if: env.PUBLISH == 'true'
+        with:
+          name: digest-${{ matrix.name }}
+          path: digest-${{ matrix.name }}.txt
+
+  binaries:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          # Cross-built on Apple silicon; not run there.
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked -p ax --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          name=ax-v${VERSION}-$TARGET
+          mkdir -p "dist/$name"
+          cp README.md LICENSES/MIT.txt LICENSES/Apache-2.0.txt "dist/$name/"
+          if [[ $TARGET == *windows* ]]; then
+            cp "target/$TARGET/release/ax.exe" "dist/$name/"
+            (cd dist && 7z a -bd "$name.zip" "$name" >/dev/null)
+            echo "FILE=dist/$name.zip" >>"$GITHUB_ENV"
+          else
+            cp "target/$TARGET/release/ax" "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+            echo "FILE=dist/$name.tar.gz" >>"$GITHUB_ENV"
+          fi
+      - name: Smoke test
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          bin=target/$TARGET/release/ax
+          if [[ $TARGET == *windows* ]]; then bin=$bin.exe; fi
+          "$bin" --version | grep -qF "$VERSION"
+      - uses: sigstore/cosign-installer@v3
+        if: env.PUBLISH == 'true'
+      - name: Sign
+        if: env.PUBLISH == 'true'
+        shell: bash
+        run: cosign sign-blob --yes --bundle "$FILE.sigstore.json" "$FILE" >/dev/null
+      - uses: actions/upload-artifact@v4
+        if: env.PUBLISH == 'true'
+        with:
+          name: ax-${{ matrix.target }}
+          path: |
+            ${{ env.FILE }}
+            ${{ env.FILE }}.sigstore.json
+
+  release:
+    needs: [check, images, binaries]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SBOM of the CLI's dependencies
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: dist/ax-${{ github.ref_name }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum ax-* | grep -v '\.sigstore\.json$' >SHA256SUMS
+          cat digest-*.txt >IMAGES
+          rm digest-*.txt
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign the checksums
+        working-directory: dist
+        run: cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS >/dev/null
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          {
+            echo "Images (signed with cosign; verify with deploy/scripts/update.sh or the runbook):"
+            echo
+            sed 's/^/    ghcr.io\/abburisaikarthik\//' dist/IMAGES
+            echo
+            echo "Upgrade a server: \`deploy/scripts/update.sh $TAG\` (docs/runbooks/production.md, Upgrades)."
+          } >notes.md
+          gh release create "$TAG" --title "$TAG" --notes-file notes.md --verify-tag dist/*

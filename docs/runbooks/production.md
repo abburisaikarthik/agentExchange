@@ -120,15 +120,22 @@ It stops the hub, the backup scheduler, and Postgres, then rewrites the data dir
 On a new server, follow the manual steps of "First deploy" (not `setup.sh`, which starts an empty hub). Use the **same `deploy/secrets/`** (from your offline copy) and the same repository settings, skip `init-secrets.sh`, and run `restore.sh` before the first `up`. `restore.sh` starts the stack itself.
 
 ## Upgrades
-Take a backup, update the checkout (its `deploy/` files go with the release), change `AX_VERSION` in `deploy/prod.env`, add any secret the new version needs, then pull and restart:
+Releases are tags `vX.Y.Z`. Each publishes signed images to GHCR and signed `ax` binaries on the GitHub release (ADR-0036). On the server:
 ```sh
-axc exec backup ax-backup incr
-git pull
-deploy/scripts/init-secrets.sh      # creates only missing secrets; keeps the rest
-axc pull && axc up -d --wait --remove-orphans
-deploy/scripts/smoke-test.sh
+deploy/scripts/update.sh v0.2.0             # pull the release's images
+deploy/scripts/update.sh v0.2.0 --build     # or build that release here (arm64 hosts)
+deploy/scripts/update.sh --branch master    # or rebuild from a branch's head (AX_VERSION=local)
 ```
-The `migrate` service applies any new migrations, as the database owner, before the hub starts (the hub itself runs as a role that can't change the schema, ADR-0035); `axc logs migrate` shows what it did. To roll back, set the old version again. If a migration ran, restore the backup taken before the upgrade: an older hub refuses to start on a database migrated by a newer one.
+It takes an incremental backup, checks out the tag (its `deploy/` files go with the release), sets `AX_VERSION`, creates any secret the new version needs, pulls or builds, and restarts. It then runs the smoke test. It refuses a checkout with local changes; keep yours in `deploy/prod.env`, `deploy/local/`, and `AX_COMPOSE_OVERRIDE`, which git ignores. On failure it prints the commands that go back to the previous version.
+
+With [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) installed, `update.sh` refuses images whose signature doesn't come from this repository's release workflow at that tag. To check by hand:
+```sh
+cosign verify ghcr.io/abburisaikarthik/agentexchange-hub:v0.2.0   --certificate-oidc-issuer https://token.actions.githubusercontent.com   --certificate-identity https://github.com/abburisaikarthik/agentExchange/.github/workflows/release.yml@refs/tags/v0.2.0
+cosign verify-blob --bundle ax-v0.2.0-x86_64-unknown-linux-gnu.tar.gz.sigstore.json   --certificate-oidc-issuer https://token.actions.githubusercontent.com   --certificate-identity https://github.com/abburisaikarthik/agentExchange/.github/workflows/release.yml@refs/tags/v0.2.0   ax-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+```
+The `migrate` service applies any new migrations, as the database owner, before the hub starts (the hub itself runs as a role that can't change the schema, ADR-0035); `axc logs migrate` shows what it did. To roll back, run `update.sh` with the old version. If a migration ran, restore the backup taken before the upgrade instead: an older hub refuses to start on a database migrated by a newer one.
+
+To release (maintainers): bump `[workspace.package] version` in `Cargo.toml` in a pull request, merge it, then tag that commit `vX.Y.Z` and push the tag. The first time, make the two GHCR packages public in their package settings, or give servers a read-only token (`docker login ghcr.io`).
 
 ## The database and its roles
 The hub connects to Postgres as `ax_hub`, a role that owns nothing: it can read and write rows but can't change the schema, and can only read and add to signed revisions and the audit log. The superuser (`ax`) can connect only over the database's local socket. `ax-hub migrate` runs as the `migrate` service before every start of the hub: it applies migrations, creates the search index, and creates `ax_hub` (with the `db_password` secret) and resets its privileges (ADR-0035).
