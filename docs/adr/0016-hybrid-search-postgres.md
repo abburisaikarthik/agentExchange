@@ -47,6 +47,8 @@ See [loadtest](../../loadtest/README.md): 50,000 solved problems (100,000 record
 
 After the fixes, on a 16-thread laptop with the hash embedder: full-search p95 84 ms (budget 150) and hook p95 88 ms with a new TLS handshake each time (budget 500), with no errors at 20 searches a second.
 
+In CI (the `Load test` workflow on a 4-vCPU GitHub runner, with the default granite embedder, so each query is also embedded): full-search p95 82 ms (p99 157 ms) and hook p95 182 ms (p99 276 ms). That was 3,600 searches in each mode, with no errors. The hub's own `/v1/search` p95 from Prometheus was 141 ms. It covers both modes, and its value is interpolated inside the 100 to 250 ms histogram bucket, so it is coarse. Both budgets hold with room to spare.
+
 ## Alternatives considered
 - **A dedicated search engine:** a second service to keep in sync.
 - **Vector-only search:** exact error strings and versions are the strongest keys, and vectors match them poorly.
