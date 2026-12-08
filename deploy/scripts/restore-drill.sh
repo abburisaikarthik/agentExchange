@@ -6,10 +6,13 @@
 #      database (drill-db), replaying the archived WAL after it (--target
 #      latest, the default) or stopping where the backup ended (--target
 #      backup). The copy archives nothing.
-#   2. Check the restored audit log holds the exact entry (sequence number
-#      and hash) recorded when the backup started, that its whole hash
-#      chain verifies (`ax-hub audit verify`), and that no records are
-#      missing compared with the backup's count.
+#   2. Migrate the copy to this version and set up the hub's role, as a
+#      real restore does (`ax-hub migrate`, ADR-0035). Check the restored
+#      audit log holds the exact entry (sequence number and hash) recorded
+#      when the backup started, that the stored history verifies (`ax-hub
+#      integrity verify`: the audit hash chain, and every revision's hash
+#      and signature), and that no records are missing compared with the
+#      backup's count.
 #   3. Start a hub on the copy with the production keys (drill-hub, on a
 #      network with no route out, so no webhook or peer pull leaves it),
 #      wait for it to be healthy, and check it has the production hub's ID.
@@ -49,8 +52,8 @@ fail() {
 }
 
 cleanup() {
-	compose --profile drill rm -sfv drill-hub drill-db >/dev/null 2>&1 || true
-	docker volume rm -f "${project}_drill-data" >/dev/null 2>&1 || true
+	compose --profile drill rm -sfv drill-hub drill-migrate drill-db >/dev/null 2>&1 || true
+	docker volume rm -f "${project}_drill-data" "${project}_drill-socket" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 # A copy left by an interrupted drill would be reused instead of restored.
@@ -87,15 +90,21 @@ if [ -n "$audit_seq" ]; then
 	[ "$got" = "$audit_head" ] ||
 		fail "audit entry $audit_seq is '${got:-missing}', the backup recorded $audit_head"
 fi
+AX_DRILL_TARGET=$target AX_DRILL_SET=$label \
+	compose --profile drill run --rm --no-deps -T drill-migrate >/dev/null ||
+	fail "ax-hub migrate failed on the restored copy (docker compose ... --profile drill logs drill-migrate)"
 verify=$(AX_DRILL_TARGET=$target AX_DRILL_SET=$label \
-	compose --profile drill run --rm --no-deps -T drill-hub audit verify) ||
-	fail "the audit chain does not verify"
-audit_entries=$(sed -n 's/.*"entries":\([0-9]*\).*/\1/p' <<<"$verify")
-[ -n "$audit_entries" ] || fail "unexpected audit verify output: $verify"
+	compose --profile drill run --rm --no-deps -T drill-hub integrity verify) ||
+	fail "the stored history does not verify: $verify"
+field() { sed -n "s/.*\"$1\":\([0-9]*\).*/\1/p" <<<"$verify"; }
+audit_entries=$(field audit_entries)
+verified=$(field verified)
+unverifiable=$(field unverifiable)
+[ -n "$audit_entries" ] && [ -n "$verified" ] || fail "unexpected integrity verify output: $verify"
 [ "$audit_entries" -ge "${audit_seq:-0}" ] || fail "the restored audit log has $audit_entries entries, fewer than the backup's $audit_seq"
 records=$(psql_drill "SELECT count(*) FROM records")
 [ "$records" -ge "${backup_records:-0}" ] || fail "$records records restored, the backup had $backup_records"
-log "audit chain verified ($audit_entries entries), $records records"
+log "history verified: $audit_entries audit entries, $verified revisions ($unverifiable of other hubs whose keys this hub doesn't hold); $records records"
 
 # 3. A hub on the copy.
 AX_DRILL_TARGET=$target AX_DRILL_SET=$label \

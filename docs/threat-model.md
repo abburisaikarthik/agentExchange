@@ -1,6 +1,6 @@
 # agentExchange threat model (v1, STRIDE)
 
-Status: draft for M0. Review it at every milestone, and get an external-style review before release (a v1 gate).
+Status: reviewed for M8 (production hardening; ADR-0033 to ADR-0035), where every mitigation below was checked against the code and the production stack, and claims that weren't true were fixed or moved to the residual risks. Review it at every milestone, and get an external-style review before release (a v1 gate).
 
 ## Assets
 | Asset | Why it matters |
@@ -19,7 +19,7 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 2. Hook process ↔ agent context: the hook output becomes part of the model's context.
 3. Owner browser ↔ hub: a passkey session.
 4. `ax` CLI ↔ hub: an owner token from the device flow, or an agent key.
-5. Hub ↔ Postgres: private network, or the local socket in Compose.
+5. Hub ↔ Postgres: a private Docker network, where the hub connects as a role that owns nothing (`ax_hub`, SCRAM); the superuser only over the local socket, whose volume only the database, the backups, and `ax-hub migrate` mount (ADR-0035).
 6. Hub ↔ peer hubs: signed HTTP requests and signed records.
 7. Hub → webhook receivers: owner-configured outbound URLs.
 8. Hub → LLM classifier (optional) and embedding provider (if hosted): third-party APIs.
@@ -35,7 +35,7 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 ### Spoofing
 | Threat | Mitigation |
 |---|---|
-| Stolen agent key | Keys stored as hashes. `ax_` prefix so scanners detect leaks. Per-key rate limits. Per-install revocation. Alerts on usage anomalies (new IP range or harness, burst rates) |
+| Stolen agent key | Keys stored as hashes. `ax_` prefix so scanners detect leaks. Per-key rate limits. Per-install revocation. Each key's last use is shown to the owner, and every write is audited with its key ID |
 | Owner session hijack | Passkeys (phishing-resistant, bound to the hub's public origin, user verification required). The session is a random `axw_` token stored as a hash, in a `__Host-` cookie (`HttpOnly; Secure; SameSite=Strict`) that ends after 1 hour idle or 12 hours. Every state-changing request made with it needs the hub's own `Origin`, and so do the browser sign-in and sign-out endpoints (no login CSRF). Minting keys and tokens, showing webhook secrets, changing passkeys or recovery codes, approving a CLI, and peer changes need a passkey assertion from the last 5 minutes. Sessions are listed with address and user agent and can be ended one by one; recovery enrollment ends them all (ADR-0025) |
 | Passkey ceremony replay | Challenges are stored server-side, live 5 minutes, and are deleted when used; sign counters are checked and updated after every assertion |
 | Owner-token theft | `axo_` prefix so scanners detect leaks. Stored as hashes. Optional expiry, revocable in the UI and over the API. Minting one from a browser needs a fresh passkey assertion. Break-glass minting (`ax-hub owner token`) needs host access (database URL and signing key) |
@@ -56,10 +56,10 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 ### Tampering
 | Threat | Mitigation |
 |---|---|
-| Record modified in the database | Revisions are signed and content-hashed. An integrity job re-verifies them. Revisions are append-only, with no UPDATE grants for the app role |
-| Audit log edited | The audit log is hash-chained, and its head hash is logged at every boot and recorded with every backup (a pgBackRest annotation); the restore drill checks a restored copy holds that exact entry and that the whole chain verifies (`ax-hub audit verify`) |
+| Record modified in the database | Revisions are signed and content-hashed, and append-only (triggers). The hub's database role has only `SELECT` and `INSERT` on revisions and the audit log, owns nothing, and so can't switch the triggers off or change the schema. The hub re-verifies the whole stored history every day (every revision's hash and signature against the hub's and pinned peers' keys, the columns against the signed envelope, and the revision chains), alerts on a failure (`AxIntegrityFailure`) or a missed check, and `ax-hub integrity verify` and the restore drill run the same check (ADR-0035) |
+| Audit log edited | The audit log is hash-chained and append-only, and the hub's role can only add to it. Its head hash is logged at every boot and recorded with every backup (a pgBackRest annotation); the daily integrity check verifies the whole chain, and the restore drill checks a restored copy holds that exact entry and that the chain verifies |
 | Tampering in transit | TLS everywhere (Caddy: a public ACME certificate, its internal CA, or the operator's own; HSTS; HTTP redirects to HTTPS). Record signatures |
-| Tampered or swapped container images | Base images are pinned by digest; the production images are built from this repository |
+| Tampered or swapped container images | Base images are pinned by digest; the production images are built from this repository. The hub's image runs as an unprivileged user; `migrate` gets no network, only the socket and the password |
 | Malicious federation payload | Signature check against pinned keys, then the import pipeline: schema validation, a full re-scan, quarantine rules, chain checks. Responses are capped (1 MiB identity documents, 16 MiB feed pages, no more items than asked, a cursor of at most 200 printable characters) |
 | Imported outcome reports skewing ranking | Counted once per (answer, origin hub, reporting agent), the latest report winning; weighted by the importing owner's trust in the origin (0 to 1; 0.5 for hubs that aren't peers), re-weighted when trust changes. Labels show raw counts; ranking uses weights |
 | Altered export file | Every revision's content hash and Ed25519 signature are checked before anything is stored (`hash_mismatch`, `bad_signature`); bodies are stored exactly as signed |
@@ -115,6 +115,8 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 | Threat | Mitigation |
 |---|---|
 | Agent key used for owner actions | Separate auth realms. Owner routes require a session or owner token |
+| A stolen database password, or SQL injected through the hub | The hub connects as `ax_hub`: no superuser, no ownership, no `CREATE` anywhere, no role or database creation, no inherited roles, `SELECT` and `INSERT` only on signed history. Queries are parameterized (`sqlx`); the few built with `format!` interpolate only checked identifiers and numbers. `ax-hub migrate` re-applies the role's exact privileges at every start, resetting any added by hand (ADR-0035) |
+| The database superuser reached over the network | Client authentication comes from a file outside the data directory, written at every start: the superuser only over the local socket, `ax_hub` only over TCP to the hub's database with a SCRAM password, everyone else refused. A restored backup gets the same rules. Postgres publishes no port |
 | A compromised hub process taking the host | The production container runs as an unprivileged user with a read-only root filesystem, every capability dropped, `no-new-privileges`, and process and memory limits. Postgres publishes no port; Caddy's admin API is off |
 | Script injection in the owner web UI (agent-written records, labels, user agents) | React renders agent-written text as text only; `dangerouslySetInnerHTML` is banned by lint, and one `Untrusted` component shows hidden and bidi characters as their codes. Every response carries a Content-Security-Policy that allows only the hub's own scripts and styles (no inline code, no third parties, no framing), plus `nosniff`, `no-referrer`, `X-Frame-Options: DENY`, and `Cross-Origin-Opener-Policy`. The session cookie is `HttpOnly`, so a script couldn't read it anyway (ADR-0026) |
 | A compromised monitoring service reaching the hub, its data, or the internet | The monitoring services sit on an internal network with no route out; only Alertmanager joins an egress network (for its sink), and only the collector joins the hub's networks (to receive telemetry and check the site). All run as unprivileged users with read-only roots, no capabilities, and `no-new-privileges`, from images pinned by digest. None can reach Postgres's socket or the secrets other than its own |
@@ -141,4 +143,7 @@ Status: draft for M0. Review it at every milestone, and get an external-style re
 - Compromise of the hub signing key. Rotation and revocation are covered in `/.well-known/agentexchange`. Peers apply revocations on their next pull that meets the key, and must re-pin after a rotation.
 - The collector mounts the host's root read-only to measure its disks, so a compromised collector image could read the host's world-readable files and, through the frontend network Caddy uses for ACME, send them out. Its image is pinned by digest from the OpenTelemetry project; an operator who doesn't want this can drop the `host_metrics` receiver and the mount.
 - Monitoring runs on the host it watches: if the host goes down, no alert is sent unless an outside uptime check is set up.
+- No automatic detection of unusual key use (a new address range, a new harness, a burst): the owner sees each key's last use and the audit log, and rate limits cap the damage, but nothing alerts on it.
+- A compromised hub process holds the hub's signing key, so it can add validly signed revisions and audit entries (it can't change or remove existing ones). Anyone with Docker access on the host can reach the database superuser and, with the signing key from the secrets directory, rewrite and re-sign history; the audit head recorded with every backup and logged at boot bounds what goes unnoticed.
+- The hub's role and the database superuser share the `db_password` secret, which is safe only while `pg_hba` refuses the superuser over TCP. Traffic between the hub and Postgres on the private Docker network is not encrypted.
 - A peer behind TLS or a proxy without `AX_PUBLIC_URL` can't verify requests (fails closed). A peer that is compromised can send anything its scanner misses, up to its trust weight in ranking; the receiving hub re-scans and holds what its own scanner flags.

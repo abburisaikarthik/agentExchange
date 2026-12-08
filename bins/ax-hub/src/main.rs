@@ -17,6 +17,10 @@
 //!   it).
 //! - `ax-hub models fetch`: download and check an embedding model into a
 //!   cache directory, so an image can ship it.
+//! - `ax-hub migrate`: apply migrations and create the search index as
+//!   the database owner, and set up the role the hub runs as (ADR-0035).
+//! - `ax-hub integrity verify`: re-verify the audit chain and every stored
+//!   revision's hash and signature (ADR-0035); `serve` runs it daily.
 
 use std::{
     io::{IsTerminal as _, Write as _},
@@ -81,6 +85,46 @@ enum Command {
     Models {
         #[command(subcommand)]
         command: ModelsCommand,
+    },
+    /// Apply pending migrations and create the search index for the
+    /// embedding model, as the database owner; with `--app-role`, also
+    /// create or update the role the hub runs as and grant it what it
+    /// needs (ADR-0035). Idempotent: run it before every start of a new
+    /// version. Prints `{"migrations": N, "app_role": ...}`.
+    Migrate(Migrate),
+    /// The stored history's integrity (ADR-0035).
+    Integrity {
+        #[command(subcommand)]
+        command: IntegrityCommand,
+    },
+}
+
+#[derive(Debug, Args)]
+struct Migrate {
+    #[command(flatten)]
+    database: Database,
+    /// The embedding model the hub will run (`granite`, `bge`, or
+    /// `hash`): its search index is created here, as the owner.
+    #[arg(long, env = "AX_EMBEDDER", default_value = "granite")]
+    embedder: String,
+    /// The role the hub connects as: created if missing, given exactly the
+    /// hub's privileges, and its password set from `--app-password-file`.
+    #[arg(long, env = "AX_DB_APP_ROLE", requires = "app_password_file")]
+    app_role: Option<String>,
+    /// A file holding the application role's password.
+    #[arg(long, env = "AX_DB_APP_PASSWORD_FILE")]
+    app_password_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+enum IntegrityCommand {
+    /// Recompute the audit log's hash chain, and every stored revision's
+    /// content hash and signature against the keys this hub holds and the
+    /// revision chains. Prints the report as JSON; fails if anything
+    /// doesn't verify. Read-only: it runs no migrations.
+    Verify {
+        #[command(flatten)]
+        database: Database,
     },
 }
 
@@ -202,6 +246,18 @@ struct Common {
         value_parser = BoolishValueParser::new()
     )]
     create_keys: bool,
+    /// Apply pending migrations at start. Set it to false where the hub's
+    /// database role may not change the schema (the production Compose
+    /// file runs `ax-hub migrate` first, ADR-0035): the hub then only
+    /// checks that the schema is current.
+    #[arg(
+        long,
+        env = "AX_MIGRATE",
+        default_value_t = true,
+        action = ArgAction::Set,
+        value_parser = BoolishValueParser::new()
+    )]
+    migrate: bool,
 }
 
 #[derive(Debug, Args)]
@@ -276,6 +332,13 @@ struct Serve {
     /// Seconds between pulls of a peer whose feed was read to the end.
     #[arg(long, env = "AX_PULL_INTERVAL", default_value = "300")]
     pull_interval: u64,
+    /// Hours between integrity checks of the stored history; 0 turns them
+    /// off.
+    #[arg(long, env = "AX_INTEGRITY_INTERVAL", default_value = "24")]
+    integrity_interval: u64,
+    /// Seconds after start before the first integrity check.
+    #[arg(long, env = "AX_INTEGRITY_DELAY", default_value = "600")]
+    integrity_delay: u64,
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -382,6 +445,10 @@ async fn run(command: Command, telemetry: bool) -> Result<(), BoxError> {
         Command::Audit {
             command: AuditCommand::Verify { database },
         } => audit_verify(&database).await,
+        Command::Migrate(args) => migrate(&args).await,
+        Command::Integrity {
+            command: IntegrityCommand::Verify { database },
+        } => integrity_verify(&database).await,
         Command::Models {
             command:
                 ModelsCommand::Fetch {
@@ -504,8 +571,126 @@ async fn open(common: &Common) -> Result<(Store, SigningKey), BoxError> {
     // behind for a hub that can't start.
     let key = load_or_create_key(&common.key_file, common.create_keys)?;
     let store = common.database.connect().await?;
-    store.migrate().await?;
+    if common.migrate {
+        store.migrate().await?;
+    } else {
+        store.check_migrated().await?;
+    }
     Ok((store, key))
+}
+
+/// `ax-hub migrate` (ADR-0035).
+async fn migrate(args: &Migrate) -> Result<(), BoxError> {
+    // Check everything before touching the database.
+    let (model_id, dims) = embedder_index(&args.embedder)?;
+    let app = match (&args.app_role, &args.app_password_file) {
+        (Some(role), Some(file)) => {
+            ax_store::roles::check_role_name(role)?;
+            Some((role.as_str(), read_password_file(file)?))
+        }
+        _ => None,
+    };
+    let store = args.database.connect().await?;
+    let before = applied_migrations(&store).await?;
+    store.migrate().await?;
+    let applied = applied_migrations(&store).await? - before;
+    let mut conn = store.acquire().await?;
+    ax_store::search::ensure_vector_index(&mut conn, &model_id, dims).await?;
+    if let Some((role, password)) = &app {
+        ax_store::roles::ensure_app_role(&mut conn, role, password).await?;
+    }
+    tracing::info!(
+        applied,
+        app_role = app.as_ref().map(|(r, _)| *r),
+        "the database is migrated"
+    );
+    println!(
+        "{}",
+        serde_json::json!({ "migrations": applied, "app_role": app.as_ref().map(|(r, _)| *r) })
+    );
+    Ok(())
+}
+
+/// Applied migrations, or 0 on a database without the migrations table.
+async fn applied_migrations(store: &Store) -> Result<i64, BoxError> {
+    let mut conn = store.acquire().await?;
+    let exists: bool =
+        ax_store::sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+            .fetch_one(&mut *conn)
+            .await?;
+    if !exists {
+        return Ok(0);
+    }
+    Ok(
+        ax_store::sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE success")
+            .fetch_one(&mut *conn)
+            .await?,
+    )
+}
+
+/// The search index an embedder needs, without loading the model.
+fn embedder_index(name: &str) -> Result<(String, usize), BoxError> {
+    if name == "hash" {
+        let e = HashEmbedder::new(256);
+        return Ok((e.model_id().to_owned(), e.dims()));
+    }
+    let model = LocalModel::parse(name).ok_or_else(|| format!("unknown embedder {name:?}"))?;
+    Ok((model.id().to_owned(), model.dims()))
+}
+
+/// `ax-hub integrity verify` (ADR-0035).
+async fn integrity_verify(database: &Database) -> Result<(), BoxError> {
+    let store = database.connect().await?;
+    let report = ax_core::integrity::verify(&store).await?;
+    println!("{}", serde_json::to_string(&report)?);
+    if report.ok {
+        Ok(())
+    } else {
+        Err("the stored history does not verify (see the report above)".into())
+    }
+}
+
+/// Check the stored history every `every`, the first time after `first`;
+/// log the result and record it as metrics.
+async fn run_integrity(
+    store: Store,
+    metrics: ax_hub::telemetry::Metrics,
+    first: Duration,
+    every: Duration,
+    stop: impl std::future::Future<Output = ()>,
+) {
+    tokio::pin!(stop);
+    let mut wait = first;
+    loop {
+        tokio::select! {
+            () = &mut stop => return,
+            () = tokio::time::sleep(wait) => {}
+        }
+        wait = every;
+        match ax_core::integrity::verify(&store).await {
+            Ok(r) if r.ok => {
+                metrics.record_integrity(&r);
+                tracing::info!(
+                    audit_entries = r.audit_entries,
+                    revisions = r.revisions,
+                    unverifiable = r.unverifiable,
+                    seconds = r.seconds,
+                    "integrity check passed"
+                );
+            }
+            Ok(r) => {
+                metrics.record_integrity(&r);
+                tracing::error!(
+                    audit_error = r.audit_error.as_deref(),
+                    failed = r.failed,
+                    failures = %serde_json::to_string(&r.failures).unwrap_or_default(),
+                    "integrity check FAILED: the stored history was changed outside the hub \
+                     (ax-hub integrity verify prints the report)"
+                );
+            }
+            Err(e) => tracing::warn!(error = %e, "could not run the integrity check"),
+        }
+    }
 }
 
 /// Log the audit log's stored head, so log archives keep a record of it
@@ -619,12 +804,20 @@ async fn serve(args: Serve, telemetry: bool) -> Result<(), BoxError> {
         federation.targets,
         federation.timing,
     )?);
-    let workers = spawn_workers(
+    let mut workers = spawn_workers(
         &hub,
         &fed,
-        telemetry.then(|| (gauge_store, metrics.clone())),
+        telemetry.then(|| (gauge_store.clone(), metrics.clone())),
         &shutdown,
     );
+    if args.integrity_interval > 0 {
+        let every = Duration::from_secs(args.integrity_interval.saturating_mul(3600));
+        let first = Duration::from_secs(args.integrity_delay);
+        let (m, stop) = (metrics.clone(), shutdown.clone());
+        workers.push(tokio::spawn(async move {
+            run_integrity(gauge_store, m, first, every, stop.cancelled()).await;
+        }));
+    }
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     tracing::info!(addr = %listener.local_addr()?, "listening");
     let stop = shutdown.clone();

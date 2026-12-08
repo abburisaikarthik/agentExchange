@@ -155,6 +155,24 @@ groups:
           summary: No restore drill has passed yet.
           description: Run `deploy/scripts/restore-drill.sh` to prove the backups restore.
 
+  # The daily integrity check of the stored history (ADR-0035).
+  - name: agentexchange-integrity
+    rules:
+      - alert: AxIntegrityFailure
+        expr: ax_integrity_last_result == 0
+        labels: {severity: critical}
+        annotations:
+          summary: The stored history does not verify.
+          description: "The hub's integrity check found a changed revision or a broken audit chain: someone changed the database outside the hub. Follow the runbook's \"Integrity failure\" section; `docker compose ... exec hub ax-hub integrity verify` prints the report."
+      - alert: AxIntegrityCheckStale
+        expr: |
+          time() - max(ax_integrity_last_run_timestamp_seconds) > 2 * 86400
+          or (absent(ax_integrity_last_run_timestamp_seconds) and on() min_over_time((count(ax_db_connections_max) or vector(0))[1h:5m]) > 0)
+        labels: {severity: warning}
+        annotations:
+          summary: The integrity check has not run for too long.
+          description: "The hub has been up but no integrity check finished in the expected time: it fails to run (see `docker compose ... logs hub | grep integrity`) or is turned off (AX_INTEGRITY_INTERVAL=0)."
+
   - name: agentexchange-host
     rules:
       - alert: AxDiskFilling
