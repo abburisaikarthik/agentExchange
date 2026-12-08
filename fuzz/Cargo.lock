@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "ax"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ax-api",
  "ax-client",
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "ax-api"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ax-scan",
  "ax-schema",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "ax-client"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ax-api",
  "ax-schema",
@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "ax-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ax-api",
  "ax-crypto",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "ax-crypto"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "blake3",
  "data-encoding",
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "ax-embed"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "sha2",
  "thiserror 2.0.21",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "ax-fed"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ax-api",
  "ax-core",
@@ -422,7 +422,7 @@ dependencies = [
 
 [[package]]
 name = "ax-scan"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "regex",
  "serde",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "ax-schema"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ax-crypto",
  "jsonschema",
@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "ax-sig"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "regex",
  "serde",
@@ -454,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "ax-store"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ax-crypto",
  "ax-schema",

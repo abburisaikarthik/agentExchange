@@ -1,6 +1,6 @@
 # ADR-0021: Hosted production from v1
 
-Status: Accepted (2026-12-05). Revised on merit from "local-only v1". The deployment is refined, and OpenTofu deferred, by [ADR-0033](0033-production-single-host.md).
+Status: Accepted (2026-12-05). Revised on merit from "local-only v1". The deployment is refined, and OpenTofu deferred, by [ADR-0033](0033-production-single-host.md). Deploy-on-tag became publish-on-tag, with servers pulling signed releases, in [ADR-0036](0036-signed-releases.md).
 
 ## Context
 Cloud agents (e.g. Claude Code on the web), CI jobs, and the owner's other machines can't reach a laptop's localhost.

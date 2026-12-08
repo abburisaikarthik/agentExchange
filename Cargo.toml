@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "bins/*", "eval", "sdks/typescript/native"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 # sqlx 0.9 (ax-store) requires 1.94; rmcp 3.x (ax-hub) needs 1.88.
 rust-version = "1.94"
