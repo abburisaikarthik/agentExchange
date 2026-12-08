@@ -111,6 +111,35 @@ fn evidence(kind: &str, source: &str, worked: i64, failed: i64, partial: i64) ->
     }
 }
 
+/// When the embedding worker rebuilds the term statistics: at start, after
+/// the corpus grows by a tenth (at least [`TERMS_MIN_GROWTH`] documents),
+/// and every [`TERMS_MAX_AGE`] for edits and deletions.
+#[derive(Debug, Default)]
+struct TermStats {
+    at: Option<std::time::Instant>,
+    docs: i64,
+    indexed: usize,
+}
+
+const TERMS_MIN_GROWTH: i64 = 200;
+const TERMS_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+impl TermStats {
+    fn due(&self) -> bool {
+        let Some(at) = self.at else { return true };
+        let indexed = i64::try_from(self.indexed).unwrap_or(i64::MAX);
+        indexed >= (self.docs / 10).max(TERMS_MIN_GROWTH) || at.elapsed() >= TERMS_MAX_AGE
+    }
+
+    fn refreshed(&mut self, docs: i64) {
+        *self = Self {
+            at: Some(std::time::Instant::now()),
+            docs,
+            indexed: 0,
+        };
+    }
+}
+
 #[derive(Debug, Default)]
 struct Candidate {
     question_id: String,
@@ -388,12 +417,26 @@ impl Hub {
         shutdown: impl Future<Output = ()>,
     ) {
         let signal = self.index_signal();
+        let mut terms = TermStats::default();
         tokio::pin!(shutdown);
         loop {
             match self.index_all().await {
                 Ok(0) => {}
-                Ok(n) => tracing::debug!(embedded = n, "indexed search documents"),
+                Ok(n) => {
+                    terms.indexed += n;
+                    tracing::debug!(embedded = n, "indexed search documents");
+                }
                 Err(e) => tracing::warn!(error = %e, "embedding worker failed; retrying later"),
+            }
+            if terms.due() {
+                match self.refresh_search_terms().await {
+                    Ok(docs) => terms.refreshed(docs),
+                    Err(e) => {
+                        // Try again at the next wake-up, not in a tight loop.
+                        terms.refreshed(terms.docs);
+                        tracing::warn!(error = %e, "refreshing search term statistics failed");
+                    }
+                }
             }
             // A signal sent while indexing leaves a permit, so it is not lost.
             tokio::select! {
@@ -402,6 +445,24 @@ impl Hub {
                 () = tokio::time::sleep(sweep) => {}
             }
         }
+    }
+
+    /// Rebuild the lexical pass's term statistics (`search::refresh_terms`).
+    /// The embedding worker does this as the corpus grows; returns the
+    /// number of search documents.
+    ///
+    /// # Errors
+    /// Storage errors.
+    pub async fn refresh_search_terms(&self) -> Result<i64> {
+        let mut conn = self.store.acquire().await?;
+        let started = std::time::Instant::now();
+        let docs = search::refresh_terms(&mut conn).await?;
+        tracing::debug!(
+            docs,
+            seconds = started.elapsed().as_secs_f64(),
+            "refreshed search term statistics"
+        );
+        Ok(docs)
     }
 
     async fn embed_query(&self, query: &str) -> Option<Vec<f32>> {

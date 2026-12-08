@@ -63,17 +63,45 @@ pub fn content_hash(content: &str) -> [u8; 32] {
 }
 
 /// Joins and filters shared by both passes; `$1` is the space list.
-macro_rules! visible {
-    () => {
-        " FROM search_docs d
+// The "question has a published answer" check is a LATERAL probe of
+// `records_parent` per row. Written as NOT EXISTS, the planner may hash
+// every published answer in the hub instead, on every search.
+macro_rules! visible_from {
+    ($docs:literal) => {
+        concat!(
+            " FROM ",
+            $docs,
+            " d
           JOIN records r ON r.id = d.record_id AND r.status = 'published'
           JOIN records q ON q.id = d.question_id AND q.status = 'published'
-          WHERE d.space_id = ANY($1)
-            AND (d.kind <> 'question' OR NOT EXISTS (
-                SELECT 1 FROM records a
-                WHERE a.parent_id = d.question_id AND a.kind = 'answer' AND a.status = 'published'))"
+          LEFT JOIN LATERAL (
+              SELECT 1 AS answered FROM records a
+              WHERE d.kind = 'question' AND a.parent_id = d.question_id
+                AND a.kind = 'answer' AND a.status = 'published'
+              LIMIT 1) ans ON true
+          WHERE d.space_id = ANY($1) AND ans.answered IS NULL"
+        )
     };
 }
+
+macro_rules! visible {
+    () => {
+        visible_from!("search_docs")
+    };
+}
+
+/// How many documents the lexical pass may match: it matches on the
+/// query's rarest lexemes while their document counts add up to no more
+/// than this (and always on the rarest one), then ranks by the whole query.
+pub const LEXICAL_TERM_BUDGET: i64 = 2000;
+
+/// The most documents the lexical pass ranks, for a query whose rarest
+/// lexeme alone is in more documents than [`LEXICAL_TERM_BUDGET`].
+pub const LEXICAL_CANDIDATES: i64 = 4000;
+
+/// Lexemes in fewer documents than this are left out of `search_terms`
+/// (and count as rare).
+const TERM_MIN_DOCS: i32 = 5;
 
 /// Insert or replace a document.
 ///
@@ -242,6 +270,13 @@ pub async fn ensure_vector_index(
 /// Lexical pass: English full-text search with OR semantics over the
 /// query's lexemes (long error text never matches with AND).
 ///
+/// OR over every lexeme of an error message matches most of a large hub
+/// ("error", "file", "line"), and ranking all of that is slow. So documents
+/// are matched on the query's rarest lexemes only, by `search_terms`, up to
+/// [`LEXICAL_TERM_BUDGET`] documents (capped at [`LEXICAL_CANDIDATES`]),
+/// and ranked by the whole query. A hub smaller than the budget matches on
+/// every lexeme, as before.
+///
 /// # Errors
 /// Database errors.
 pub async fn lexical(
@@ -250,22 +285,68 @@ pub async fn lexical(
     query: &str,
     limit: i64,
 ) -> Result<Vec<PassHit>> {
+    // The kept lexemes are quoted for tsquery input: a quote doubled, a
+    // backslash escaped.
     let rows = sqlx::query(concat!(
-        "WITH tsq AS (
-             SELECT nullif(replace(plainto_tsquery('english', $2)::text, ' & ', ' | '), '')::tsquery AS q
+        "WITH terms AS (
+             SELECT w, coalesce(s.ndoc, 0)::bigint AS n
+             FROM unnest(tsvector_to_array(to_tsvector('english', $2))) w
+             LEFT JOIN search_terms s ON s.word = w
+         ),
+         kept AS (
+             SELECT w FROM (
+                 SELECT w, n, row_number() OVER (ORDER BY n, w) AS i,
+                        sum(n) OVER (ORDER BY n, w) AS upto
+                 FROM terms) t
+             WHERE i = 1 OR upto <= $4
+         ),
+         tsq AS MATERIALIZED (
+             SELECT (SELECT string_agg('''' || replace(replace(w, '\\', '\\\\'), '''', '''''') || '''', ' | ')
+                     FROM kept)::tsquery AS m,
+                    nullif(replace(plainto_tsquery('english', $2)::text, ' & ', ' | '), '')::tsquery AS q
+         ),
+         cands AS MATERIALIZED (
+             SELECT d.* FROM search_docs d
+             WHERE d.space_id = ANY($1) AND d.tsv @@ (SELECT m FROM tsq)
+             LIMIT $5
          )
          SELECT d.record_id, d.question_id, ts_rank(d.tsv, (SELECT q FROM tsq), 1)::real AS score",
-        visible!(),
-        " AND d.tsv @@ (SELECT q FROM tsq)
-          ORDER BY score DESC, d.record_id
+        visible_from!("cands"),
+        " ORDER BY score DESC, d.record_id
           LIMIT $3"
     ))
     .bind(spaces)
     .bind(query)
     .bind(limit)
+    .bind(LEXICAL_TERM_BUDGET)
+    .bind(LEXICAL_CANDIDATES)
     .fetch_all(conn)
     .await?;
     hits(&rows)
+}
+
+/// Rebuild `search_terms` from the documents (a full scan; seconds at a
+/// million documents). Returns the number of documents.
+///
+/// # Errors
+/// Database errors.
+pub async fn refresh_terms(conn: &mut PgConnection) -> Result<i64> {
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    sqlx::query("DELETE FROM search_terms")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO search_terms (word, ndoc)
+         SELECT word, ndoc FROM ts_stat('SELECT tsv FROM search_docs') WHERE ndoc >= $1",
+    )
+    .bind(TERM_MIN_DOCS)
+    .execute(&mut *tx)
+    .await?;
+    let docs: i64 = sqlx::query_scalar("SELECT count(*) FROM search_docs")
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(docs)
 }
 
 /// Vector pass: nearest documents to `embedding` under `model_id`.
@@ -273,7 +354,9 @@ pub async fn lexical(
 /// Uses the model's HNSW index with iterative scans, so filtering by space
 /// still returns `limit` rows when enough exist. Relaxed-order scans can
 /// return rows slightly out of distance order, and callers rank by
-/// position, so the selected rows are sorted again by similarity.
+/// position, so the selected rows are sorted again by similarity (and
+/// record ID). The inner ORDER BY must be the distance alone: a second
+/// sort key keeps the planner off the index.
 ///
 /// # Errors
 /// Database errors.
@@ -294,11 +377,13 @@ pub async fn vector(
          JOIN search_docs d ON d.record_id = e.record_id
          JOIN records r ON r.id = d.record_id AND r.status = 'published'
          JOIN records q ON q.id = d.question_id AND q.status = 'published'
-         WHERE d.space_id = ANY($1) AND e.model_id = $3
-           AND (d.kind <> 'question' OR NOT EXISTS (
-               SELECT 1 FROM records a
-               WHERE a.parent_id = d.question_id AND a.kind = 'answer' AND a.status = 'published'))
-         ORDER BY e.embedding::vector({dims}) <=> $2::vector({dims}), d.record_id
+         LEFT JOIN LATERAL (
+             SELECT 1 AS answered FROM records a
+             WHERE d.kind = 'question' AND a.parent_id = d.question_id
+               AND a.kind = 'answer' AND a.status = 'published'
+             LIMIT 1) ans ON true
+         WHERE d.space_id = ANY($1) AND e.model_id = $3 AND ans.answered IS NULL
+         ORDER BY e.embedding::vector({dims}) <=> $2::vector({dims})
          LIMIT $4)
          SELECT record_id, question_id, score FROM nearest ORDER BY score DESC, record_id"
     );
