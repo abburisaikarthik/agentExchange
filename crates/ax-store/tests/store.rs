@@ -20,6 +20,7 @@ use ax_store::{
     records::{self, NewRecord, QuestionState, RecordStatus, SigKeyRow, SigLevel, SignatureQuery},
     search::{self, NewDoc},
     signals::{self, OutcomeReport, OutcomeResult},
+    stats,
     testing::TestDb,
 };
 use serde_json::{Value, json};
@@ -1007,4 +1008,91 @@ async fn vector_pass_returns_hits_in_similarity_order() {
             hits.iter().map(|h| h.score).collect::<Vec<_>>()
         );
     }
+}
+
+#[tokio::test]
+async fn stats_count_what_waits_and_fails() {
+    const MODEL: &str = "test:stats";
+    let Some(f) = fixture().await else { return };
+    let mut conn = f.db.store().acquire().await.unwrap();
+    assert_eq!(
+        stats::snapshot(&mut conn, MODEL).await.unwrap(),
+        stats::Snapshot::default()
+    );
+
+    // A held question, with a search document that has no embedding yet.
+    let q = new_id(&f);
+    let vq = seal(
+        &f.key,
+        q.clone(),
+        1,
+        KindName::question(),
+        &f.agent.agent_ref,
+        None,
+        None,
+        question_body("npm ERR! code ERESOLVE"),
+    );
+    insert(&mut conn, &f, &vq, RecordStatus::Quarantined).await;
+    quarantine::hold(&mut conn, &q, 1).await.unwrap();
+    let rid = q.to_string();
+    let content = "npm ERR! code ERESOLVE";
+    search::upsert_doc(
+        &mut conn,
+        NewDoc {
+            record_id: &rid,
+            question_id: &rid,
+            space_id: f.space,
+            kind: "question",
+            content,
+            lexical: content,
+            env: &json!({}),
+        },
+    )
+    .await
+    .unwrap();
+    outbox::enqueue(
+        &mut conn,
+        outbox::NewEvent {
+            event_type: "question.created",
+            owner_id: f.owner,
+            record_id: Some(&rid),
+            payload: &json!({ "id": rid }),
+        },
+    )
+    .await
+    .unwrap();
+    let s = stats::snapshot(&mut conn, MODEL).await.unwrap();
+    assert_eq!(s.records, vec![("quarantined".to_owned(), 1)]);
+    assert_eq!(
+        (s.embedding_backlog, s.quarantine_pending, s.outbox_pending),
+        (1, 1, 1)
+    );
+
+    // Embedded for this model: off the backlog (another model's still on).
+    search::ensure_vector_index(&mut conn, MODEL, 2)
+        .await
+        .unwrap();
+    search::upsert_embedding(
+        &mut conn,
+        &rid,
+        MODEL,
+        &search::content_hash(content),
+        &[0.5, 0.5],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stats::snapshot(&mut conn, MODEL)
+            .await
+            .unwrap()
+            .embedding_backlog,
+        0
+    );
+    assert_eq!(
+        stats::snapshot(&mut conn, "test:other")
+            .await
+            .unwrap()
+            .embedding_backlog,
+        1
+    );
 }

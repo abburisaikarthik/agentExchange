@@ -176,6 +176,8 @@ if [ "$(setting AX_TLS_MODE)" = internal ]; then
 fi
 
 public_url=$(setting AX_PUBLIC_URL)
+grafana_port=$(setting AX_GRAFANA_PORT)
+grafana_port=${grafana_port:-3000}
 token=$(compose logs --no-log-prefix hub 2>/dev/null | sed -n 's/.*setup_token=\([A-Za-z0-9_]*\).*/\1/p' | tail -n 1)
 say "Done"
 cat >&2 <<EOF
@@ -188,4 +190,9 @@ Next:
   2. Copy $secrets_dir somewhere safe and offline.
   3. Check it:   deploy/scripts/smoke-test.sh
   4. Prove backups restore:   deploy/scripts/restore-drill.sh
+  5. The dashboard: Grafana listens on this server's loopback, port $grafana_port. From your
+     machine: ssh -L 3000:localhost:$grafana_port <this server>, then open http://localhost:3000
+     and sign in as admin (the password is in $secrets_dir/grafana_admin_password).
+  6. Alerts: pick a sink (AX_ALERT_SINK in $AX_ENV_FILE), then run deploy/scripts/alert-test.sh
+     (docs/runbooks/production.md, "Monitoring").
 EOF

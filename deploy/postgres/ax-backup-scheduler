@@ -11,8 +11,9 @@
 #
 # Old backups and the WAL they need are expired after each backup
 # (AX_BACKUP_RETENTION_FULL full backups are kept). Failures are logged
-# and retried the next day; the observability stack alerts on a stale
-# backup.
+# and retried the next day. `ax-metrics run` reports the backups, WAL
+# archiving, and restore drills to the collector (ADR-0034), which alerts
+# on a failed or stale backup.
 set -euo pipefail
 
 hour=${AX_BACKUP_HOUR:-2}
@@ -36,6 +37,18 @@ until pg_isready -q -h /var/run/postgresql -U "${POSTGRES_USER:-postgres}"; do
 	wait $!
 done
 
+ax-metrics run &
+
+# Take a backup and record how it went.
+backup() {
+	if ax-backup "$1"; then
+		ax-metrics backup ok "$1"
+	else
+		ax-metrics backup failed "$1"
+		echo "ax-backup-scheduler: the $1 backup failed" >&2
+	fi
+}
+
 pgbackrest --stanza="$stanza" stanza-create
 # Fails if Postgres can't archive WAL into the repository, which would
 # make every backup unrestorable to the latest point: stop (and let the
@@ -44,7 +57,7 @@ pgbackrest --stanza="$stanza" check
 
 info=$(pgbackrest --stanza="$stanza" --output=json info)
 if ! grep -q '"label"' <<<"$info"; then
-	ax-backup full || echo "ax-backup-scheduler: the first full backup failed" >&2
+	backup full
 fi
 
 while true; do
@@ -61,5 +74,5 @@ while true; do
 	else
 		type="diff"
 	fi
-	ax-backup "$type" || echo "ax-backup-scheduler: the $type backup failed" >&2
+	backup "$type"
 done

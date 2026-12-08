@@ -39,6 +39,12 @@ governor = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "system-proxy"] }
 rmcp = { version = "3.12", default-features = false, features = ["server", "transport-streamable-http-server"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+# The hub's metrics and traces, over OTLP/HTTP to a collector (ADR-0034).
+# The SDK exports from its own threads, with a blocking client.
+opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace", "metrics"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
 blake3 = { version = "1.8", default-features = false, features = ["std", "pure"] }
 data-encoding = "2.11"
 # Unified diffs of harvested edits and drill fixes (ax harvest, ax drill).

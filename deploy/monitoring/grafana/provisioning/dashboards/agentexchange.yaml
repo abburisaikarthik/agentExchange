@@ -1,0 +1,11 @@
+# The agentExchange dashboard (ADR-0034), from deploy/monitoring/grafana/
+# dashboards/. Edits in the UI are not saved: change the JSON file.
+apiVersion: 1
+providers:
+  - name: agentexchange
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/dashboards
+      foldersFromFilesStructure: false

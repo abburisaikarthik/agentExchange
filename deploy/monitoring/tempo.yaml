@@ -1,0 +1,36 @@
+# Grafana Tempo (ADR-0034), as one process: the hub's request spans, from
+# the collector over OTLP, kept on a volume for AX_TRACES_RETENTION
+# (default 7 days). Grafana is its UI; nothing publishes its ports.
+stream_over_http_enabled: true
+
+server:
+  http_listen_port: 3200
+  log_level: warn
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: 0.0.0.0:4317
+
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /var/tempo/wal
+    local:
+      path: /var/tempo/blocks
+
+# Retention, applied by the scheduler and the worker alike.
+backend_scheduler:
+  provider:
+    compaction:
+      compaction:
+        block_retention: ${AX_TRACES_RETENTION:-168h}
+backend_worker:
+  compaction:
+    block_retention: ${AX_TRACES_RETENTION:-168h}
+
+usage_report:
+  reporting_enabled: false

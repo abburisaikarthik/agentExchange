@@ -10,6 +10,7 @@ pub mod auth;
 pub mod fed;
 pub mod mcp;
 pub mod problem;
+pub mod telemetry;
 pub mod web;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -122,10 +123,13 @@ pub struct Options {
     pub client_ip_header: Option<HeaderName>,
     /// The built web UI, if installed.
     pub web_dir: Option<PathBuf>,
+    /// Instruments for request and MCP metrics.
+    pub metrics: telemetry::Metrics,
 }
 
 impl Default for Options {
-    /// Default limits; loopback hosts only; no web UI.
+    /// Default limits; loopback hosts only; no web UI; instruments from
+    /// the global meter provider.
     fn default() -> Self {
         Self {
             rate: RateLimit::default(),
@@ -138,6 +142,7 @@ impl Default for Options {
             },
             client_ip_header: None,
             web_dir: None,
+            metrics: telemetry::Metrics::global(),
         }
     }
 }
@@ -177,8 +182,12 @@ pub fn app_with_federation(hub: Arc<Hub>, fed: Arc<Federation>, options: Options
         .web_dir
         .as_deref()
         .map(|dir| web::WebUi::new(dir).unwrap_or_else(|e| panic!("web UI directory: {e}")));
-    let mcp = middleware::from_fn(mcp::require_agent)
-        .layer(mcp::service(Arc::clone(&hub), options.allowed_hosts));
+    let metrics = options.metrics;
+    let mcp = middleware::from_fn(mcp::require_agent).layer(mcp::service(
+        Arc::clone(&hub),
+        options.allowed_hosts,
+        metrics.clone(),
+    ));
     let bulk = api::bulk_routes()
         .layer(Extension(options.bulk))
         .layer(DefaultBodyLimit::disable())
@@ -214,6 +223,15 @@ pub fn app_with_federation(hub: Arc<Hub>, fed: Arc<Federation>, options: Options
         // as problem documents too.
         .layer(middleware::map_response(problem::normalize))
         .layer(middleware::from_fn(web::security_headers))
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(telemetry::request_span)
+                .on_response(telemetry::record_response),
+        )
+        // Outermost: it sees the matched route and the final status.
+        .layer(middleware::from_fn_with_state(
+            metrics,
+            telemetry::record_http,
+        ))
         .with_state(hub)
 }

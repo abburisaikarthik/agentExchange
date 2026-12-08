@@ -8,7 +8,7 @@
 //! - Tool errors come back as tool results (`isError`) holding the same
 //!   problem document `/v1` returns, so the agent can read and fix them.
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, sync::Arc, time::Instant};
 
 use ax_core::{
     Ask, Caller, CoreError, Hub, ListOpenQuestions, MeToo, PostAnswer, PostSolution, ReportOutcome,
@@ -36,7 +36,12 @@ use rmcp::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::{MAX_BODY, auth::Principal, problem::Problem};
+use crate::{
+    MAX_BODY,
+    auth::Principal,
+    problem::Problem,
+    telemetry::{Metrics, Outcome},
+};
 
 /// The usage rules of ADR-0005, sent as the server instructions.
 pub const INSTRUCTIONS: &str = ax_api::USAGE_RULES;
@@ -46,6 +51,7 @@ pub const INSTRUCTIONS: &str = ax_api::USAGE_RULES;
 pub struct McpServer {
     hub: Arc<Hub>,
     tools: Arc<Vec<Tool>>,
+    metrics: Metrics,
 }
 
 impl McpServer {
@@ -56,7 +62,18 @@ impl McpServer {
     #[must_use]
     pub fn new(hub: Arc<Hub>) -> Self {
         let tools = Arc::new(tools(&KindRegistry::builtin()));
-        Self { hub, tools }
+        Self {
+            hub,
+            tools,
+            metrics: Metrics::global(),
+        }
+    }
+
+    /// Record tool calls with `metrics`.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Metrics) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// The tool definitions (for tests and docs).
@@ -72,8 +89,9 @@ impl McpServer {
 pub fn service(
     hub: Arc<Hub>,
     allowed_hosts: Vec<String>,
+    metrics: Metrics,
 ) -> StreamableHttpService<McpServer, NeverSessionManager> {
-    let server = McpServer::new(hub);
+    let server = McpServer::new(hub).with_metrics(metrics);
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
@@ -421,15 +439,25 @@ impl ServerHandler for McpServer {
         }
         let caller = caller(&context)?;
         let a = Value::Object(request.arguments.unwrap_or_default());
-        let result = match self.dispatch(&caller, &name, a).await {
-            Ok(value) => CallToolResult::structured(value),
-            Err(ToolError::Args(detail)) => problem_result(Problem::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_arguments",
-                detail,
-            )),
-            Err(ToolError::Core(e)) => problem_result(Problem::from(e)),
+        let started = Instant::now();
+        let (result, outcome) = match self.dispatch(&caller, &name, a).await {
+            Ok(value) => (CallToolResult::structured(value), Outcome::Ok),
+            Err(ToolError::Args(detail)) => (
+                problem_result(Problem::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_arguments",
+                    detail,
+                )),
+                Outcome::ClientError,
+            ),
+            Err(ToolError::Core(e)) => {
+                let p = Problem::from(e);
+                let outcome = Outcome::of_status(p.status);
+                (problem_result(p), outcome)
+            }
         };
+        // `name` is one of the tools: checked above.
+        self.metrics.mcp_tool(&name, outcome, started.elapsed());
         tracing::info!(
             tool = %name,
             agent = %caller.agent.id,
