@@ -20,7 +20,7 @@
 #                                             (AX_VERSION=local)
 #
 # On failure it prints how to go back to the version that ran before.
-set -euo pipefail
+set -Eeuo pipefail
 # shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 scripts=$deploy_dir/scripts
