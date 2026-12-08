@@ -286,7 +286,9 @@ pub async fn lexical(
     limit: i64,
 ) -> Result<Vec<PassHit>> {
     // The kept lexemes are quoted for tsquery input: a quote doubled, a
-    // backslash escaped.
+    // backslash escaped. Not a cached prepared statement: after five runs
+    // Postgres may switch to a generic plan, which can't see the tsquery and
+    // scans every document instead of using the GIN index.
     let rows = sqlx::query(concat!(
         "WITH terms AS (
              SELECT w, coalesce(s.ndoc, 0)::bigint AS n
@@ -320,6 +322,7 @@ pub async fn lexical(
     .bind(limit)
     .bind(LEXICAL_TERM_BUDGET)
     .bind(LEXICAL_CANDIDATES)
+    .persistent(false)
     .fetch_all(conn)
     .await?;
     hits(&rows)
