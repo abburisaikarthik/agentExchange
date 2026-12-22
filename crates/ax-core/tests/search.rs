@@ -527,7 +527,7 @@ async fn searches_bring_up_what_the_agent_left_unfinished() {
         )
         .await
         .unwrap();
-    let ax_core::AskResult::Created { record: asked } = asked else {
+    let ax_core::AskResult::Created { record: asked, .. } = asked else {
         panic!("{asked:?}")
     };
     let r = w.hub.search(&w.b, req("an unrelated error")).await.unwrap();
