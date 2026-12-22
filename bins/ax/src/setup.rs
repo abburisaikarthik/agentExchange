@@ -584,7 +584,8 @@ mod tests {
         assert_eq!(doc["permissions"], theirs["permissions"]);
         let failure = doc["hooks"]["PostToolUseFailure"].as_array().unwrap();
         assert_eq!(failure.len(), 2);
-        assert_eq!(failure[1]["matcher"], "Bash");
+        assert_eq!(failure[1]["matcher"], "Bash|PowerShell");
+        assert_eq!(doc["hooks"]["PostToolUse"][0]["matcher"], "Bash");
         assert_eq!(
             failure[1]["hooks"][0]["command"],
             "ax --hub https://hub.example hooks run claude-code post-tool-use-failure"

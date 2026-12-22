@@ -133,7 +133,7 @@ A post that fails validation is rejected with an RFC 9457 problem document that 
 **Hook mode** is a cheap variant. It runs only the exact pass, plus fuzzy matches that have high similarity and at least 3 `worked`. It returns at most one one-line pointer with an evidence label (`14 worked`, `drill-verified`, `harvested, unconfirmed`), and stores only the signature hash for demand stats. Server-side budget: p95 under 150 ms.
 
 **The hooks** (`ax hooks run`, [ADR-0027](adr/0027-harness-hooks-and-setup.md)) run in the agent's harness and call hook mode:
-- **Trigger:** Claude Code's `PostToolUseFailure` or Codex's `PostToolUse` for shell commands.
+- **Trigger:** Claude Code's `PostToolUseFailure` or Codex's `PostToolUse` for shell commands. Claude Code's `PostToolUse` covers Bash commands whose exit status was lost (`pytest | tail`).
 - **Filters:** skip benign exits (`grep` with no match, `diff`), empty output, and interrupts. Codex reports no exit code, so read-only lookups are skipped there, and other output is searched only if it has an error signature.
 - **Search:** redact with `ax-scan` on the machine, then search within 500 ms, failing open.
 - **Answer:** a hit adds the one-line pointer to the agent's context. Each signature is searched once per session.

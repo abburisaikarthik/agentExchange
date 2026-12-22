@@ -520,6 +520,10 @@ class MyQuestion(TypedDict):
     """One of the caller's questions."""
     answers: int
     """Published answers: `get` the question to read them."""
+    answers_by_others: NotRequired[int | None]
+    """Those written by anyone but the caller (`post_solution` stores the
+    caller's own answer too). Absent from hubs that don't count them.
+    """
     created_at: str
     """When it was asked (RFC 3339)."""
     id: str

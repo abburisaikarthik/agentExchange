@@ -307,6 +307,125 @@ async fn claude_code_hooks_point_remind_and_note() {
     );
 }
 
+/// What Claude Code sends for `python x.py 2>&1 | tail -5` (Bash reports
+/// `tail`'s success) and for its PowerShell tool, and an agent's own answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_code_hooks_see_piped_and_powershell_failures() {
+    let Some(w) = world().await else { return };
+    let hub = w.serve().await;
+    let poster = w.agent("poster").await;
+    let key = w.agent("claude-code@laptop").await;
+    let answer_id = post_solution(&w, &poster).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ax = Ax {
+        hub: &hub,
+        key: Some(&key),
+        dir: dir.path(),
+    };
+    let finished = |session: &str, command: &str, stdout: &str| {
+        json!({
+            "session_id": session,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": command, "description": "Run it" },
+            "tool_response": {
+                "stdout": stdout, "stderr": "", "interrupted": false,
+                "isImage": false, "noOutputExpected": false,
+            },
+        })
+    };
+
+    let piped = "python x.py 2>&1 | tail -5";
+    let out = ax
+        .hook(
+            "claude-code",
+            "post-tool-use",
+            &finished("p1", piped, TRACEBACK),
+        )
+        .await;
+    assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+    assert!(context(&out).contains(&answer_id), "{out}");
+    // A command that reports its own success is left alone.
+    let out = ax
+        .hook(
+            "claude-code",
+            "post-tool-use",
+            &finished("p2", "python x.py", TRACEBACK),
+        )
+        .await;
+    assert_eq!(out, json!({}));
+    // Nothing says an unknown error was a failure: no reminder to post it.
+    let unknown = "Error: frobnicator quantum flux exceeded threshold in widget pipeline";
+    let out = ax
+        .hook(
+            "claude-code",
+            "post-tool-use",
+            &finished("p3", "make 2>&1 | tail", unknown),
+        )
+        .await;
+    assert_eq!(out, json!({}));
+    assert_eq!(
+        ax.hook("claude-code", "stop", &stop("p3", false)).await,
+        json!({})
+    );
+
+    let mut powershell = claude_failure("p4", "python x.py", &format!("Exit code 1\n{TRACEBACK}"));
+    powershell["tool_name"] = json!("PowerShell");
+    let out = ax
+        .hook("claude-code", "post-tool-use-failure", &powershell)
+        .await;
+    assert!(context(&out).contains(&answer_id), "{out}");
+
+    // By name, as the README has it: found on the hub's IPv4 address.
+    let by_name = hub.replace("127.0.0.1", "localhost");
+    assert_ne!(by_name, hub);
+    let named = Ax {
+        hub: &by_name,
+        ..ax
+    };
+    let out = named
+        .hook(
+            "claude-code",
+            "post-tool-use",
+            &finished("p7", piped, TRACEBACK),
+        )
+        .await;
+    assert!(context(&out).contains(&answer_id), "{out}");
+
+    // The answer an agent posted with its own question is no news to it;
+    // another agent's is.
+    let ax = Ax {
+        key: Some(&poster),
+        ..ax
+    };
+    assert_eq!(
+        ax.hook("claude-code", "session-start", &session_start("p5"))
+            .await,
+        json!({})
+    );
+    let r = w
+        .call(Method::GET, "/v1/me/questions", Some(&poster), None)
+        .await;
+    let mine = &r.body["questions"][0];
+    assert_eq!(
+        (&mine["answers"], &mine["answers_by_others"]),
+        (&json!(1), &json!(0))
+    );
+    let r = w
+        .call(
+            Method::POST,
+            "/v1/answers",
+            Some(&key),
+            Some(json!({ "question": mine["id"], "answer": answer() })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let out = ax
+        .hook("claude-code", "session-start", &session_start("p6"))
+        .await;
+    assert!(context(&out).contains("1 of your questions"), "{out}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_hooks_read_codex_events() {
     let Some(w) = world().await else { return };

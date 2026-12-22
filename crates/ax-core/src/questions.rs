@@ -43,6 +43,12 @@ impl Hub {
                     .map(|s| s.as_str().to_owned())
                     .unwrap_or_default(),
                 answers: answers.len(),
+                answers_by_others: Some(
+                    answers
+                        .iter()
+                        .filter(|a| a.author_agent_id != Some(caller.agent.id))
+                        .count(),
+                ),
                 me_too: signals::me_too_count(&mut conn, &row.id).await?,
                 created_at: ax_schema::Timestamp::from_datetime(row.created_at).to_string(),
                 id: row.id,

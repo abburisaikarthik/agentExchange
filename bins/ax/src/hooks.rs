@@ -11,6 +11,9 @@
 //!   search the hub in hook mode within [`SEARCH_BUDGET`]. A hit becomes a
 //!   one-line pointer with its evidence label, never the fix itself.
 //!   Repeats of one error in a session are searched once.
+//! - **After a Claude Code command whose exit status was lost** (`PostToolUse`
+//!   for `pytest | tail`): the same search, since the shell reported the last
+//!   command's success. A miss is not counted, as nothing says it failed.
 //! - **On stop:** block once per session with a reminder about unreported
 //!   outcomes and, when the session hit an error the hub didn't know,
 //!   about posting the fix. `stop_hook_active` and the session state keep
@@ -25,6 +28,7 @@
 use std::{
     collections::BTreeMap,
     io::Write as _,
+    net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -77,7 +81,9 @@ impl Harness {
     pub const fn events(self) -> &'static [(Event, Option<&'static str>, u32)] {
         match self {
             Self::ClaudeCode => &[
-                (Event::PostToolUseFailure, Some("Bash"), 5),
+                (Event::PostToolUseFailure, Some("Bash|PowerShell"), 5),
+                // PowerShell reports a piped program's exit code itself.
+                (Event::PostToolUse, Some("Bash"), 5),
                 (Event::Stop, None, 10),
                 (Event::SessionStart, None, 10),
             ],
@@ -95,7 +101,8 @@ impl Harness {
 pub enum Event {
     /// A tool call failed (Claude Code).
     PostToolUseFailure,
-    /// A tool call finished, failed or not (Codex).
+    /// A tool call finished: failed or not (Codex), or with exit status 0
+    /// (Claude Code).
     PostToolUse,
     /// The agent is about to stop.
     Stop,
@@ -164,10 +171,16 @@ pub async fn run(harness: Harness, event: Event, input: &[u8], settings: &Settin
     };
     let answer = match (harness, event) {
         (Harness::ClaudeCode, Event::PostToolUseFailure) => {
-            hook.after_command(claude_failure(&input), event).await
+            let failure = claude_failure(&input).filter(Failure::worth_searching);
+            hook.after_command(failure, event, true).await
+        }
+        (Harness::ClaudeCode, Event::PostToolUse) => {
+            hook.after_command(claude_masked(&input), event, false)
+                .await
         }
         (Harness::Codex, Event::PostToolUse) => {
-            hook.after_command(codex_command(&input), event).await
+            let failure = codex_command(&input).filter(Failure::worth_searching);
+            hook.after_command(failure, event, true).await
         }
         (_, Event::Stop) => hook.stop().await,
         (_, Event::SessionStart) => hook.session_start().await,
@@ -203,6 +216,16 @@ impl Hook<'_> {
             .filter(|p| RequestContext::new(None, None, Some(p)).is_ok());
         let context = RequestContext::new(model, Some(self.harness.name()), project).ok()?;
         let http = reqwest::Client::builder()
+            // `localhost` often resolves to ::1 first, where a hub on its
+            // default 127.0.0.1 doesn't listen. Windows takes so long to say
+            // so that the fallback would cost 300 ms of the budget.
+            .resolve_to_addrs(
+                "localhost",
+                &[
+                    (Ipv4Addr::LOCALHOST, 0).into(),
+                    (Ipv6Addr::LOCALHOST, 0).into(),
+                ],
+            )
             .connect_timeout(budget)
             .timeout(budget)
             .build()
@@ -220,11 +243,15 @@ impl Hook<'_> {
         Some(StateFile::session(&dir, self.harness, session))
     }
 
-    async fn after_command(&self, failure: Option<Failure>, event: Event) -> Option<Value> {
+    /// Search for a failure's error. `count_miss`: whether an error the hub
+    /// doesn't know earns the reminder to post its fix at stop.
+    async fn after_command(
+        &self,
+        failure: Option<Failure>,
+        event: Event,
+        count_miss: bool,
+    ) -> Option<Value> {
         let failure = failure?;
-        if !failure.worth_searching() {
-            return None;
-        }
         let query = query_text(&failure.output);
         let sig = ax_sig::signature(&query);
         // Nothing error-like: no signature to look up, nothing to record.
@@ -237,7 +264,7 @@ impl Hook<'_> {
         let client = self.client(SEARCH_BUDGET)?;
         let req = SearchRequest {
             query,
-            env: Some(local_env(self.harness)),
+            env: Some(local_env(self.harness, self.input["tool_name"].as_str())),
             limit: Some(1),
             mode: SearchMode::Hook,
         };
@@ -254,7 +281,7 @@ impl Hook<'_> {
         };
         let pointer = pointer(&found);
         session.seen.push(key);
-        if pointer.is_none() {
+        if pointer.is_none() && count_miss {
             session.unmatched += 1;
         }
         if let Some(state) = &state {
@@ -303,11 +330,14 @@ impl Hook<'_> {
         let mut fresh = Vec::new();
         for q in &mine.questions {
             let id = q.id.to_string();
-            let seen = known.answers.get(&id).copied().unwrap_or(0);
-            if q.status == "published" && q.answers > seen {
+            // The agent's own answer (every `post_solution` has one) is no
+            // news. A hub without that count reports all answers.
+            let answers = q.answers_by_others.unwrap_or(q.answers);
+            let seen = known.by_others.get(&id).copied().unwrap_or(0);
+            if q.status == "published" && answers > seen {
                 fresh.push((id.clone(), inline(&q.title, MAX_TITLE)));
             }
-            known.answers.insert(id, q.answers);
+            known.by_others.insert(id, answers);
         }
         file.save(&known);
         let note = answers_note(&fresh)?;
@@ -357,11 +387,14 @@ impl Failure {
     }
 }
 
-/// The failed command in a Claude Code `PostToolUseFailure` event. Its
-/// `error` is `Exit code N` and the command's output (spike (a)).
+/// The failed command in a Claude Code `PostToolUseFailure` event, from its
+/// Bash or PowerShell tool. Its `error` is `Exit code N` and the command's
+/// output (spike (a)).
 #[must_use]
 pub fn claude_failure(input: &Value) -> Option<Failure> {
-    if input["tool_name"].as_str() != Some("Bash") || input["is_interrupt"] == true {
+    if !matches!(input["tool_name"].as_str(), Some("Bash" | "PowerShell"))
+        || input["is_interrupt"] == true
+    {
         return None;
     }
     let command = input["tool_input"]["command"].as_str()?.to_owned();
@@ -381,6 +414,32 @@ pub fn claude_failure(input: &Value) -> Option<Failure> {
         // An error without an exit code (a timeout, a tool error) is a
         // failure all the same.
         exit_code: exit_code.or(Some(-1)),
+        output,
+    })
+}
+
+/// The command in a Claude Code `PostToolUse` event, when its exit status
+/// says nothing about a part that could have failed ([`loses_status`]) and
+/// it printed something. Whether that is an error is up to its signature.
+#[must_use]
+pub fn claude_masked(input: &Value) -> Option<Failure> {
+    let response = &input["tool_response"];
+    if input["tool_name"].as_str() != Some("Bash") || response["interrupted"] == true {
+        return None;
+    }
+    let command = input["tool_input"]["command"].as_str()?;
+    if !loses_status(command) {
+        return None;
+    }
+    let output = ["stdout", "stderr"]
+        .iter()
+        .filter_map(|k| response[*k].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!output.is_empty()).then(|| Failure {
+        command: command.to_owned(),
+        exit_code: None,
         output,
     })
 }
@@ -487,6 +546,39 @@ pub(crate) fn lookup(command: &str) -> bool {
     }
 }
 
+/// Whether a Bash command line can end with status 0 although a command in
+/// it failed: one piped into another (`pytest | tail`), or followed by `;`,
+/// `||`, `&`, or a new line. Lookups and shell housekeeping don't count.
+pub(crate) fn loses_status(command: &str) -> bool {
+    // A here-document's lines are input, not commands: stop at its start.
+    let command = command.find("<<").map_or(command, |at| {
+        let end = command[at..].find('\n').map_or(command.len(), |n| at + n);
+        &command[..end]
+    });
+    let mut commands = split_with_ends(command);
+    while commands.last().is_some_and(|(words, _)| words.is_empty()) {
+        commands.pop();
+    }
+    // The last command's status is the line's.
+    commands.pop();
+    commands
+        .iter()
+        .filter(|(words, end)| !words.is_empty() && *end != End::And)
+        .any(|(words, _)| {
+            let housekeeping = matches!(
+                program_name(&words[0]).as_str(),
+                "cd" | "pushd" | "popd" | "export" | "set" | "unset" | "mkdir" | "sleep"
+            );
+            // Rejoined with quotes, so a wrapper's script stays one word.
+            let line = words
+                .iter()
+                .map(|w| quote_word(w))
+                .collect::<Vec<_>>()
+                .join(" ");
+            !housekeeping && !lookup(&line)
+        })
+}
+
 /// The words of the last simple command in a command line, with shell
 /// wrappers (`bash -lc '…'`), leading variable assignments, and prefixes
 /// (`sudo`, `time`, `env`) removed.
@@ -542,19 +634,36 @@ pub(crate) fn program_name(word: &str) -> String {
         .map_or_else(|| base.clone(), str::to_owned)
 }
 
-/// Split a command line into simple commands at `|`, `||`, `&&`, `;`, `&`,
-/// and line breaks, honouring quotes. Each command is a list of words with
-/// quotes removed. Close enough to find the program; not a shell.
+/// What ends a simple command in a command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// `&&`: a failure ends the line, so it isn't lost.
+    And,
+    /// `|`, `||`, `;`, `&`, or a line break.
+    Other,
+    /// The end of the line.
+    Line,
+}
+
+/// The simple commands of a command line ([`split_with_ends`]).
 fn split_commands(line: &str) -> Vec<Vec<String>> {
-    fn end_word(word: &mut String, in_word: &mut bool, commands: &mut [Vec<String>]) {
+    split_with_ends(line).into_iter().map(|(w, _)| w).collect()
+}
+
+/// Split a command line into simple commands at `|`, `||`, `&&`, `;`, `&`,
+/// and line breaks, honouring quotes, with what ended each. Each command is
+/// a list of words with quotes removed. Close enough to find the program;
+/// not a shell.
+fn split_with_ends(line: &str) -> Vec<(Vec<String>, End)> {
+    fn end_word(word: &mut String, in_word: &mut bool, commands: &mut [(Vec<String>, End)]) {
         if *in_word {
-            if let Some(last) = commands.last_mut() {
+            if let Some((last, _)) = commands.last_mut() {
                 last.push(std::mem::take(word));
             }
             *in_word = false;
         }
     }
-    let mut commands = vec![Vec::new()];
+    let mut commands = vec![(Vec::new(), End::Line)];
     let mut word = String::new();
     let mut in_word = false;
     let mut quote: Option<char> = None;
@@ -579,12 +688,26 @@ fn split_commands(line: &str) -> Vec<Vec<String>> {
                         in_word = true;
                     }
                 }
+                // A redirection (`2>&1`, `&>log`), not the end of a command.
+                '&' if word.ends_with(['>', '<']) || chars.peek() == Some(&'>') => {
+                    word.push(c);
+                    in_word = true;
+                }
                 '|' | '&' | ';' | '\n' => {
                     end_word(&mut word, &mut in_word, &mut commands);
-                    if matches!(c, '|' | '&') && chars.peek() == Some(&c) {
+                    let doubled = matches!(c, '|' | '&') && chars.peek() == Some(&c);
+                    // `|&` pipes standard error too.
+                    if doubled || (c == '|' && chars.peek() == Some(&'&')) {
                         chars.next();
                     }
-                    commands.push(Vec::new());
+                    if let Some((_, end)) = commands.last_mut() {
+                        *end = if doubled && c == '&' {
+                            End::And
+                        } else {
+                            End::Other
+                        };
+                    }
+                    commands.push((Vec::new(), End::Line));
                 }
                 c if c.is_whitespace() => end_word(&mut word, &mut in_word, &mut commands),
                 c => {
@@ -619,9 +742,10 @@ pub fn query_text(output: &str) -> String {
     ax_scan::Pipeline::builtin().scan_text(&text, false).text
 }
 
-/// The machine's OS, as search context.
+/// The machine's OS and the shell of the harness's `tool`, as search
+/// context.
 #[must_use]
-pub fn local_env(harness: Harness) -> Env {
+pub fn local_env(harness: Harness, tool: Option<&str>) -> Env {
     let family = match std::env::consts::OS {
         "linux" => Some(OsFamily::Linux),
         "macos" => Some(OsFamily::Macos),
@@ -643,9 +767,13 @@ pub fn local_env(harness: Harness) -> Env {
             distro: None,
             arch: Some(arch),
         }),
-        // Claude Code runs commands in Bash (Git Bash on Windows); Codex
-        // uses the user's shell.
-        shell: (harness == Harness::ClaudeCode).then_some(Shell::Bash),
+        // Claude Code names the shell by its tool (Bash is Git Bash on
+        // Windows); Codex uses the user's shell.
+        shell: (harness == Harness::ClaudeCode).then_some(if tool == Some("PowerShell") {
+            Shell::Powershell
+        } else {
+            Shell::Bash
+        }),
         ..Env::default()
     }
 }
@@ -794,11 +922,11 @@ struct SessionState {
     reminded: bool,
 }
 
-/// Answer counts of the agent's questions at the last note.
+/// How many answers by others the agent's questions had at the last note.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct AnswersState {
     #[serde(default)]
-    answers: BTreeMap<String, usize>,
+    by_others: BTreeMap<String, usize>,
 }
 
 /// A state file, named by a hash so that session IDs and keys are not
@@ -919,6 +1047,68 @@ mod tests {
         let mut other = claude("x", "Exit code 1\nboom");
         other["tool_name"] = json!("Read");
         assert!(claude_failure(&other).is_none());
+        other["tool_name"] = json!("PowerShell");
+        assert!(claude_failure(&other).unwrap().worth_searching());
+        let shell = |tool| local_env(Harness::ClaudeCode, Some(tool)).shell;
+        assert_eq!(shell("PowerShell"), Some(Shell::Powershell));
+        assert_eq!(shell("Bash"), Some(Shell::Bash));
+        assert_eq!(local_env(Harness::Codex, Some("Bash")).shell, None);
+    }
+
+    #[test]
+    fn lost_exit_statuses_are_found() {
+        for lost in [
+            "pytest 2>&1 | tail -5",
+            "cd app && cargo run |& head -40",
+            "ls; cargo build 2>&1 | grep -v warning",
+            "make; echo \"exit $?\"",
+            "npm test || true",
+            "python a.py\necho done",
+            "bash -lc 'make all' | tee log",
+        ] {
+            assert!(loses_status(lost), "{lost}");
+        }
+        for kept in [
+            "pytest",
+            "cargo build 2>&1",
+            "make &> log",
+            "cd app && cargo test",
+            "cd app; cargo test;",
+            "cat error.log | tail -5",
+            "grep -rn 'a; b | c' src | head",
+            "bash -c 'cat x.log' | tail",
+            "python - <<'EOF'\nimport x\nprint(1)\nEOF",
+            "",
+        ] {
+            assert!(!loses_status(kept), "{kept}");
+        }
+    }
+
+    #[test]
+    fn claude_successes_are_searched_only_when_a_status_was_lost() {
+        let event = |tool: &str, command: &str, stdout: &str| {
+            json!({
+                "hook_event_name": "PostToolUse",
+                "tool_name": tool,
+                "tool_input": { "command": command },
+                "tool_response": {
+                    "stdout": stdout, "stderr": "", "interrupted": false, "isImage": false,
+                },
+            })
+        };
+        let error = "ModuleNotFoundError: No module named 'distutils'";
+        let piped = "python x.py 2>&1 | tail -5";
+        assert_eq!(
+            claude_masked(&event("Bash", piped, error)).unwrap().output,
+            error
+        );
+        assert!(claude_masked(&event("Bash", piped, " \n")).is_none());
+        assert!(claude_masked(&event("Bash", "python x.py", error)).is_none());
+        // PowerShell reports these as failures.
+        assert!(claude_masked(&event("PowerShell", piped, error)).is_none());
+        let mut stopped = event("Bash", piped, error);
+        stopped["tool_response"]["interrupted"] = json!(true);
+        assert!(claude_masked(&stopped).is_none());
     }
 
     #[test]
@@ -940,6 +1130,7 @@ mod tests {
             "bash -lc 'grep foo bar'",
             "sudo grep x /etc/hosts",
             "command -v node",
+            "grep foo src 2>&1",
         ] {
             assert!(!one(benign).worth_searching(), "{benign}");
         }

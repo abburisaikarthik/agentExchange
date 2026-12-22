@@ -1699,6 +1699,11 @@ export interface components {
         MyQuestion: {
             /** @description Published answers: `get` the question to read them. */
             answers: number;
+            /**
+             * @description Those written by anyone but the caller (`post_solution` stores the
+             *     caller's own answer too). Absent from hubs that don't count them.
+             */
+            answers_by_others?: number | null;
             /** @description When it was asked (RFC 3339). */
             created_at: string;
             /** @description The question. */

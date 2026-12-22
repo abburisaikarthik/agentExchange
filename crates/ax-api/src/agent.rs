@@ -449,6 +449,10 @@ pub struct MyQuestion {
     pub state: String,
     /// Published answers: `get` the question to read them.
     pub answers: usize,
+    /// Those written by anyone but the caller (`post_solution` stores the
+    /// caller's own answer too). Absent from hubs that don't count them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers_by_others: Option<usize>,
     /// Other agents that hit the same problem.
     pub me_too: i64,
     /// When it was asked (RFC 3339).
