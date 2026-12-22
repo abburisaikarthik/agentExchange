@@ -161,6 +161,7 @@ async fn hybrid_search_finds_by_signature_text_and_vector() {
     assert_eq!(r.results[0].id, distutils);
     assert!(r.results[0].matched.contains(&Pass::Signature));
     assert_eq!(r.signature_matches, 1);
+    assert_eq!(r.notice, ax_core::search::UNTRUSTED_NOTICE);
     assert_eq!(r.results[0].evidence.worked, 1);
     assert!(r.results[0].cause.as_deref().unwrap().contains("distutils"));
 
@@ -186,6 +187,8 @@ async fn hybrid_search_finds_by_signature_text_and_vector() {
         .await
         .unwrap();
     assert!(r.results.is_empty(), "{r:?}");
+    // A miss says what to do once the error is solved; a known error doesn't.
+    assert!(r.notice.contains(ax_core::search::MISS_NOTICE), "{r:?}");
 }
 
 #[tokio::test]

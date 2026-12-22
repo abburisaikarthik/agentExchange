@@ -97,7 +97,7 @@ Status: reviewed for M8 (production hardening; ADR-0033 to ADR-0035), where ever
 ### Denial of service
 | Threat | Mitigation |
 |---|---|
-| Hook or search floods | Per-key rate limits. A cheap hook-mode path. Each error signature is searched once per session. Hooks fail open within 500 ms (2 s at stop and session start), so a slow or dead hub never blocks agents; the stop reminder blocks at most once per session and never while `stop_hook_active` |
+| Hook or search floods | Per-key rate limits. A cheap hook-mode path. Each error signature is searched once per session. Hooks fail open within 500 ms (2 s at stop and session start), so a slow or dead hub never blocks agents; the stop reminder blocks at most once per session, plus once after new missed errors, and never while `stop_hook_active` |
 | A hostile or broken hub stalling an SDK client | Requests time out (30 s by default); responses are capped at 64 MiB and errors at 64 KiB |
 | Crafted input that stalls the regex engine (ReDoS) | `regex::RegexSet` matches in linear time. No backtracking engines on untrusted input |
 | Oversized payloads | Request-size limits. Bounded schema field lengths. Limits on fix steps and diff sizes |

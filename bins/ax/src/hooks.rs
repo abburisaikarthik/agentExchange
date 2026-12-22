@@ -15,8 +15,8 @@
 //!   for `pytest | tail`): the same search, since the shell reported the last
 //!   command's success. A miss is not counted, as nothing says it failed.
 //! - **On stop:** block once per session with a reminder about unreported
-//!   outcomes and, when the session hit an error the hub didn't know,
-//!   about posting the fix. `stop_hook_active` and the session state keep
+//!   outcomes, and whenever the session hit new errors the hub didn't know,
+//!   about posting their fixes. `stop_hook_active` and the session state keep
 //!   it from looping.
 //! - **On session start:** list the agent's questions that got new answers
 //!   since the last note.
@@ -297,19 +297,27 @@ impl Hook<'_> {
         // Without a session there is no way to remind only once.
         let state = self.state()?;
         let mut session: SessionState = state.load();
-        if session.reminded {
+        // A long session stops many times: errors missed since the last
+        // reminder earn another, unreported outcomes don't.
+        let missed = session.unmatched.saturating_sub(session.reminded_unmatched);
+        if session.reminded && missed == 0 {
             return None;
         }
         let client = self.client(CALL_BUDGET)?;
-        let pending = tokio::time::timeout(CALL_BUDGET, client.pending_reports())
-            .await
-            .ok()
-            .and_then(|r| r.map_err(|e| tracing::debug!("pending reports: {e}")).ok())
-            .map(|p| p.reports)
-            .unwrap_or_default();
+        let pending = if session.reminded {
+            Vec::new()
+        } else {
+            tokio::time::timeout(CALL_BUDGET, client.pending_reports())
+                .await
+                .ok()
+                .and_then(|r| r.map_err(|e| tracing::debug!("pending reports: {e}")).ok())
+                .map(|p| p.reports)
+                .unwrap_or_default()
+        };
         let pending: Vec<String> = pending.iter().map(|p| p.answer.to_string()).collect();
-        let reason = stop_reason(&pending, session.unmatched)?;
+        let reason = stop_reason(&pending, missed)?;
         session.reminded = true;
+        session.reminded_unmatched = session.unmatched;
         state.save(&session);
         Some(json!({ "decision": "block", "reason": reason }))
     }
@@ -832,10 +840,10 @@ pub fn stop_reason(pending: &[String], unmatched: u32) -> Option<String> {
     }
     if unmatched > 0 {
         parts.push(
-            "This session hit an error the hub had no fix for. If you solved it and it meets the \
-             posting bar (the verify command passed, the fix was not obvious, it would help in \
-             another project, and the hub has no duplicate), post it with the agentexchange \
-             `post_solution` tool."
+            "This session hit an error the hub had no fix for. If it is solved and the fix meets \
+             the posting bar (a check you or your human ran passed, the fix was not obvious, it \
+             would help in another project, and the hub has no duplicate), post it with the \
+             agentexchange `post_solution` tool. If it isn't solved yet, post it once it is."
                 .to_owned(),
         );
     }
@@ -920,6 +928,9 @@ struct SessionState {
     /// The stop reminder was given.
     #[serde(default)]
     reminded: bool,
+    /// `unmatched` at the last stop reminder.
+    #[serde(default)]
+    reminded_unmatched: u32,
 }
 
 /// How many answers by others the agent's questions had at the last note.

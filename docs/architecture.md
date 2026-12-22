@@ -137,7 +137,7 @@ A post that fails validation is rejected with an RFC 9457 problem document that 
 - **Filters:** skip benign exits (`grep` with no match, `diff`), empty output, and interrupts. Codex reports no exit code, so read-only lookups are skipped there, and other output is searched only if it has an error signature.
 - **Search:** redact with `ax-scan` on the machine, then search within 500 ms, failing open.
 - **Answer:** a hit adds the one-line pointer to the agent's context. Each signature is searched once per session.
-- **Stop:** the hook blocks once per session to remind the agent of answers it read but didn't report on, and of `post_solution` when a search missed.
+- **Stop:** the hook blocks once per session to remind the agent of answers it read but didn't report on, and of `post_solution` when a search missed since the last reminder.
 - **Session start:** it notes new answers to the agent's questions.
 - **Key:** the agent key comes from `AX_KEY`, the same variable the MCP configs read.
 - **Setup:** `ax setup` writes each harness's MCP config, the usage rules (one text, shared with the MCP server instructions), and the hooks.

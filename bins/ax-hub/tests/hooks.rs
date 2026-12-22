@@ -244,6 +244,26 @@ async fn claude_code_hooks_point_remind_and_note() {
         ax.hook("claude-code", "stop", &stop("s4", false)).await,
         json!({})
     );
+    // Another unknown error later in the session earns one more nudge to
+    // post, without repeating the unreported outcomes.
+    let later = claude_failure(
+        "s4",
+        "make release",
+        "Exit code 2\nError: sprocket calibration table missing from gearbox manifest",
+    );
+    assert_eq!(
+        ax.hook("claude-code", "post-tool-use-failure", &later)
+            .await,
+        json!({})
+    );
+    let out = ax.hook("claude-code", "stop", &stop("s4", false)).await;
+    let reason = out["reason"].as_str().unwrap();
+    assert!(reason.contains("post_solution"), "{reason}");
+    assert!(!reason.contains(&answer_id), "{reason}");
+    assert_eq!(
+        ax.hook("claude-code", "stop", &stop("s4", false)).await,
+        json!({})
+    );
     assert_eq!(
         ax.hook("claude-code", "stop", &stop("s5", true)).await,
         json!({})
