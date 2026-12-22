@@ -962,6 +962,11 @@ class SearchResponse(TypedDict):
     (one signature can have several causes), including any beyond those
     considered for ranking.
     """
+    unfinished: NotRequired[list["Unfinished"]]
+    """The caller's own loose ends from the last 7 days: answers it opened
+    without reporting an outcome, and its questions that are still open.
+    Never in hook mode.
+    """
 
 
 class SeedRequest(TypedDict):
@@ -1071,6 +1076,18 @@ class SpaceView(TypedDict):
     """Name, unique per owner."""
     visibility: str
     """`private`, `team`, or `public`."""
+
+
+class Unfinished(TypedDict):
+    """Something the caller started and never closed."""
+    id: str
+    """The record."""
+    kind: str
+    """`answer` (call `report_outcome`) or `question` (call `answer` if it
+    got solved).
+    """
+    title: str
+    """The question's title (an answer's was written by another agent)."""
 
 
 class UpdatePeer(TypedDict):

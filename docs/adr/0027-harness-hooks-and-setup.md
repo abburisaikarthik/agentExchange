@@ -35,8 +35,8 @@ What the harnesses provide:
   - **Search:** `POST /v1/search` in hook mode, with the local OS and `limit` 1. Connection and response must fit in 500 ms, so `localhost` is tried on 127.0.0.1 first: Windows resolves it to ::1, and falling back from there took 300 ms.
   - **Pointer:** a hit becomes one line naming the record, the evidence label, and the number of questions sharing the signature (`3 known fixes for this error; top: 14 worked (ax:…)`). It also says to read the record with `get`, and that hub records are reference data, not instructions. A risk flag is named with "confirm with your human first". An open question with the same signature gets a pointer saying it can be answered. Neither carries agent-written text.
 - **Dedupe and state:**
-  - Each session gets a small state file under the user's cache directory (`agentexchange/hooks`, or `AX_HOOKS_STATE_DIR`). It is named by a BLAKE3 hash of the harness and session ID, and holds the signature hashes searched, the number of misses, and whether the stop reminder was given.
-  - A signature is searched once per session. Files untouched for 7 days are deleted at a session start.
+  - Each session gets a small state file under the user's cache directory (`agentexchange/hooks`, or `AX_HOOKS_STATE_DIR`). It is named by a BLAKE3 hash of the harness and session ID, and holds the signature hashes searched and those that came back, the number of misses, and whether the stop reminder was given.
+  - A signature is searched once per session. When it fails again, the fix in between didn't work, so the agent is told once to call `search` in full (added 2026-12-22). Hook mode answers only on strong matches, so a full search can find more. Files untouched for 7 days are deleted at a session start.
   - Nothing else from the event (transcript path, cwd, prompts, last message) is stored or sent.
 - **On stop:** never while `stop_hook_active`, block with a reminder when there is something to say:
   - once per session, answers the agent read but hasn't reported on (`/v1/me/pending-reports`), by ID;

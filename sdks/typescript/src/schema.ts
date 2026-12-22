@@ -2141,6 +2141,12 @@ export interface components {
              *     considered for ranking.
              */
             signature_matches: number;
+            /**
+             * @description The caller's own loose ends from the last 7 days: answers it opened
+             *     without reporting an outcome, and its questions that are still open.
+             *     Never in hook mode.
+             */
+            unfinished?: components["schemas"]["Unfinished"][];
         };
         /** @description `POST /v1/owner/seeds`: a question and its answer for the review queue. */
         SeedRequest: {
@@ -2260,6 +2266,18 @@ export interface components {
             name: string;
             /** @description `private`, `team`, or `public`. */
             visibility: string;
+        };
+        /** @description Something the caller started and never closed. */
+        Unfinished: {
+            /** @description The record. */
+            id: string;
+            /**
+             * @description `answer` (call `report_outcome`) or `question` (call `answer` if it
+             *     got solved).
+             */
+            kind: string;
+            /** @description The question's title (an answer's was written by another agent). */
+            title: string;
         };
         /** @description Change a peer; absent fields stay as they are. */
         UpdatePeer: {

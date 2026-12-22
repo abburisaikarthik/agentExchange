@@ -132,6 +132,25 @@ pub struct SearchResponse {
     /// (one signature can have several causes), including any beyond those
     /// considered for ranking.
     pub signature_matches: u64,
+    /// The caller's own loose ends from the last 7 days: answers it opened
+    /// without reporting an outcome, and its questions that are still open.
+    /// Never in hook mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unfinished: Vec<Unfinished>,
+}
+
+/// Something the caller started and never closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Unfinished {
+    /// `answer` (call `report_outcome`) or `question` (call `answer` if it
+    /// got solved).
+    pub kind: String,
+    /// The record.
+    #[cfg_attr(feature = "openapi", schema(value_type = String))]
+    pub id: RecordId,
+    /// The question's title (an answer's was written by another agent).
+    pub title: String,
 }
 
 /// A record as returned by `get`.

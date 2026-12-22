@@ -173,7 +173,15 @@ async fn claude_code_hooks_point_remind_and_note() {
     // The hub keeps only the signature's hash, as demand.
     assert_eq!(demand(&w).await, (1, 0));
 
-    // The same error again in this session: searched once.
+    // The same error again in this session is not searched again: the fix in
+    // between failed, so the agent is told once to search in full.
+    let again = ax
+        .hook("claude-code", "post-tool-use-failure", &event)
+        .await;
+    let text = context(&again);
+    assert!(text.contains("came back"), "{text}");
+    assert!(text.contains("`search`"), "{text}");
+    assert_eq!(demand(&w).await, (1, 0));
     let again = ax
         .hook("claude-code", "post-tool-use-failure", &event)
         .await;

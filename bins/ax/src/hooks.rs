@@ -10,7 +10,8 @@
 //!   Codex `PostToolUse`): skip benign exits, redact the output here, and
 //!   search the hub in hook mode within [`SEARCH_BUDGET`]. A hit becomes a
 //!   one-line pointer with its evidence label, never the fix itself.
-//!   Repeats of one error in a session are searched once.
+//!   Repeats of one error in a session are searched once; the first repeat
+//!   gets a reminder to search in full, since the fix in between failed.
 //! - **After a Claude Code command whose exit status was lost** (`PostToolUse`
 //!   for `pytest | tail`): the same search, since the shell reported the last
 //!   command's success. A miss is not counted, as nothing says it failed.
@@ -55,6 +56,12 @@ const STATE_TTL: Duration = Duration::from_hours(7 * 24);
 const MAX_LISTED: usize = 5;
 /// Room for one agent-written title in a note.
 const MAX_TITLE: usize = 80;
+
+/// Said once when an error comes back in a session.
+const REPEATED: &str = "agentexchange: this error came back, so what was tried since didn't fix \
+it. Before the next attempt, call the agentexchange `search` tool with the full error text and \
+your environment, even if you think you know the fix: it also finds related errors that the \
+automatic check skips. If the failed fix came from the hub, report it as failed.";
 
 /// The harness a hook runs in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -259,7 +266,15 @@ impl Hook<'_> {
         let state = self.state();
         let mut session: SessionState = state.as_ref().map(StateFile::load).unwrap_or_default();
         if session.seen.contains(&key) {
-            return None;
+            // Only a real failure says that a fix didn't work.
+            if !count_miss || session.repeated.contains(&key) {
+                return None;
+            }
+            // Without a state file there is no way to remind only once.
+            let state = state?;
+            session.repeated.push(key);
+            state.save(&session);
+            return Some(context(event, REPEATED));
         }
         let client = self.client(SEARCH_BUDGET)?;
         let req = SearchRequest {
@@ -922,6 +937,9 @@ struct SessionState {
     /// Signature hashes already searched.
     #[serde(default)]
     seen: Vec<String>,
+    /// Those that failed again and got the reminder.
+    #[serde(default)]
+    repeated: Vec<String>,
     /// Searches that found nothing.
     #[serde(default)]
     unmatched: u32,

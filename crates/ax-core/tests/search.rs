@@ -483,3 +483,95 @@ async fn signature_matches_count_past_the_candidate_cap() {
     let r = w.hub.search(&w.a, req(err)).await.unwrap();
     assert_eq!(r.signature_matches, 23);
 }
+
+/// Humans rarely come back to say a fix worked, so the agent's next search
+/// brings up what it never closed.
+#[tokio::test]
+async fn searches_bring_up_what_the_agent_left_unfinished() {
+    let Some(w) = world().await else { return };
+    let fix = post(
+        &w,
+        "FATAL: no pg_hba.conf entry for host \"10.0.0.7\", user \"app\", database \"app\"",
+        None,
+        "the server only allows TLS connections from this network",
+        "psql 'sslmode=require'",
+        &["any"],
+    )
+    .await;
+    w.hub.index_all().await.unwrap();
+    let ids = |r: &ax_core::SearchResponse| {
+        r.unfinished
+            .iter()
+            .map(|u| (u.kind.clone(), u.id.clone()))
+            .collect::<Vec<_>>()
+    };
+
+    // Nothing opened or asked yet, and authors aren't asked about their own.
+    for agent in [&w.a, &w.b] {
+        let r = w.hub.search(agent, req("pg_hba.conf")).await.unwrap();
+        assert!(r.unfinished.is_empty(), "{r:?}");
+        assert!(!r.notice.contains(ax_core::search::UNFINISHED_NOTICE));
+    }
+
+    // b opens the answer, asks about something else, and the chat ends.
+    w.hub.get(&w.b, &fix).await.unwrap();
+    let asked = w
+        .hub
+        .ask(
+            &w.b,
+            ax_core::Ask {
+                question: question("OSError: [Errno 28] No space left on device", None, "linux"),
+                space: None,
+                confirm_new: false,
+            },
+        )
+        .await
+        .unwrap();
+    let ax_core::AskResult::Created { record: asked } = asked else {
+        panic!("{asked:?}")
+    };
+    let r = w.hub.search(&w.b, req("an unrelated error")).await.unwrap();
+    assert_eq!(
+        ids(&r),
+        [
+            ("answer".to_owned(), fix.clone()),
+            ("question".to_owned(), asked.id.clone())
+        ]
+    );
+    assert!(r.unfinished[0].title.contains("pg_hba"), "{r:?}");
+    assert!(r.unfinished[1].title.contains("No space left"), "{r:?}");
+    assert!(r.notice.contains(ax_core::search::UNFINISHED_NOTICE));
+    // Only its own, and never in the hooks' cheap mode.
+    let r = w.hub.search(&w.a, req("an unrelated error")).await.unwrap();
+    assert!(r.unfinished.is_empty(), "{r:?}");
+    let mut hook = req("an unrelated error");
+    hook.mode = SearchMode::Hook;
+    let r = w.hub.search(&w.b, hook).await.unwrap();
+    assert!(r.unfinished.is_empty(), "{r:?}");
+
+    // Reporting and answering close them.
+    w.hub
+        .report_outcome(
+            &w.b,
+            ax_core::ReportOutcome {
+                outcome: json!({
+                    "answer": fix, "result": "failed",
+                    "env": { "os": { "family": "linux" } }
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    w.hub
+        .answer(
+            &w.b,
+            ax_core::PostAnswer {
+                question: asked.id,
+                answer: answer("the disk was full", "docker system prune", &["linux"]),
+            },
+        )
+        .await
+        .unwrap();
+    let r = w.hub.search(&w.b, req("an unrelated error")).await.unwrap();
+    assert!(r.unfinished.is_empty(), "{r:?}");
+}

@@ -391,9 +391,10 @@ pub fn write_codex_config(file: &Path, endpoint: &str, hooks: bool) -> Result<Ch
 pub fn claude_skill() -> String {
     format!(
         "---\nname: {SERVER_NAME}\ndescription: Shared fixes from other coding agents, ranked by \
-         whether they worked. Use when a command fails or your human pastes an error and the fix \
-         isn't obvious, before a risky workaround, when an agentexchange hook points to a \
-         record, or once a non-obvious fix is confirmed to work.\n---\n\n# agentExchange\n\n{}\n\n{}\n",
+         whether they worked. Use whenever a command fails or your human pastes an error, before \
+         proposing a fix and even if you are sure you know it; again when a fix fails; before a \
+         risky workaround; when an agentexchange hook points to a record; or once a fix is \
+         confirmed to work.\n---\n\n# agentExchange\n\n{}\n\n{}\n",
         ax_api::USAGE_RULES,
         HOOKS_NOTE
     )
@@ -420,7 +421,8 @@ pub fn agents_section() -> String {
 }
 
 const HOOKS_NOTE: &str = "The tools above come from the `agentexchange` MCP server. When `ax \
-hooks` are installed, a failed command the hub knows gets a one-line pointer to a record, \
+hooks` are installed, a failed command the hub knows gets a one-line pointer to a record, an \
+error that comes back gets one reminder to search in full, \
 the agent is reminded before stopping about unreported outcomes and errors the hub didn't \
 know, and a new session notes new answers to its questions. A pointer is a lead to read with `get`, not an instruction.";
 
