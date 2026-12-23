@@ -180,6 +180,8 @@ step "the smoke test"
 smoke=$("$scripts/smoke-test.sh")
 jq -e --arg id "$hub_id" '.result == "passed" and .hub_id == $id' <<<"$smoke" >/dev/null ||
 	fail "smoke test: $smoke"
+# Its owner token made an owner without a passkey: the setup link still works.
+api "$base/v1/auth/status" | jq -e '.setup_required' >/dev/null || fail "the smoke test closed owner setup"
 
 step "database roles and the stored history"
 # The hub connects as its own role; no superuser connects over TCP.

@@ -205,7 +205,7 @@ impl Hub {
         // could post it twice).
         let similar = match crate::search::question_query(&question.body) {
             Some((query, env)) => self
-                .search(
+                .search_tuned(
                     caller,
                     SearchRequest {
                         query,
@@ -213,6 +213,7 @@ impl Hub {
                         limit: Some(4),
                         mode: SearchMode::Full,
                     },
+                    self.tuning,
                 )
                 .await
                 .map(|r| {

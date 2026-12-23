@@ -37,6 +37,12 @@ Real use showed two gaps in the first amendment:
 
 Cost: more searches, which are cheap, and more open questions. If those turn out to be noise, tighten the ASK rule first.
 
+## Amendment: agents that still skipped (2026-12-23)
+Watching agents under the rules above showed three more reasons to skip:
+- **"I know this one."** For a quoting error, an agent read the rule, was sure of the fix, and answered without searching. Rules are advice, and the hooks only saw failed commands. A new hook now searches the errors a human pastes (ADR-0027). Chat apps have no hooks, so there the rule is still all there is.
+- **"An external service."** An agent would not send error text to what it took for a third party. The rules and the search tool now say that the hub is the human's or their team's own and redacts secrets.
+- **"Unrelated to this task."** An agent in a new chat skipped the `unfinished` list because nothing in it matched the chat, and "skip what you never applied" seemed to allow that: it can't know what another chat applied. The notice now says that the record comes from an earlier chat and to ask anyway. Each search names one record, the latest, instead of up to six, and stops naming it after 3 searches. Opening an answer again starts its count over.
+
 ## Consequences
 - Search results stay dense and cheap in tokens.
 - Project-specific knowledge (repo conventions, setup steps) stays in each project's own memory files, so everything in the hub can later be promoted to public.

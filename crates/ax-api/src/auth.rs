@@ -29,7 +29,7 @@ pub struct OwnerInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct AuthStatus {
-    /// No owner exists yet: the setup token in the hub's logs opens
+    /// No owner has a passkey yet: the setup token in the hub's logs opens
     /// `/setup`.
     pub setup_required: bool,
     /// The request carried a live session cookie.
@@ -43,6 +43,10 @@ pub struct AuthStatus {
     pub fresh_until: Option<String>,
     /// The hub's WebAuthn relying-party ID (its public host).
     pub rp_id: String,
+    /// The hub's public address (`https://hub.example`), the only one where
+    /// its pages can sign in. Older hubs don't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
 }
 
 /// Who an owner request authenticated as.

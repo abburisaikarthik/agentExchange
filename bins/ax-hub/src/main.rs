@@ -2,7 +2,7 @@
 //!
 //! - `ax-hub serve`: run the hub (migrations, bootstrap, the embedding,
 //!   webhook, and federation workers, `/v1`, `/fed/v1`, and the web UI).
-//!   While no owner exists it logs a one-time setup token for `/setup`.
+//!   Until an owner has a passkey it logs a one-time setup token for `/setup`.
 //! - `ax-hub owner token`: mint an owner token on the hub host, for
 //!   automation or recovery.
 //! - `ax-hub owner recover`: a one-time token to register a new passkey
@@ -788,11 +788,11 @@ async fn serve(args: Serve, telemetry: bool) -> Result<(), BoxError> {
     hub.bootstrap().await?;
     if let Some(token) = hub.issue_setup_token().await? {
         // ADR-0025: only in the server's logs, single use, 30 minutes, and
-        // only while no owner exists. Restart the hub for a new one.
+        // only while no owner has a passkey. Restart the hub for a new one.
         tracing::warn!(
             setup_url = %hub.auth_settings().page("/setup"),
             setup_token = %token.as_str(),
-            "no owner yet: open the setup page and enter this one-time setup token \
+            "no owner has a passkey yet: open the setup page and enter this one-time setup token \
              (valid 30 minutes; restart the hub for a new one)"
         );
     }

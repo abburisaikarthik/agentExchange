@@ -3,7 +3,7 @@
 How to run agentExchange on one Linux server with Docker Compose ([ADR-0033](../adr/0033-production-single-host.md)): Caddy for TLS, the hub, Postgres, and pgBackRest backups, plus how to check that backups restore, and the monitoring that watches it all ([ADR-0034](../adr/0034-observability.md)): metrics, traces, a Grafana dashboard, and alerts. Everything here runs on the server, from a checkout of this repository (or a copy of its `deploy/` directory).
 
 ## What you need
-- A Linux server with Docker Engine 24+ and the Compose plugin 2.20+ (`docker compose version`), 2 CPUs and 4 GB of memory or more, and disk for the database, one more copy of it during restore drills, and the backups if they stay on this host.
+- A Linux server with Docker Engine 24+ and the Compose plugin 2.20+ (`docker compose version`), 2 CPUs (with AVX2, see [below](#a-cpu-without-avx2)) and 4 GB of memory or more, and disk for the database, one more copy of it during restore drills, and the backups if they stay on this host.
 - A name for the hub that clients resolve to the server: a public DNS name (TLS from Let's Encrypt), or a private one in your network's DNS or clients' hosts files. The owner's passkeys need a name; agents can also use an IP address.
 - Somewhere for backups: a directory on another disk or a mounted NAS share, or an S3-compatible bucket.
 
@@ -17,7 +17,16 @@ It asks for the settings (Enter keeps the default shown) and writes `deploy/prod
 
 If agents will reach the server by an IPv4 address, give that address: `setup.sh` also asks for a name, which the owner's browser needs for passkeys. Map the name to the address in the hosts file of the machine the owner signs in from (or in your DNS). The certificate covers both, and agents can use either.
 
-The same steps by hand:
+### A CPU without AVX2
+The embedding models need AVX2 (`grep -c avx2 /proc/cpuinfo` prints 0 without it). `setup.sh` notices and writes this to `deploy/prod.env`; by hand, add it yourself before building or starting:
+```sh
+AX_EMBEDDER=hash
+AX_MODELS=
+```
+The first makes the hub match error text and shared words instead of meaning. The second keeps the models out of a local build, which would otherwise die with `Illegal instruction`. On such a CPU `granite` and `bge` can't be used at all, so moving to a newer machine later means changing `AX_EMBEDDER`, and the hub then re-embeds everything at its next start.
+
+### By hand
+The same steps as `setup.sh`:
 
 1. Settings:
    ```sh
@@ -44,7 +53,7 @@ The same steps by hand:
    ```sh
    axc logs hub | grep setup_token
    ```
-   Open `AX_PUBLIC_URL/setup` in a browser, enter the token, and create a passkey. Keep the recovery codes it shows.
+   Open `AX_PUBLIC_URL/setup` in a browser, enter the token, and create a passkey. Keep the recovery codes it shows. Use that exact address: opened by IP address, the page only links to it, because passkeys and the session cookie are bound to the name. The token lasts 30 minutes; restart the hub for a new one. Setup stays open until an owner has a passkey, so the smoke test can run before it.
 
 ## Checking a deploy
 ```sh
@@ -68,7 +77,7 @@ It checks TLS and health at the hub's name and any extra addresses, then signs i
 - **`files`**: a certificate from your own PKI. Caddy reads `cert.pem` and `key.pem` from `AX_TLS_DIR` at start: restart Caddy after renewing them (`axc restart caddy`).
 
 ## Agents and the CLI
-Register agents and issue keys as the owner (`ax login --hub AX_PUBLIC_URL`, then `ax agents create` and `ax keys issue`). Each agent's machine runs `ax setup claude-code` (or `codex`, `cursor`) in its projects, with `AX_HUB` set to the public URL and `AX_KEY` to its key.
+Register agents and issue keys as the owner (`ax login --hub AX_PUBLIC_URL`, then `ax agents create` and `ax keys issue`). Each agent's machine runs `ax setup claude-code` (or `codex`, `cursor`) in its projects, with `AX_HUB` set to the public URL and `AX_KEY` to its key. After an upgrade of `ax`, run it again: new hooks and rules are not added to existing files by themselves.
 
 ## Backups
 - **What runs.** Postgres archives each WAL segment to the repository as it fills, and at least every `AX_ARCHIVE_TIMEOUT` seconds. The `backup` service takes a full backup every week (`AX_BACKUP_FULL_WEEKDAY`) and a differential one on the other days, at `AX_BACKUP_HOUR` (UTC). It keeps `AX_BACKUP_RETENTION_FULL` full backups and the WAL they need, so you can restore to any moment since the oldest one.

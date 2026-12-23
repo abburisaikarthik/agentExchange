@@ -488,6 +488,60 @@ async fn new_recovery_codes(conn: &mut PgConnection, owner_id: Uuid) -> Result<V
     Ok(codes)
 }
 
+/// Create the hub's first owner and its default space.
+async fn create_first_owner(
+    conn: &mut PgConnection,
+    id: Uuid,
+    display_name: &str,
+) -> Result<Owner> {
+    let owner = identity::create_owner_with_id(conn, id, display_name).await?;
+    identity::create_space(
+        conn,
+        owner.id,
+        "default",
+        Visibility::Private,
+        &License::cc0(),
+    )
+    .await?;
+    audit_owner(
+        conn,
+        owner.id,
+        events::audit::OWNER_CREATED,
+        &owner.id.to_string(),
+        &json!({ "display_name": owner.display_name }),
+    )
+    .await?;
+    Ok(owner)
+}
+
+/// How far first-boot setup is.
+enum FirstBoot {
+    /// No owner exists.
+    NoOwner,
+    /// The operator made an owner (`ax-hub owner token`) that has no
+    /// passkey yet: setup registers the first one for it.
+    NoPasskey(Owner),
+    /// An owner has a passkey, so setup is closed.
+    Done,
+}
+
+async fn first_boot(conn: &mut PgConnection) -> Result<FirstBoot> {
+    let owners = identity::owners(conn).await?;
+    for owner in &owners {
+        if !owner_auth::passkeys_of(conn, owner.id).await?.is_empty() {
+            return Ok(FirstBoot::Done);
+        }
+    }
+    Ok(owners
+        .into_iter()
+        .next()
+        .map_or(FirstBoot::NoOwner, FirstBoot::NoPasskey))
+}
+
+fn already_set_up() -> CoreError {
+    CoreError::Conflict("the hub is already set up; sign in instead".into())
+}
+
 fn owner_info(owner: &Owner) -> OwnerInfo {
     OwnerInfo {
         id: owner.id,
@@ -523,17 +577,17 @@ impl Hub {
         &self.auth
     }
 
-    /// Whether no owner exists yet (first-boot setup is open).
+    /// Whether no owner has a passkey yet (first-boot setup is open).
     ///
     /// # Errors
     /// Storage errors.
     pub async fn setup_required(&self) -> Result<bool> {
         let mut conn = self.store.acquire().await?;
-        Ok(identity::owners(&mut conn).await?.is_empty())
+        Ok(!matches!(first_boot(&mut conn).await?, FirstBoot::Done))
     }
 
-    /// While no owner exists, issue a first-boot setup token (replacing any
-    /// unused one). `None` once an owner exists.
+    /// While no owner has a passkey, issue a first-boot setup token
+    /// (replacing any unused one). `None` once one has.
     ///
     /// # Errors
     /// Storage errors.
@@ -542,7 +596,7 @@ impl Hub {
         ax_store::sqlx::query("SELECT pg_advisory_xact_lock(hashtext('ax.ensure_owner'))")
             .execute(&mut *tx)
             .await?;
-        if !identity::owners(&mut tx).await?.is_empty() {
+        if matches!(first_boot(&mut tx).await?, FirstBoot::Done) {
             return Ok(None);
         }
         let token = secret(TokenKind::Setup)?;
@@ -602,13 +656,13 @@ impl Hub {
             })?;
         let (owner_id, display_name, exclude) = match enrollment.owner_id {
             None => {
-                if !identity::owners(&mut tx).await?.is_empty() {
-                    return Err(CoreError::Conflict(
-                        "the hub is already set up; sign in instead".into(),
-                    ));
-                }
-                let name = label_or(req.display_name.as_deref(), "owner")?;
-                (Uuid::now_v7(), name, Vec::new())
+                let (owner_id, name) = match first_boot(&mut tx).await? {
+                    FirstBoot::NoOwner => (Uuid::now_v7(), "owner".to_owned()),
+                    FirstBoot::NoPasskey(owner) => (owner.id, owner.display_name),
+                    FirstBoot::Done => return Err(already_set_up()),
+                };
+                let name = label_or(req.display_name.as_deref(), &name)?;
+                (owner_id, name, Vec::new())
             }
             Some(owner_id) => {
                 let owner = identity::get_owner(&mut tx, owner_id).await?;
@@ -643,8 +697,8 @@ impl Hub {
     }
 
     /// Finish setup or recovery enrollment: verify the new passkey, spend
-    /// the token, create the owner (setup) or end its sessions (recovery),
-    /// store the passkey and new recovery codes, and sign in.
+    /// the token, create the owner (setup, unless it only lacked a passkey)
+    /// or end its sessions (recovery), store the passkey and new recovery codes, and sign in.
     ///
     /// # Errors
     /// [`AuthError::Unauthorized`] for a bad token, ceremony, or
@@ -680,31 +734,21 @@ impl Hub {
                 ax_store::sqlx::query("SELECT pg_advisory_xact_lock(hashtext('ax.ensure_owner'))")
                     .execute(&mut *tx)
                     .await?;
-                if !identity::owners(&mut tx).await?.is_empty() {
-                    return Err(CoreError::Conflict(
-                        "the hub is already set up; sign in instead".into(),
-                    ));
+                match first_boot(&mut tx).await? {
+                    FirstBoot::NoOwner => {
+                        create_first_owner(&mut tx, state.owner_id, &state.display_name).await?
+                    }
+                    FirstBoot::NoPasskey(owner) if owner.id == state.owner_id => {
+                        identity::rename_owner(&mut tx, owner.id, &state.display_name).await?
+                    }
+                    // The passkey is bound to another owner ID.
+                    FirstBoot::NoPasskey(_) => {
+                        return Err(CoreError::Conflict(
+                            "the hub got an owner in the meantime; enter the token again".into(),
+                        ));
+                    }
+                    FirstBoot::Done => return Err(already_set_up()),
                 }
-                let owner =
-                    identity::create_owner_with_id(&mut tx, state.owner_id, &state.display_name)
-                        .await?;
-                identity::create_space(
-                    &mut tx,
-                    owner.id,
-                    "default",
-                    Visibility::Private,
-                    &License::cc0(),
-                )
-                .await?;
-                audit_owner(
-                    &mut tx,
-                    owner.id,
-                    events::audit::OWNER_CREATED,
-                    &owner.id.to_string(),
-                    &json!({ "display_name": owner.display_name }),
-                )
-                .await?;
-                owner
             }
             Some(owner_id) => {
                 let owner = identity::get_owner(&mut tx, owner_id).await?;

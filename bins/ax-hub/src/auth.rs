@@ -127,12 +127,10 @@ pub fn origin_is(headers: &axum::http::HeaderMap, origin: &str) -> bool {
         .is_some_and(|o| o == origin)
 }
 
-fn cross_origin() -> Response {
-    Problem::new(
-        StatusCode::FORBIDDEN,
-        "forbidden",
-        "a request made with the session cookie must come from the hub's own pages (Origin)",
-    )
+fn cross_origin(origin: &str) -> Response {
+    Problem::forbidden(&format!(
+        "a request made with the session cookie must come from the hub's own pages, at {origin}"
+    ))
     .into_response()
 }
 
@@ -205,9 +203,9 @@ async fn with_session(state: &AuthState, mut req: Request, next: Next, cookie: &
         Ok(None) => return next.run(req).await,
         Err(e) => return Problem::from(e).into_response(),
     };
-    if changes_state(req.method()) && !origin_is(req.headers(), state.hub.auth_settings().origin())
-    {
-        return cross_origin();
+    let origin = state.hub.auth_settings().origin();
+    if changes_state(req.method()) && !origin_is(req.headers(), origin) {
+        return cross_origin(origin);
     }
     let hash = token_hash(cookie);
     if let Err(not_until) = state.limiter.check_key(&hash) {

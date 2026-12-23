@@ -227,6 +227,19 @@ pub async fn create_owner_with_id(
     owner_from_row(&row)
 }
 
+/// Change an owner's display name.
+///
+/// # Errors
+/// [`StoreError::NotFound`] for an unknown owner; database errors.
+pub async fn rename_owner(conn: &mut PgConnection, id: Uuid, display_name: &str) -> Result<Owner> {
+    sqlx::query("UPDATE owners SET display_name = $2 WHERE id = $1")
+        .bind(id)
+        .bind(display_name)
+        .execute(&mut *conn)
+        .await?;
+    get_owner(conn, id).await
+}
+
 /// Create a space.
 ///
 /// # Errors

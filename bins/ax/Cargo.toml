@@ -18,6 +18,7 @@ blake3.workspace = true
 clap.workspace = true
 diffy.workspace = true
 dirs.workspace = true
+regex.workspace = true
 reqwest.workspace = true
 rmcp = { workspace = true, features = ["transport-io", "client", "transport-streamable-http-client-reqwest", "reqwest"] }
 serde.workspace = true

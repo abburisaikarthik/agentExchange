@@ -14,8 +14,9 @@ ADR-0014 chose passkeys, recovery codes, short-lived session cookies, and an RFC
 - Ceremony state is kept in Postgres (`webauthn_challenges`), not in memory, so any hub process can finish a ceremony another started. Each challenge lives 5 minutes and is deleted when it is used, so it can't be replayed.
 
 ### Setup and recovery enrollment
-- First boot no longer creates an owner or prints an owner token. While no owner exists, `ax-hub serve` logs a setup token (`axs_…`): single use, 30 minutes, stored as a hash. A new token replaces any unused one, so restarting the hub is how to get a fresh one. `/setup` takes it, creates the owner and its `default` space, registers a passkey, shows 10 recovery codes once, and signs in.
-- `ax-hub owner recover` (on the hub host) prints an enrollment token of the same shape for the existing owner. `/setup` with it registers a new passkey, replaces the recovery codes, and ends every browser session. This is the server-side recovery path of ADR-0014, and how a hub upgraded from M3 gets its first passkey.
+- First boot no longer creates an owner or prints an owner token. While no owner has a passkey, `ax-hub serve` logs a setup token (`axs_…`): single use, 30 minutes, stored as a hash. A new token replaces any unused one, so restarting the hub is how to get a fresh one. `/setup` takes it, creates the owner and its `default` space, registers a passkey, shows 10 recovery codes once, and signs in.
+- **Setup stays open until an owner has a passkey** (changed 2026-12-23; before, until an owner existed). `ax-hub owner token` creates an owner without one, and `smoke-test.sh` runs it, so checking a new hub locked its operator out of `/setup`. Setup then gives that owner its first passkey and the name entered, rather than creating a second one. The token is as sensitive as before: whoever reads the server's logs in those 30 minutes can become the owner.
+- `ax-hub owner recover` (on the hub host) prints an enrollment token of the same shape for the existing owner. `/setup` with it registers a new passkey, replaces the recovery codes, and ends every browser session. This is the server-side recovery path of ADR-0014.
 - `ax-hub owner token` stays for automation and recovery; it creates the owner if there is none.
 
 ### Recovery codes
@@ -45,7 +46,7 @@ ADR-0014 chose passkeys, recovery codes, short-lived session cookies, and an RFC
 
 ## Consequences
 - The owner can lose every passkey and still sign in with a recovery code; losing those too needs host access (`ax-hub owner recover`), as ADR-0014 intended.
-- Hubs upgraded from M3 keep working with their owner tokens and add a passkey with `ax-hub owner recover`.
+- Hubs upgraded from M3 keep working with their owner tokens and get their first passkey at `/setup`, like a new hub.
 - A stolen CLI access token is useful for at most an hour; a stolen refresh token is detected on the owner's next refresh.
 - Expired challenges, sessions, and device codes are deleted lazily on the next write to their table.
 

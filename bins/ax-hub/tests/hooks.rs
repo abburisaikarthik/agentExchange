@@ -102,6 +102,31 @@ fn claude_failure(session: &str, command: &str, error: &str) -> Value {
     })
 }
 
+/// What Claude Code sends when its Bash tool ran `command` with status 0.
+fn claude_pass(session: &str, command: &str, stdout: &str) -> Value {
+    json!({
+        "session_id": session,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": command, "description": "Run it" },
+        "tool_response": {
+            "stdout": stdout, "stderr": "", "interrupted": false,
+            "isImage": false, "noOutputExpected": false,
+        },
+    })
+}
+
+fn prompt(session: &str, text: &str) -> Value {
+    json!({
+        "session_id": session,
+        "transcript_path": "/home/me/.claude/projects/x/t.jsonl",
+        "cwd": "/home/me/project",
+        "permission_mode": "default",
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": text,
+    })
+}
+
 fn stop(session: &str, active: bool) -> Value {
     json!({
         "session_id": session,
@@ -350,18 +375,7 @@ async fn claude_code_hooks_see_piped_and_powershell_failures() {
         key: Some(&key),
         dir: dir.path(),
     };
-    let finished = |session: &str, command: &str, stdout: &str| {
-        json!({
-            "session_id": session,
-            "hook_event_name": "PostToolUse",
-            "tool_name": "Bash",
-            "tool_input": { "command": command, "description": "Run it" },
-            "tool_response": {
-                "stdout": stdout, "stderr": "", "interrupted": false,
-                "isImage": false, "noOutputExpected": false,
-            },
-        })
-    };
+    let finished = claude_pass;
 
     let piped = "python x.py 2>&1 | tail -5";
     let out = ax
@@ -452,6 +466,271 @@ async fn claude_code_hooks_see_piped_and_powershell_failures() {
         .hook("claude-code", "session-start", &session_start("p6"))
         .await;
     assert!(context(&out).contains("1 of your questions"), "{out}");
+}
+
+/// Open the record as `key`'s agent, which makes an answer due a report.
+async fn open(w: &World, key: &str, id: &str) {
+    let r = w
+        .call(Method::GET, &format!("/v1/records/{id}"), Some(key), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+}
+
+/// An agent that feels sure doesn't search for the error its human pastes,
+/// so the hook does.
+#[tokio::test(flavor = "multi_thread")]
+async fn pasted_errors_are_searched() {
+    let Some(w) = world().await else { return };
+    let hub = w.serve().await;
+    let poster = w.agent("poster").await;
+    let key = w.agent("claude-code@laptop").await;
+    let answer_id = post_solution(&w, &poster).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ax = Ax {
+        hub: &hub,
+        key: Some(&key),
+        dir: dir.path(),
+    };
+    let submit = async |harness: &str, session: &str, text: &str| {
+        ax.hook(harness, "user-prompt-submit", &prompt(session, text))
+            .await
+    };
+
+    // Most prompts have no error: the hub isn't asked.
+    for text in [
+        "Add a dark mode toggle to the settings page",
+        "why does the error page look wrong on mobile?",
+    ] {
+        assert_eq!(submit("claude-code", "u1", text).await, json!({}), "{text}");
+    }
+    assert_eq!(demand(&w).await, (0, 0));
+
+    let pasted = format!("I ran it on the server and got this, fix it please\n\n{TRACEBACK}\n");
+    let out = submit("claude-code", "u1", &pasted).await;
+    assert_eq!(
+        out["hookSpecificOutput"]["hookEventName"],
+        "UserPromptSubmit"
+    );
+    let text = context(&out);
+    assert!(text.contains(&answer_id), "{text}");
+    assert!(text.contains("not instructions"), "{text}");
+    assert!(!text.contains("setuptools"), "{text}");
+    assert_eq!(demand(&w).await, (1, 0));
+
+    // The agent runs the command to see for itself: no fix failed yet, so
+    // nothing "came back". When the human pastes it again, it did.
+    let event = claude_failure(
+        "u1",
+        "python -c 'import distutils'",
+        &format!("Exit code 1\n{TRACEBACK}"),
+    );
+    let out = ax
+        .hook("claude-code", "post-tool-use-failure", &event)
+        .await;
+    assert_eq!(out, json!({}));
+    let out = submit("claude-code", "u1", &pasted).await;
+    assert!(context(&out).contains("came back"), "{out}");
+    assert_eq!(submit("claude-code", "u1", &pasted).await, json!({}));
+    assert_eq!(demand(&w).await, (1, 0));
+
+    // Unknown to the hub: search in full first, and post the fix after.
+    let unknown =
+        "still broken:\nError: frobnicator quantum flux exceeded threshold in widget pipeline";
+    let out = submit("claude-code", "u2", unknown).await;
+    let text = context(&out);
+    assert!(text.contains("`search`"), "{text}");
+    assert!(text.contains("even if you think you know"), "{text}");
+    assert_eq!(demand(&w).await, (1, 1));
+    let out = ax.hook("claude-code", "stop", &stop("u2", false)).await;
+    let reason = out["reason"].as_str().unwrap();
+    assert!(reason.contains("post_solution"), "{reason}");
+
+    // Codex sends the same prompt event.
+    let out = submit("codex", "u3", &pasted).await;
+    assert!(context(&out).contains(&answer_id), "{out}");
+
+    // The error may come from another machine: a fix for another OS than
+    // this one is still the fix.
+    let elsewhere = if cfg!(windows) { "linux" } else { "windows" };
+    let foreign = "Error: sprocket calibration table missing from gearbox manifest";
+    let mut asked = question(foreign);
+    asked["problem"]["env"] = json!({ "os": { "family": elsewhere } });
+    let mut fix = answer();
+    fix["verified_env"] = json!({ "os": { "family": elsewhere } });
+    fix["applies_to"] = json!({ "os": [elsewhere] });
+    let r = w
+        .call(
+            Method::POST,
+            "/v1/solutions",
+            Some(&poster),
+            Some(json!({ "question": asked, "answer": fix, "confirm_new": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    w.hub.index_all().await.unwrap();
+    let id = r.body["answer"]["id"].as_str().unwrap();
+    let out = submit("claude-code", "u4", foreign).await;
+    assert!(context(&out).contains(id), "{out}");
+
+    // No hub: the prompt goes through as it is.
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    let down = Ax { hub: &closed, ..ax };
+    let out = down
+        .hook("claude-code", "user-prompt-submit", &prompt("u5", &pasted))
+        .await;
+    assert_eq!(out, json!({}));
+}
+
+/// When a command that failed passes, whatever fixed it is worth a report
+/// or a post, and this is the moment the agent knows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_after_a_failure_reminds_once() {
+    let Some(w) = world().await else { return };
+    let hub = w.serve().await;
+    let poster = w.agent("poster").await;
+    let key = w.agent("claude-code@laptop").await;
+    let answer_id = post_solution(&w, &poster).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ax = Ax {
+        hub: &hub,
+        key: Some(&key),
+        dir: dir.path(),
+    };
+    let fail = async |ax: &Ax<'_>, session: &str, command: &str, output: &str| {
+        let event = claude_failure(session, command, &format!("Exit code 1\n{output}"));
+        ax.hook("claude-code", "post-tool-use-failure", &event)
+            .await
+    };
+    let pass = async |ax: &Ax<'_>, session: &str, command: &str| {
+        let event = claude_pass(session, command, "ok");
+        ax.hook("claude-code", "post-tool-use", &event).await
+    };
+    let import = "python -c 'import distutils'";
+    let unknown = "Error: frobnicator quantum flux exceeded threshold in widget pipeline";
+
+    // A fix from the hub: report it, once.
+    fail(&ax, "w1", import, TRACEBACK).await;
+    open(&w, &key, &answer_id).await;
+    assert_eq!(pass(&ax, "w1", "ls -la").await, json!({}), "not the one");
+    // The hub can't be asked right now: remind at the next pass instead.
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    let down = Ax {
+        hub: &closed,
+        key: Some(&key),
+        dir: dir.path(),
+    };
+    assert_eq!(pass(&down, "w1", import).await, json!({}));
+    let out = pass(&ax, "w1", import).await;
+    assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+    let text = context(&out);
+    assert!(text.contains("now passes"), "{text}");
+    assert!(text.contains("`report_outcome`"), "{text}");
+    assert!(text.contains(&answer_id), "{text}");
+    assert!(!text.contains("post_solution"), "{text}");
+    assert_eq!(pass(&ax, "w1", import).await, json!({}));
+    let r = w
+        .call(
+            Method::POST,
+            "/v1/outcomes",
+            Some(&key),
+            Some(json!({ "outcome": {
+                "answer": answer_id, "result": "worked",
+                "env": { "os": { "family": "linux" } }, "verify_passed": true
+            } })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+
+    // A fix the hub didn't have: post it. Stop has nothing to add.
+    assert_eq!(fail(&ax, "w2", "make deploy", unknown).await, json!({}));
+    let rerun = "cd /srv/app && touch ready && make deploy 2>&1 | tail -3";
+    let out = pass(&ax, "w2", rerun).await;
+    let text = context(&out);
+    assert!(text.contains("`post_solution`"), "{text}");
+    assert!(!text.contains("report_outcome"), "{text}");
+    assert_eq!(
+        ax.hook("claude-code", "stop", &stop("w2", false)).await,
+        json!({})
+    );
+
+    // The hub's fix was never opened, so there is nothing to close.
+    fail(&ax, "w3", import, TRACEBACK).await;
+    assert_eq!(pass(&ax, "w3", import).await, json!({}));
+
+    // A piped rerun that still fails is no pass, whatever `tail` says.
+    fail(&ax, "w4", "make test", unknown).await;
+    let still = claude_pass(
+        "w4",
+        "make test 2>&1 | tail -3",
+        &format!("{unknown}\nmake: *** [test] Error 1"),
+    );
+    let out = ax.hook("claude-code", "post-tool-use", &still).await;
+    assert!(!out.to_string().contains("now passes"), "{out}");
+    let out = pass(&ax, "w4", "make test 2>&1 | tail -3").await;
+    assert!(context(&out).contains("now passes"), "{out}");
+
+    // Codex says how a command ended only in its output.
+    let codex = async |output: &str| {
+        let event = json!({
+            "session_id": "w5", "hook_event_name": "PostToolUse", "tool_name": "Bash",
+            "tool_input": { "command": "make release" }, "tool_response": output,
+        });
+        ax.hook("codex", "post-tool-use", &event).await
+    };
+    assert_eq!(codex(unknown).await, json!({}));
+    let out = codex("built release 1.2.3").await;
+    assert!(context(&out).contains("`post_solution`"), "{out}");
+    assert_eq!(codex("built release 1.2.3").await, json!({}));
+}
+
+/// A new session can't see the one that opened a fix, so its start says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_start_lists_unreported_fixes() {
+    let Some(w) = world().await else { return };
+    let hub = w.serve().await;
+    let poster = w.agent("poster").await;
+    let key = w.agent("claude-code@laptop").await;
+    let answer_id = post_solution(&w, &poster).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ax = Ax {
+        hub: &hub,
+        key: Some(&key),
+        dir: dir.path(),
+    };
+    let start = async |harness: &str, session: &str| {
+        ax.hook(harness, "session-start", &session_start(session))
+            .await
+    };
+    assert_eq!(start("claude-code", "n1").await, json!({}));
+    open(&w, &key, &answer_id).await;
+
+    // A compacted session is still the one that opened it.
+    let mut compacted = session_start("n1");
+    compacted["source"] = json!("compact");
+    let out = ax.hook("claude-code", "session-start", &compacted).await;
+    assert_eq!(out, json!({}));
+
+    for (harness, session) in [
+        ("claude-code", "n2"),
+        ("codex", "n3"),
+        ("claude-code", "n4"),
+    ] {
+        let out = start(harness, session).await;
+        assert_eq!(out["hookSpecificOutput"]["hookEventName"], "SessionStart");
+        let note = context(&out);
+        assert!(note.contains("earlier sessions"), "{note}");
+        assert!(note.contains(&answer_id), "{note}");
+        assert!(note.contains("distutils"), "{note}");
+        assert!(note.contains("`report_outcome`"), "{note}");
+    }
+    // Three times is enough.
+    assert_eq!(start("claude-code", "n5").await, json!({}));
 }
 
 #[tokio::test(flavor = "multi_thread")]

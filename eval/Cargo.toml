@@ -17,6 +17,7 @@ ax-crypto.workspace = true
 ax-embed = { workspace = true, features = ["local"] }
 ax-schema.workspace = true
 ax-store = { workspace = true, features = ["testing"] }
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

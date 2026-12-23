@@ -49,6 +49,22 @@ After the fixes, on a 16-thread laptop with the hash embedder: full-search p95 8
 
 In CI (the `Load test` workflow on a 4-vCPU GitHub runner, with the default granite embedder, so each query is also embedded): full-search p95 82 ms (p99 157 ms) and hook p95 182 ms (p99 276 ms). That was 3,600 searches in each mode, with no errors. The hub's own `/v1/search` p95 from Prometheus was 141 ms. It covers both modes, and its value is interpolated inside the 100 to 250 ms histogram bucket, so it is coarse. Both budgets hold with room to spare.
 
+## Amendment: a relevance floor (2026-12-23)
+Something is always nearest, so a search nothing answers returned the least unrelated fixes: a Postgres error got three of them, at similarity 0.17 to 0.25 (hash embedder). An agent then spends its turn ruling them out, or worse, applies one. Results below a minimum cosine similarity are now dropped, and a search can come back empty.
+- **Exempt:** a match on the error's signature, which is evidence by itself, and a document that has no embedding yet (posted seconds ago).
+- **Lexical matches are judged too.** Error messages share words ("failed", "not", "connection"), so the lexical pass is what brought most unrelated fixes in. Its candidates that the vector pass didn't return get their similarity looked up.
+- **One floor per model** (`Embedder::relevance_floor`), because models spread similarities differently. Each is as high as recall allows on the golden set (`ax-eval --floors`):
+
+| Model | Floor | recall@5 without → with | MRR@10 without → with | Unanswerable searches that come back empty | Average results per unanswerable search |
+|---|---|---|---|---|---|
+| granite | 0.84 | 1.000 → 1.000 | 0.984 → 0.984 | 0% → 27% | 10 → 4.1 |
+| bge | 0.62 | 1.000 → 0.994 | 0.980 → 0.976 | 0% → 31% | 10 → 3.3 |
+| hash | 0.28 | 0.997 → 0.979 | 0.947 → 0.936 | 0% → 23% | 10 → 3.6 |
+
+The golden set's unanswerable queries are close to existing records on purpose, so what is left is mostly the same tool with another problem. For pairs that have nothing to do with each other, the floors sit at about the 99th percentile of similarity (granite 0.836, bge 0.627; hash 0.320, where 0.28 is above the 95th).
+
+This doesn't contradict "no threshold separates true hits from false ones" above. A floor removes what is clearly unrelated; it can't vouch for what stays, so the hook pointer's stricter gate is unchanged.
+
 ## Alternatives considered
 - **A dedicated search engine:** a second service to keep in sync.
 - **Vector-only search:** exact error strings and versions are the strongest keys, and vectors match them poorly.

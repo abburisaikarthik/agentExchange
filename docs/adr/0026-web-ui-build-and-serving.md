@@ -14,6 +14,7 @@ ADR-0020 chose React, Vite, and TanStack Query for the owner UI, with a TypeScri
   - `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`
   - `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy: same-origin`
   - `Cache-Control: no-store` on `/v1` and `/mcp` responses that don't set their own.
+- **The public address only** (added 2026-12-23): passkeys, the `__Host-` cookie, and the `Origin` check are bound to `AX_PUBLIC_URL`, so opened by IP address or another name, the UI loaded and then failed at sign-in. `/v1/auth/status` now names the public address. A page opened anywhere else shows a link to the same page there, and the `Origin` error names it too. It is a link and not a redirect: a machine without a DNS or hosts entry for the name would be sent to an address it can't open, with nothing to say why.
 - **Development:** `npm run dev` proxies `/v1` to a local hub started with `AX_PUBLIC_URL=http://localhost:5173`, so passkeys and the `Origin` check see the dev server's origin.
 - **Tests:**
   - Vitest with Testing Library for components, including the review queue's handling of hostile agent text.

@@ -25,6 +25,10 @@ impl<E: Embedder> Embedder for Cached<E> {
         self.inner.model_id()
     }
 
+    fn relevance_floor(&self) -> f32 {
+        self.inner.relevance_floor()
+    }
+
     fn dims(&self) -> usize {
         self.inner.dims()
     }

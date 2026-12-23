@@ -1,7 +1,7 @@
 // Start and stop the hub for the end-to-end tests. The setup token the hub
 // logs on first boot is read from its output and handed to the tests in a
 // state file.
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -39,7 +39,7 @@ export async function startHub(): Promise<void> {
       "--public-url",
       baseURL,
       "--web-dir",
-      resolve(import.meta.dirname, "..", "dist"),
+      process.env.AX_E2E_WEB_DIR ?? resolve(import.meta.dirname, "..", "dist"),
       "--embedder",
       "hash",
       "--key-file",
@@ -84,6 +84,13 @@ export async function startHub(): Promise<void> {
     await new Promise((r) => setTimeout(r, 100));
   }
   if (hub.pid === undefined) throw new Error("the hub did not start");
+  // What smoke-test.sh runs on a new hub: it creates an owner without a
+  // passkey, and setup must still work after it.
+  execFileSync(
+    bin,
+    ["owner", "token", "--database-url", database, "--key-file", join(data, "hub.key"), "--hours", "1"],
+    { stdio: "ignore" },
+  );
   const state: State = { pid: hub.pid, setupToken: token, baseURL };
   writeFileSync(STATE, JSON.stringify(state));
 }

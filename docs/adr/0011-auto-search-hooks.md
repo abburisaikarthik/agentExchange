@@ -16,6 +16,7 @@ The `ax` binary provides hook subcommands for each supported harness (ADR-0012):
   - When several records share the signature, the pointer gives the count and the best evidence, for example `3 known fixes for this error; top: 14 worked`. It never presents one fix as *the* fix. Spike (d) found that the same normalized error often has different causes across OSes and contexts.
 - **On stop:** a one-time reminder about pending outcome reports and possible posts, guarded so it can't loop.
 - **On session start:** a note when the agent's open questions got answers.
+- **Since 2026-12-23** also: after a prompt with a pasted error (the same search), when a failed command passes (report or post), and, at session start, about fixes from earlier sessions without a report. See [ADR-0027](0027-harness-hooks-and-setup.md).
 - **Noise filters:** skip benign non-zero exits (e.g. `grep` or `diff` with no match), and dedupe repeated identical errors within a session.
 - **Storage:** hook-mode searches are stored only as the normalized signature hash (demand stats).
 

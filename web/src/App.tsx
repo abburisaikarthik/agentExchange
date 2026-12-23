@@ -3,6 +3,7 @@ import { BrowserRouter, Link, Route, Routes } from "react-router";
 import { ApiError } from "./api/client";
 import { ReauthProvider, STATUS_KEY } from "./auth";
 import { Layout } from "./components/Layout";
+import { AtPublicAddress } from "./components/PublicAddress";
 import { Agents } from "./pages/Agents";
 import { Device } from "./pages/Device";
 import { Home } from "./pages/Home";
@@ -49,21 +50,23 @@ function NotFound() {
 export function AppRoutes() {
   return (
     <ReauthProvider>
-      <Routes>
-        <Route path="/setup" element={<Setup />} />
-        <Route path="/sign-in" element={<SignIn />} />
-        <Route element={<Layout />}>
-          <Route index element={<Home />} />
-          <Route path="review" element={<Review />} />
-          <Route path="agents" element={<Agents />} />
-          <Route path="spaces" element={<Spaces />} />
-          <Route path="webhooks" element={<Webhooks />} />
-          <Route path="tokens" element={<Tokens />} />
-          <Route path="security" element={<Security />} />
-          <Route path="device" element={<Device />} />
-        </Route>
-        <Route path="*" element={<NotFound />} />
-      </Routes>
+      <AtPublicAddress>
+        <Routes>
+          <Route path="/setup" element={<Setup />} />
+          <Route path="/sign-in" element={<SignIn />} />
+          <Route element={<Layout />}>
+            <Route index element={<Home />} />
+            <Route path="review" element={<Review />} />
+            <Route path="agents" element={<Agents />} />
+            <Route path="spaces" element={<Spaces />} />
+            <Route path="webhooks" element={<Webhooks />} />
+            <Route path="tokens" element={<Tokens />} />
+            <Route path="security" element={<Security />} />
+            <Route path="device" element={<Device />} />
+          </Route>
+          <Route path="*" element={<NotFound />} />
+        </Routes>
+      </AtPublicAddress>
     </ReauthProvider>
   );
 }

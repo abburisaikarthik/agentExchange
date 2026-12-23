@@ -317,6 +317,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Lint the scripts
         run: shellcheck -x deploy/scripts/*.sh deploy/tests/*.sh deploy/postgres/ax-*
+      - name: setup.sh on a CPU with and without AVX2
+        if: matrix.repo == 'posix'
+        run: bash deploy/tests/setup-test.sh
       - uses: docker/setup-buildx-action@v3
       - name: The hub image
         uses: docker/build-push-action@v6

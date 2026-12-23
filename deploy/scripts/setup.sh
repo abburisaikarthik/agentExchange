@@ -1,7 +1,8 @@
 #!/bin/bash
 # Guided first deploy on this server (ADR-0033; docs/runbooks/production.md).
 #
-#   1. Checks Docker and Compose.
+#   1. Checks Docker and Compose, and whether the CPU can run the embedding
+#      models (AVX2); without it the hub uses AX_EMBEDDER=hash.
 #   2. Asks for the settings (Enter keeps the default shown) and writes
 #      deploy/prod.env, unless it already exists (then it is used as is).
 #   3. Creates the secrets (deploy/scripts/init-secrets.sh) and the backup
@@ -42,6 +43,14 @@ ask() {
 	printf '%s' "${answer:-$default}"
 }
 is_ipv4() { [[ $1 =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; }
+# Whether this CPU can run the ONNX embedding models: on x86 they need AVX2,
+# and die with "Illegal instruction" without it.
+cpu_runs_models() {
+	case $(uname -m) in
+	x86_64 | amd64 | i?86) grep -qw avx2 "${AX_CPUINFO:-/proc/cpuinfo}" ;;
+	*) true ;;
+	esac
+}
 
 say "Checking Docker"
 docker info >/dev/null 2>&1 || die "docker isn't usable by this user (is it installed and running, and are you in the docker group?)"
@@ -51,6 +60,13 @@ if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 20 ]; }; then
 	die "Docker Compose $compose_version is too old; 2.20 or newer is needed"
 fi
 echo "Docker $(docker version --format '{{.Server.Version}}'), Compose $compose_version" >&2
+
+no_models=
+if ! cpu_runs_models; then
+	no_models=1
+	say "This CPU has no AVX2, which the embedding models need: the hub will use AX_EMBEDDER=hash"
+	echo "Search then matches error text and shared words, not the same problem in other words." >&2
+fi
 
 if [ -f "$AX_ENV_FILE" ]; then
 	say "Using the settings in $AX_ENV_FILE"
@@ -131,6 +147,22 @@ fi
 
 # shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$deploy_dir/scripts/lib.sh"
+
+if [ -n "$no_models" ]; then
+	case $(setting AX_EMBEDDER) in
+	hash) ;;
+	"")
+		# No models in a local build either: fetching them runs them.
+		printf '%s\n' "# This CPU has no AVX2, which the embedding models need." \
+			AX_EMBEDDER=hash AX_MODELS= >>"$AX_ENV_FILE"
+		echo "added AX_EMBEDDER=hash to $AX_ENV_FILE" >&2
+		;;
+	*) die "AX_EMBEDDER=$(setting AX_EMBEDDER) in $AX_ENV_FILE can't run on this CPU: set AX_EMBEDDER=hash and AX_MODELS= (empty) there, then run setup.sh again" ;;
+	esac
+	if [ -n "$build" ] && { ! grep -q '^AX_MODELS=' "$AX_ENV_FILE" || [ -n "$(setting AX_MODELS)" ]; }; then
+		die "building the models in can't work on this CPU: set AX_MODELS= (empty) in $AX_ENV_FILE, then run setup.sh again"
+	fi
+fi
 
 say "Secrets"
 secrets_dir=$(setting AX_SECRETS_DIR)

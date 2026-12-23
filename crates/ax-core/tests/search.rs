@@ -5,7 +5,7 @@
 use ax_api::RecordStatus;
 use ax_core::{
     Ask, AskResult, Caller, Hub, PostSolution, ReportOutcome, Review, SearchMode, SearchRequest,
-    search::Pass,
+    search::{Pass, SearchTuning},
 };
 use ax_crypto::SigningKey;
 use ax_schema::{License, RecordId};
@@ -13,7 +13,7 @@ use ax_store::{identity, identity::Visibility, testing::TestDb};
 use serde_json::{Value, json};
 
 struct World {
-    _db: TestDb,
+    db: TestDb,
     hub: Hub,
     a: Caller,
     b: Caller,
@@ -61,7 +61,7 @@ async fn world() -> Option<World> {
         b: hub.caller(b.id).await.unwrap(),
         stranger: hub.caller(s.id).await.unwrap(),
         hub,
-        _db: db,
+        db,
         owner: owner.id,
     })
 }
@@ -484,8 +484,9 @@ async fn signature_matches_count_past_the_candidate_cap() {
     assert_eq!(r.signature_matches, 23);
 }
 
-/// Humans rarely come back to say a fix worked, so the agent's next search
-/// brings up what it never closed.
+/// Humans rarely come back to say a fix worked, so the agent's next searches
+/// bring up what it never closed: one record at a time, the latest first,
+/// and each at most three times.
 #[tokio::test]
 async fn searches_bring_up_what_the_agent_left_unfinished() {
     let Some(w) = world().await else { return };
@@ -505,55 +506,73 @@ async fn searches_bring_up_what_the_agent_left_unfinished() {
             .map(|u| (u.kind.clone(), u.id.clone()))
             .collect::<Vec<_>>()
     };
+    let search = async |agent: &Caller| {
+        let r = w
+            .hub
+            .search(agent, req("an unrelated error"))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.notice.contains(ax_core::search::UNFINISHED_NOTICE),
+            !r.unfinished.is_empty(),
+            "{r:?}"
+        );
+        r
+    };
+    let nothing_due = async |agent: &Caller| {
+        let r = search(agent).await;
+        assert!(r.unfinished.is_empty(), "{r:?}");
+    };
+    let ask = async |error: &str| {
+        let ask = Ask {
+            question: question(error, None, "linux"),
+            space: None,
+            confirm_new: false,
+        };
+        match w.hub.ask(&w.b, ask).await.unwrap() {
+            AskResult::Created { record, .. } => record.id,
+            other @ AskResult::Duplicates { .. } => panic!("{other:?}"),
+        }
+    };
 
     // Nothing opened or asked yet, and authors aren't asked about their own.
     for agent in [&w.a, &w.b] {
-        let r = w.hub.search(agent, req("pg_hba.conf")).await.unwrap();
-        assert!(r.unfinished.is_empty(), "{r:?}");
-        assert!(!r.notice.contains(ax_core::search::UNFINISHED_NOTICE));
+        nothing_due(agent).await;
     }
 
     // b opens the answer, asks about something else, and the chat ends.
     w.hub.get(&w.b, &fix).await.unwrap();
-    let asked = w
-        .hub
-        .ask(
-            &w.b,
-            ax_core::Ask {
-                question: question("OSError: [Errno 28] No space left on device", None, "linux"),
-                space: None,
-                confirm_new: false,
-            },
-        )
-        .await
-        .unwrap();
-    let ax_core::AskResult::Created { record: asked, .. } = asked else {
-        panic!("{asked:?}")
-    };
-    let r = w.hub.search(&w.b, req("an unrelated error")).await.unwrap();
-    assert_eq!(
-        ids(&r),
-        [
-            ("answer".to_owned(), fix.clone()),
-            ("question".to_owned(), asked.id.clone())
-        ]
-    );
-    assert!(r.unfinished[0].title.contains("pg_hba"), "{r:?}");
-    assert!(r.unfinished[1].title.contains("No space left"), "{r:?}");
-    assert!(r.notice.contains(ax_core::search::UNFINISHED_NOTICE));
-    // Only its own, and never in the hooks' cheap mode.
-    let r = w.hub.search(&w.a, req("an unrelated error")).await.unwrap();
-    assert!(r.unfinished.is_empty(), "{r:?}");
+    let asked = ask("OSError: [Errno 28] No space left on device").await;
+    let answer_due = [("answer".to_owned(), fix.clone())];
+    let question_due = [("question".to_owned(), asked.clone())];
+    let r = search(&w.b).await;
+    assert_eq!(ids(&r), question_due);
+    assert!(r.unfinished[0].title.contains("No space left"), "{r:?}");
+    // Only its own, and the hooks' cheap mode neither asks nor counts.
+    nothing_due(&w.a).await;
     let mut hook = req("an unrelated error");
     hook.mode = SearchMode::Hook;
     let r = w.hub.search(&w.b, hook).await.unwrap();
     assert!(r.unfinished.is_empty(), "{r:?}");
+    // A human who didn't say after three searches won't.
+    for _ in 0..2 {
+        assert_eq!(ids(&search(&w.b).await), question_due);
+    }
+    for _ in 0..3 {
+        let r = search(&w.b).await;
+        assert_eq!(ids(&r), answer_due);
+        assert!(r.unfinished[0].title.contains("pg_hba"), "{r:?}");
+    }
+    nothing_due(&w.b).await;
+    // Opening the answer again starts over.
+    w.hub.get(&w.b, &fix).await.unwrap();
+    assert_eq!(ids(&search(&w.b).await), answer_due);
 
     // Reporting and answering close them.
     w.hub
         .report_outcome(
             &w.b,
-            ax_core::ReportOutcome {
+            ReportOutcome {
                 outcome: json!({
                     "answer": fix, "result": "failed",
                     "env": { "os": { "family": "linux" } }
@@ -562,16 +581,108 @@ async fn searches_bring_up_what_the_agent_left_unfinished() {
         )
         .await
         .unwrap();
+    nothing_due(&w.b).await;
+    let asked = ask("EMFILE: too many open files, watch '/srv/app'").await;
+    assert_eq!(
+        ids(&search(&w.b).await),
+        [("question".to_owned(), asked.clone())]
+    );
     w.hub
         .answer(
             &w.b,
             ax_core::PostAnswer {
-                question: asked.id,
-                answer: answer("the disk was full", "docker system prune", &["linux"]),
+                question: asked,
+                answer: answer(
+                    "the watcher ran out of descriptors",
+                    "ulimit -n 65536",
+                    &["linux"],
+                ),
             },
         )
         .await
         .unwrap();
-    let r = w.hub.search(&w.b, req("an unrelated error")).await.unwrap();
-    assert!(r.unfinished.is_empty(), "{r:?}");
+    nothing_due(&w.b).await;
+}
+
+/// Something is always nearest: a search nothing answers must come back
+/// empty, not with the least unrelated fixes.
+#[tokio::test]
+async fn unrelated_fixes_are_left_out() {
+    let Some(w) = world().await else { return };
+    let distutils = post(
+        &w,
+        "ModuleNotFoundError: No module named 'distutils'",
+        None,
+        "distutils was removed from the standard library in Python 3.12",
+        "python -m pip install -U setuptools",
+        &["any"],
+    )
+    .await;
+    post(
+        &w,
+        "Error [ERR_REQUIRE_ESM]: require() of ES Module /app/node_modules/chalk/source/index.js not supported.",
+        None,
+        "chalk 5 is ESM-only; require() can't load it",
+        "npm install chalk@4",
+        &["any"],
+    )
+    .await;
+    let disk = post(
+        &w,
+        "failed to solve: write /var/lib/docker/tmp/x: no space left on device",
+        Some("docker build fails because the disk is full"),
+        "Docker's build cache filled the disk",
+        "docker builder prune -af",
+        &["any"],
+    )
+    .await;
+    w.hub.index_all().await.unwrap();
+
+    // It shares words with the fixes ("failed", "not", "for").
+    let postgres = "psql: error: FATAL: password authentication failed for user \"app\"; \
+                    the server does not support this method";
+    let r = w.hub.search(&w.b, req(postgres)).await.unwrap();
+    assert!(r.results.is_empty(), "{r:?}");
+    assert!(r.notice.contains(ax_core::search::MISS_NOTICE), "{r:?}");
+    let everything = SearchTuning {
+        min_similarity: Some(-1.0),
+        ..SearchTuning::default()
+    };
+    let r = w
+        .hub
+        .search_tuned(&w.b, req(postgres), everything)
+        .await
+        .unwrap();
+    assert!(!r.results.is_empty(), "the floor is what left them out");
+    let r = w.hub.search(&w.b, req("docker build disk is full")).await;
+    assert_eq!(r.unwrap().results[0].id, disk);
+
+    // The same error is the same error, however little else is alike.
+    let nothing_alike = SearchTuning {
+        min_similarity: Some(1.1),
+        ..SearchTuning::default()
+    };
+    let same = "ModuleNotFoundError: No module named 'distutils'";
+    let r = w
+        .hub
+        .search_tuned(&w.b, req(same), nothing_alike)
+        .await
+        .unwrap();
+    assert_eq!(
+        r.results.iter().map(|h| &h.id).collect::<Vec<_>>(),
+        [&distutils]
+    );
+
+    // Posted seconds ago and not embedded yet: found by its words.
+    let mut conn = w.db.store().acquire().await.unwrap();
+    ax_store::sqlx::query("DELETE FROM embeddings")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let r = w
+        .hub
+        .search(&w.b, req("docker builder prune"))
+        .await
+        .unwrap();
+    assert_eq!(r.results[0].id, disk);
 }

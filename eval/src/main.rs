@@ -8,6 +8,8 @@
 //!
 //! - `--tune` grid-searches the fusion weights on half the queries and
 //!   reports the winner on the other half.
+//! - `--floors` measures relevance floors (`SearchTuning::min_similarity`),
+//!   to calibrate `Embedder::relevance_floor`.
 //! - `--gate` exits non-zero if the default tuning misses the CI bar
 //!   (recall@5 >= 0.90, MRR@10 >= 0.75).
 //!
@@ -15,7 +17,7 @@
 //!
 //! ```text
 //! ax-eval [--model granite|bge|hash] [--model-cache DIR] [--golden DIR]
-//!         [--tune] [--gate] [--out report.json] [--misses]
+//!         [--tune] [--floors] [--gate] [--out report.json] [--misses]
 //! ```
 
 mod cache;
@@ -29,11 +31,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ax_core::{Caller, Hub, SearchMode, SearchRequest, SearchTuning};
+use ax_core::{Caller, Hub, SearchHit, SearchMode, SearchRequest, SearchTuning, search::Pass};
 use ax_crypto::SigningKey;
 use ax_embed::{Embedder, HashEmbedder, LocalEmbedder, LocalModel};
 use ax_schema::License;
 use ax_store::{identity, identity::Visibility, testing::TestDb};
+use futures_util::{StreamExt as _, TryStreamExt as _};
 use serde::Serialize;
 
 use crate::{
@@ -49,15 +52,19 @@ const GATE_RECALL_AT_5: f64 = 0.90;
 const GATE_MRR: f64 = 0.75;
 /// Results fetched per query (MRR is measured at 10).
 const DEPTH: usize = 10;
+/// Searches run at once where latency isn't measured.
+const PARALLEL: usize = 8;
 
-const USAGE: &str = "usage: ax-eval [--model granite|bge|hash] [--model-cache DIR] [--golden DIR] [--tune] [--gate] [--out report.json] [--misses]";
+const USAGE: &str = "usage: ax-eval [--model granite|bge|hash] [--model-cache DIR] [--golden DIR] [--tune] [--floors] [--gate] [--out report.json] [--misses]";
 
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // independent command-line flags
 struct Args {
     model: String,
     model_cache: Option<PathBuf>,
     golden: PathBuf,
     tune: bool,
+    floors: bool,
     gate: bool,
     out: Option<PathBuf>,
     misses: bool,
@@ -69,6 +76,7 @@ fn args() -> Result<Args, BoxError> {
         model_cache: None,
         golden: PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/golden")),
         tune: false,
+        floors: false,
         gate: false,
         out: None,
         misses: false,
@@ -82,6 +90,7 @@ fn args() -> Result<Args, BoxError> {
             "--golden" => a.golden = value()?.into(),
             "--out" => a.out = Some(value()?.into()),
             "--tune" => a.tune = true,
+            "--floors" => a.floors = true,
             "--gate" => a.gate = true,
             "--misses" => a.misses = true,
             "-h" | "--help" => {
@@ -106,16 +115,16 @@ fn embedder(a: &Args) -> Result<Arc<dyn Embedder>, BoxError> {
     Ok(Arc::new(Cached::new(LocalEmbedder::load(model, &dir)?)))
 }
 
-/// Run every query once with `tuning`.
+/// Run every query once with `tuning`, `parallel` at a time.
 async fn run(
     hub: &Hub,
     caller: &Caller,
     queries: &[GoldenQuery],
     labels: &HashMap<String, String>,
     tuning: SearchTuning,
+    parallel: usize,
 ) -> Result<Vec<Outcome>, BoxError> {
-    let mut out = Vec::with_capacity(queries.len());
-    for q in queries {
+    let search = async |q: &GoldenQuery| {
         let started = Instant::now();
         let res = hub
             .search_tuned(
@@ -131,24 +140,18 @@ async fn run(
             .await?;
         let latency = started.elapsed();
         let top = res.results.first();
-        out.push(Outcome {
+        Ok::<_, BoxError>(Outcome {
             kind: q.kind.clone(),
             expect: q.expect.clone(),
-            ranked: res
-                .results
-                .iter()
-                .map(|h| {
-                    labels
-                        .get(&h.id.to_string())
-                        .cloned()
-                        .unwrap_or_else(|| "?".into())
-                })
-                .collect(),
+            ranked: res.results.iter().map(|h| label(labels, h)).collect(),
             top_similarity: top.and_then(|h| h.similarity).unwrap_or(0.0),
             latency_ms: ms(latency),
-        });
-    }
-    Ok(out)
+        })
+    };
+    futures_util::stream::iter(queries.iter().map(search))
+        .buffered(parallel)
+        .try_collect()
+        .await
 }
 
 /// The hook-pointer table: real `SearchMode::Hook` runs with no
@@ -177,33 +180,84 @@ async fn hook_table(
             hook_min_worked: min_worked,
             ..tuning
         };
-        let mut pointers = Vec::with_capacity(queries.len());
-        for q in queries {
-            let res = hub
-                .search_tuned(
-                    caller,
-                    SearchRequest {
-                        query: q.q.clone(),
-                        env: None,
-                        limit: None,
-                        mode: SearchMode::Hook,
-                    },
-                    t,
-                )
-                .await?;
-            pointers.push(metrics::Pointer {
+        let search = async |q: &GoldenQuery| {
+            let req = SearchRequest {
+                query: q.q.clone(),
+                env: None,
+                limit: None,
+                mode: SearchMode::Hook,
+            };
+            let res = hub.search_tuned(caller, req, t).await?;
+            Ok::<_, BoxError>(metrics::Pointer {
                 expect: q.expect.clone(),
-                pointer: res.results.first().map(|h| {
-                    labels
-                        .get(&h.id.to_string())
-                        .cloned()
-                        .unwrap_or_else(|| "?".into())
-                }),
-            });
-        }
+                pointer: res.results.first().map(|h| label(labels, h)),
+            })
+        };
+        let pointers: Vec<metrics::Pointer> =
+            futures_util::stream::iter(queries.iter().map(search))
+                .buffered(PARALLEL)
+                .try_collect()
+                .await?;
         rows.push(metrics::hook_row(threshold, min_worked, &pointers));
     }
     Ok(rows)
+}
+
+/// What each relevance floor costs and saves, from 0 to 0.95. The floor
+/// only drops results, so one deep search per query without a floor shows
+/// what every floor leaves.
+async fn floor_table(
+    hub: &Hub,
+    caller: &Caller,
+    queries: &[GoldenQuery],
+    labels: &HashMap<String, String>,
+    tuning: SearchTuning,
+) -> Result<Vec<metrics::FloorRow>, BoxError> {
+    let t = SearchTuning {
+        min_similarity: Some(f32::NEG_INFINITY),
+        ..tuning
+    };
+    let search = async |q: &GoldenQuery| {
+        let req = SearchRequest {
+            query: q.q.clone(),
+            env: None,
+            limit: Some(2 * DEPTH),
+            mode: SearchMode::Full,
+        };
+        let res = hub.search_tuned(caller, req, t).await?;
+        Ok::<_, BoxError>(metrics::Deep {
+            expect: q.expect.clone(),
+            hits: res
+                .results
+                .iter()
+                .map(|h| {
+                    // An error signature match has no floor.
+                    let kept = h.matched.contains(&Pass::Signature);
+                    let similarity = h.similarity.filter(|_| !kept).unwrap_or(f32::INFINITY);
+                    (label(labels, h), similarity)
+                })
+                .collect(),
+        })
+    };
+    let deep: Vec<metrics::Deep> = futures_util::stream::iter(queries.iter().map(search))
+        .buffered(PARALLEL)
+        .try_collect()
+        .await?;
+    Ok((0..48)
+        .map(|i| {
+            #[allow(clippy::cast_precision_loss)]
+            let floor = i as f32 * 0.02;
+            metrics::floor_row(floor, DEPTH, &deep)
+        })
+        .collect())
+}
+
+/// A hit's golden ID (`?` for anything outside the golden set).
+fn label(labels: &HashMap<String, String>, hit: &SearchHit) -> String {
+    labels
+        .get(&hit.id.to_string())
+        .cloned()
+        .unwrap_or_else(|| "?".into())
 }
 
 fn ms(d: Duration) -> f64 {
@@ -238,7 +292,7 @@ async fn tune(
                     w_vector: 1.0,
                     ..base
                 };
-                let outcomes = run(hub, caller, queries, labels, tuning).await?;
+                let outcomes = run(hub, caller, queries, labels, tuning, PARALLEL).await?;
                 let half = |parity| {
                     metrics::ranking(
                         outcomes
@@ -286,7 +340,7 @@ async fn tune_and_report(
     }
     let best = match tuned.first() {
         Some(t) => {
-            let outcomes = run(hub, caller, queries, labels, t.tuning).await?;
+            let outcomes = run(hub, caller, queries, labels, t.tuning, 1).await?;
             let hook = hook_table(hub, caller, queries, labels, t.tuning).await?;
             let r = metrics::report(&outcomes, hook);
             println!("best tuning, all queries:");
@@ -367,10 +421,13 @@ async fn main() -> Result<(), BoxError> {
     // Warm the query-embedding cache so latency reflects search, then
     // measure.
     let default_tuning = SearchTuning::default();
-    run(&hub, &caller, &queries, &labels, default_tuning).await?;
-    let outcomes = run(&hub, &caller, &queries, &labels, default_tuning).await?;
+    run(&hub, &caller, &queries, &labels, default_tuning, PARALLEL).await?;
+    let outcomes = run(&hub, &caller, &queries, &labels, default_tuning, 1).await?;
     let hook = hook_table(&hub, &caller, &queries, &labels, default_tuning).await?;
-    let default = metrics::report(&outcomes, hook);
+    let mut default = metrics::report(&outcomes, hook);
+    if a.floors {
+        default.floors = floor_table(&hub, &caller, &queries, &labels, default_tuning).await?;
+    }
     println!("default tuning {default_tuning:?}");
     metrics::print(&default);
     if a.misses {

@@ -132,9 +132,10 @@ pub struct SearchResponse {
     /// (one signature can have several causes), including any beyond those
     /// considered for ranking.
     pub signature_matches: u64,
-    /// The caller's own loose ends from the last 7 days: answers it opened
-    /// without reporting an outcome, and its questions that are still open.
-    /// Never in hook mode.
+    /// The caller's latest loose end from the last 7 days, usually from an
+    /// earlier chat: an answer it opened without reporting an outcome, or a
+    /// question of its own that is still open. At most one, in at most 3
+    /// searches, and never in hook mode.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unfinished: Vec<Unfinished>,
 }

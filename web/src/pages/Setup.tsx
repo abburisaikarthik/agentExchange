@@ -80,7 +80,7 @@ export function Setup() {
       <h1>{firstBoot ? "Set up this hub" : "Add a passkey with a recovery token"}</h1>
       <p>
         {firstBoot
-          ? "Enter the one-time setup token from the hub's logs (ax-hub serve prints it while no owner exists), then create a passkey."
+          ? "Enter the one-time setup token from the hub's logs (ax-hub serve prints it until an owner has a passkey), then create a passkey."
           : "Enter the enrollment token from `ax-hub owner recover`. It adds a passkey, replaces your recovery codes, and signs out every browser."}
       </p>
       {!passkeysSupported() && <p className="error">This browser does not support passkeys.</p>}

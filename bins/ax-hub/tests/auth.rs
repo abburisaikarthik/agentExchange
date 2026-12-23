@@ -161,6 +161,7 @@ async fn first_boot_setup_sessions_and_passkeys() {
     assert_eq!(r.body["setup_required"], true);
     assert_eq!(r.body["signed_in"], false);
     assert_eq!(r.body["rp_id"], RP_ID);
+    assert_eq!(r.body["public_url"], PUBLIC_URL);
 
     // A new setup token replaces the old one.
     let old = setup_token(&w).await;
@@ -193,6 +194,11 @@ async fn first_boot_setup_sessions_and_passkeys() {
         )
         .await;
     assert_problem(&r, StatusCode::FORBIDDEN, "forbidden");
+    let detail = r.body["detail"].as_str().unwrap();
+    assert!(
+        detail.contains(&format!("{PUBLIC_URL}/sign-in")),
+        "it says where signing in works: {detail}"
+    );
     elsewhere.origin = None;
     let r = elsewhere
         .call(Method::POST, "/v1/auth/login/start", None)
@@ -544,7 +550,6 @@ async fn recovery_enrollment_registers_a_passkey_for_an_existing_owner() {
     };
     // An owner from before passkeys (or one who lost them all).
     let (owner, _) = w.hub.ensure_owner("me").await.unwrap();
-    assert!(w.hub.issue_setup_token().await.unwrap().is_none());
     let mut browser = Browser::new(&w);
     let token = w.hub.issue_recovery_enrollment(owner.id).await.unwrap();
     let mut key = SoftPasskey::new();
@@ -569,6 +574,73 @@ async fn recovery_enrollment_registers_a_passkey_for_an_existing_owner() {
     // Both passkeys sign in.
     assert_eq!(stale.login(&mut key).await.status, StatusCode::OK);
     assert_eq!(stale.login(&mut key2).await.status, StatusCode::OK);
+}
+
+/// `ax-hub owner token` (smoke-test.sh runs it) creates an owner without a
+/// passkey. That must not close setup: nobody could sign in then.
+#[tokio::test]
+async fn setup_stays_open_until_an_owner_has_a_passkey() {
+    let Some(w) = first_boot(Options::default()).await else {
+        return;
+    };
+    // The token from the hub's first start, then the operator's owner.
+    let token = setup_token(&w).await;
+    let (owner, _) = w.hub.ensure_owner("operator").await.unwrap();
+    let mut browser = Browser::new(&w);
+    let r = browser.call(Method::GET, "/v1/auth/status", None).await;
+    assert_eq!(r.body["setup_required"], true);
+
+    let mut key = SoftPasskey::new();
+    let r = browser.setup(&token, &mut key).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(
+        r.body["owner"]["id"],
+        owner.id.to_string(),
+        "no second owner"
+    );
+    assert_eq!(
+        r.body["owner"]["display_name"], "Ada",
+        "the name they chose"
+    );
+    assert_eq!(key.user_handle, owner.id.as_bytes());
+    let r = browser.call(Method::GET, "/v1/owner/spaces", None).await;
+    assert_eq!(r.body.as_array().unwrap().len(), 1, "{:?}", r.body);
+    let mut again = Browser::new(&w);
+    assert_eq!(again.login(&mut key).await.status, StatusCode::OK);
+
+    // Now it is closed.
+    assert!(w.hub.issue_setup_token().await.unwrap().is_none());
+    let r = browser.call(Method::GET, "/v1/auth/status", None).await;
+    assert_eq!(r.body["setup_required"], false);
+}
+
+/// The owner a passkey was made for must be the one that gets it.
+#[tokio::test]
+async fn setup_starts_over_when_an_owner_appears_halfway() {
+    let Some(w) = first_boot(Options::default()).await else {
+        return;
+    };
+    let token = setup_token(&w).await;
+    let mut browser = Browser::new(&w);
+    let start = json!({ "token": token, "display_name": "Ada" });
+    let r = browser
+        .call(Method::POST, "/v1/auth/setup/start", Some(start))
+        .await;
+    let mut key = SoftPasskey::new();
+    let credential = key.register(&r.body["options"], PUBLIC_URL);
+    let (owner, _) = w.hub.ensure_owner("operator").await.unwrap();
+    let finish = json!({
+        "token": token, "challenge_id": r.body["challenge_id"], "credential": credential,
+    });
+    let r = browser
+        .call(Method::POST, "/v1/auth/setup/finish", Some(finish))
+        .await;
+    assert_problem(&r, StatusCode::CONFLICT, "conflict");
+    // The token wasn't spent.
+    let mut key = SoftPasskey::new();
+    let r = browser.setup(&token, &mut key).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["owner"]["id"], owner.id.to_string());
 }
 
 /// Let the next poll through without waiting out the interval.

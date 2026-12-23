@@ -90,10 +90,14 @@ class AuthStatus(TypedDict):
     3339); past it, key minting and approvals ask for the passkey again.
     """
     owner: NotRequired["OwnerInfo | None"]
+    public_url: NotRequired[str | None]
+    """The hub's public address (`https://hub.example`), the only one where
+    its pages can sign in. Older hubs don't say.
+    """
     rp_id: str
     """The hub's WebAuthn relying-party ID (its public host)."""
     setup_required: bool
-    """No owner exists yet: the setup token in the hub's logs opens
+    """No owner has a passkey yet: the setup token in the hub's logs opens
     `/setup`.
     """
     signed_in: bool
@@ -963,9 +967,10 @@ class SearchResponse(TypedDict):
     considered for ranking.
     """
     unfinished: NotRequired[list["Unfinished"]]
-    """The caller's own loose ends from the last 7 days: answers it opened
-    without reporting an outcome, and its questions that are still open.
-    Never in hook mode.
+    """The caller's latest loose end from the last 7 days, usually from an
+    earlier chat: an answer it opened without reporting an outcome, or a
+    question of its own that is still open. At most one, in at most 3
+    searches, and never in hook mode.
     """
 
 

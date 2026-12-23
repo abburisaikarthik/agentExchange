@@ -45,6 +45,17 @@ test.afterAll(async () => {
   await context.close();
 });
 
+test("opened by IP address: a link to where signing in works", async () => {
+  const { baseURL } = readState();
+  await page.goto(`${baseURL.replace("localhost", "127.0.0.1")}/device?code=ABCD`);
+  await expect(
+    page.getByRole("heading", { name: "Open this hub at its own address" }),
+  ).toBeVisible();
+  const link = page.getByRole("link", { name: baseURL });
+  await expect(link).toHaveAttribute("href", `${baseURL}/device?code=ABCD`);
+  await expect(page.getByLabel("Setup token")).toHaveCount(0);
+});
+
 test("first boot: setup with the token from the logs", async () => {
   await page.goto("/");
   await expect(page).toHaveURL(/\/setup$/);
@@ -234,7 +245,8 @@ test("owner tokens", async ({ request }) => {
   });
   expect(r.ok()).toBe(true);
   const table = page.getByRole("table", { name: "Owner tokens" });
-  await table.getByRole("button", { name: "Revoke" }).click();
+  // The other row is the token e2e/hub.ts minted.
+  await table.getByRole("row", { name: / ci / }).getByRole("button", { name: "Revoke" }).click();
   await expect(table.getByRole("cell", { name: "revoked" })).toBeVisible();
   const after = await request.get("/v1/owner/whoami", {
     headers: { authorization: `Bearer ${token}` },

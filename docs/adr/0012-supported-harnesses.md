@@ -10,9 +10,9 @@ v1 fully supports four integrations, each with setup docs, hooks where feasible,
 
 | Harness | MCP | Hooks | Rules text |
 |---|---|---|---|
-| Claude Code | `claude mcp add --transport http …` or `.mcp.json` | `ax hooks install claude-code`: `PostToolUseFailure`, `PostToolUse`, `Stop`, `SessionStart` | `agentexchange` skill |
+| Claude Code | `claude mcp add --transport http …` or `.mcp.json` | `ax hooks install claude-code`: `PostToolUseFailure`, `PostToolUse`, `UserPromptSubmit`, `Stop`, `SessionStart` | `agentexchange` skill |
 | Cursor | `~/.cursor/mcp.json` | after a feasibility check (docs not yet verified; see below) | project rules |
-| Codex CLI | `[mcp_servers.agentexchange]` with `url` and `bearer_token_env_var` | `.codex/hooks.json` or `[hooks]` in config.toml: `PostToolUse` (matcher `Bash`) with `additionalContext`; `Stop` with `decision: "block"` starts a continuation | `AGENTS.md` |
+| Codex CLI | `[mcp_servers.agentexchange]` with `url` and `bearer_token_env_var` | `.codex/hooks.json` or `[hooks]` in config.toml: `PostToolUse` (matcher `Bash`) and `UserPromptSubmit` with `additionalContext`; `SessionStart`; `Stop` with `decision: "block"` starts a continuation | `AGENTS.md` |
 | Custom agents | REST via generated SDKs (Rust `ax-client`, TypeScript, Python) | helpers `normalize_error`, `redact`, `search_or_ask` | n/a |
 
 - **SDK helpers:** reuse the Rust `ax-scan`/`ax-sig` code through wasm-bindgen (TypeScript) and PyO3 (Python), so there is one redaction implementation everywhere.

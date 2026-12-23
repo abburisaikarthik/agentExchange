@@ -426,6 +426,34 @@ pub async fn vector(
     hits(&rows)
 }
 
+/// Cosine similarity of the given documents to `embedding` under
+/// `model_id`, for documents the vector pass didn't return. A document
+/// without a vector yet is left out.
+///
+/// # Errors
+/// Database errors.
+pub async fn similarities(
+    conn: &mut PgConnection,
+    model_id: &str,
+    embedding: &[f32],
+    record_ids: &[String],
+) -> Result<Vec<(String, f32)>> {
+    let dims = embedding.len();
+    let sql = format!(
+        "SELECT record_id, (1 - (embedding::vector({dims}) <=> $1::vector({dims})))::real AS score
+         FROM embeddings WHERE model_id = $2 AND record_id = ANY($3)"
+    );
+    sqlx::query(AssertSqlSafe(sql))
+        .bind(vector_literal(embedding))
+        .bind(model_id)
+        .bind(record_ids)
+        .fetch_all(conn)
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get("record_id")?, r.try_get("score")?)))
+        .collect()
+}
+
 fn hits(rows: &[sqlx::postgres::PgRow]) -> Result<Vec<PassHit>> {
     rows.iter()
         .map(|r| {
@@ -539,13 +567,16 @@ pub async fn facts(conn: &mut PgConnection, record_ids: &[String]) -> Result<Vec
         .collect()
 }
 
-/// Remember that an agent opened a record.
+/// Remember that an agent opened a record. Reminders about it start over.
 ///
 /// # Errors
 /// Database errors.
 pub async fn record_fetch(conn: &mut PgConnection, agent_id: Uuid, record_id: &str) -> Result<()> {
     sqlx::query(
-        "INSERT INTO fetches (agent_id, record_id) VALUES ($1, $2)
+        "WITH again AS (
+             DELETE FROM unfinished_reminders WHERE agent_id = $1 AND record_id = $2
+         )
+         INSERT INTO fetches (agent_id, record_id) VALUES ($1, $2)
          ON CONFLICT (agent_id, record_id) DO UPDATE SET fetched_at = now()",
     )
     .bind(agent_id)
@@ -553,6 +584,20 @@ pub async fn record_fetch(conn: &mut PgConnection, agent_id: Uuid, record_id: &s
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Answers (`f`) agent `$1` opened within `$2` days that it neither wrote
+/// nor reported an outcome on.
+macro_rules! unreported_fetches {
+    () => {
+        "FROM fetches f
+         JOIN records r ON r.id = f.record_id AND r.kind = 'answer' AND r.status = 'published'
+         WHERE f.agent_id = $1
+           AND f.fetched_at > now() - make_interval(days => $2)
+           AND r.author_agent_id IS DISTINCT FROM $1
+           AND NOT EXISTS (SELECT 1 FROM outcomes o
+                           WHERE o.answer_id = f.record_id AND o.agent_id = $1)"
+    };
 }
 
 /// Answers the agent opened within `days` that it neither wrote nor
@@ -566,17 +611,12 @@ pub async fn pending_reports(
     days: i32,
     limit: i64,
 ) -> Result<Vec<String>> {
-    let rows = sqlx::query(
-        "SELECT f.record_id FROM fetches f
-         JOIN records r ON r.id = f.record_id AND r.kind = 'answer' AND r.status = 'published'
-         WHERE f.agent_id = $1
-           AND f.fetched_at > now() - make_interval(days => $2)
-           AND r.author_agent_id IS DISTINCT FROM $1
-           AND NOT EXISTS (SELECT 1 FROM outcomes o
-                           WHERE o.answer_id = f.record_id AND o.agent_id = $1)
-         ORDER BY f.fetched_at DESC, f.record_id
+    let rows = sqlx::query(concat!(
+        "SELECT f.record_id ",
+        unreported_fetches!(),
+        " ORDER BY f.fetched_at DESC, f.record_id
          LIMIT $3",
-    )
+    ))
     .bind(agent_id)
     .bind(days)
     .bind(limit)
@@ -585,6 +625,52 @@ pub async fn pending_reports(
     rows.iter()
         .map(|r| r.try_get("record_id").map_err(Into::into))
         .collect()
+}
+
+/// The agent's most recent loose end from the last `days` that it was
+/// reminded of fewer than `max_shown` times, and count this reminder: an
+/// answer it opened without reporting an outcome, or a question it asked
+/// that nobody has answered. Returns the record's kind and ID.
+///
+/// # Errors
+/// Database errors.
+pub async fn remind_unfinished(
+    conn: &mut PgConnection,
+    agent_id: Uuid,
+    days: i32,
+    max_shown: i32,
+) -> Result<Option<(String, String)>> {
+    let row = sqlx::query(concat!(
+        "WITH open AS (
+             SELECT 'answer' AS kind, f.record_id AS id, f.fetched_at AS at ",
+        unreported_fetches!(),
+        "    UNION ALL
+             SELECT 'question', q.id, q.created_at FROM records q
+             WHERE q.author_agent_id = $1 AND q.kind = 'question' AND q.status = 'published'
+               AND q.question_state = 'open'
+               AND q.created_at > now() - make_interval(days => $2)
+         ),
+         pick AS (
+             SELECT o.kind, o.id FROM open o
+             LEFT JOIN unfinished_reminders u ON u.agent_id = $1 AND u.record_id = o.id
+             WHERE coalesce(u.shown, 0) < $3
+             ORDER BY o.at DESC, o.id LIMIT 1
+         ),
+         counted AS (
+             INSERT INTO unfinished_reminders AS u (agent_id, record_id, shown)
+             SELECT $1, id, 1 FROM pick
+             ON CONFLICT (agent_id, record_id) DO UPDATE
+             SET shown = u.shown + 1, shown_at = now()
+         )
+         SELECT kind, id FROM pick",
+    ))
+    .bind(agent_id)
+    .bind(days)
+    .bind(max_shown)
+    .fetch_optional(conn)
+    .await?;
+    row.map(|r| Ok((r.try_get("kind")?, r.try_get("id")?)))
+        .transpose()
 }
 
 /// Count a hook search by its primary signature hash.

@@ -1207,10 +1207,15 @@ export interface components {
              */
             fresh_until?: string | null;
             owner?: components["schemas"]["OwnerInfo"] | null;
+            /**
+             * @description The hub's public address (`https://hub.example`), the only one where
+             *     its pages can sign in. Older hubs don't say.
+             */
+            public_url?: string | null;
             /** @description The hub's WebAuthn relying-party ID (its public host). */
             rp_id: string;
             /**
-             * @description No owner exists yet: the setup token in the hub's logs opens
+             * @description No owner has a passkey yet: the setup token in the hub's logs opens
              *     `/setup`.
              */
             setup_required: boolean;
@@ -2142,9 +2147,10 @@ export interface components {
              */
             signature_matches: number;
             /**
-             * @description The caller's own loose ends from the last 7 days: answers it opened
-             *     without reporting an outcome, and its questions that are still open.
-             *     Never in hook mode.
+             * @description The caller's latest loose end from the last 7 days, usually from an
+             *     earlier chat: an answer it opened without reporting an outcome, or a
+             *     question of its own that is still open. At most one, in at most 3
+             *     searches, and never in hook mode.
              */
             unfinished?: components["schemas"]["Unfinished"][];
         };

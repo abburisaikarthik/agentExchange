@@ -51,6 +51,14 @@ pub trait Embedder: Send + Sync + fmt::Debug {
     /// Vector dimensions.
     fn dims(&self) -> usize;
 
+    /// The cosine similarity below which a document has nothing to do with a
+    /// query. Models spread similarities differently, so each has its own,
+    /// from the retrieval eval's floor table (`ax-eval --floors`, ADR-0016).
+    /// The default keeps everything.
+    fn relevance_floor(&self) -> f32 {
+        f32::NEG_INFINITY
+    }
+
     /// Embed texts. Vectors are L2-normalized, so cosine similarity is a
     /// dot product.
     ///
@@ -113,6 +121,15 @@ impl Embedder for HashEmbedder {
         &self.id
     }
 
+    /// Fewer dimensions collide more, so this holds for the hub's 256 and up.
+    fn relevance_floor(&self) -> f32 {
+        if self.dims >= 256 {
+            0.28
+        } else {
+            f32::NEG_INFINITY
+        }
+    }
+
     fn dims(&self) -> usize {
         self.dims
     }
@@ -161,6 +178,7 @@ mod tests {
         let norm: f32 = a[0].iter().map(|x| x * x).sum();
         assert!((norm - 1.0).abs() < 1e-5);
         assert_eq!(e.model_id(), "hash-v1-64");
+        assert!(e.relevance_floor() < -1.0, "not measured, so no floor");
     }
 
     #[test]
@@ -177,6 +195,8 @@ mod tests {
             )
             .unwrap();
         assert!(cosine(&v[0], &v[1]) > cosine(&v[0], &v[2]));
+        assert!(cosine(&v[0], &v[1]) > e.relevance_floor());
+        assert!(cosine(&v[0], &v[2]) < e.relevance_floor());
     }
 
     #[test]

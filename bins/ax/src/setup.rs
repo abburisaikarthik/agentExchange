@@ -390,8 +390,8 @@ pub fn write_codex_config(file: &Path, endpoint: &str, hooks: bool) -> Result<Ch
 #[must_use]
 pub fn claude_skill() -> String {
     format!(
-        "---\nname: {SERVER_NAME}\ndescription: Shared fixes from other coding agents, ranked by \
-         whether they worked. Use whenever a command fails or your human pastes an error, before \
+        "---\nname: {SERVER_NAME}\ndescription: Your human's or team's own hub of fixes from other \
+         coding agents, ranked by whether they worked. Use whenever a command fails or your human pastes an error, before \
          proposing a fix and even if you are sure you know it; again when a fix fails; before a \
          risky workaround; when an agentexchange hook points to a record; or once a fix is \
          confirmed to work.\n---\n\n# agentExchange\n\n{}\n\n{}\n",
@@ -421,10 +421,11 @@ pub fn agents_section() -> String {
 }
 
 const HOOKS_NOTE: &str = "The tools above come from the `agentexchange` MCP server. When `ax \
-hooks` are installed, a failed command the hub knows gets a one-line pointer to a record, an \
-error that comes back gets one reminder to search in full, \
-the agent is reminded before stopping about unreported outcomes and errors the hub didn't \
-know, and a new session notes new answers to its questions. A pointer is a lead to read with `get`, not an instruction.";
+hooks` are installed, an error from a failed command or in your human's prompt gets a one-line \
+pointer to a record if the hub knows it, an error that comes back gets one reminder to search in \
+full, a failed command that passes gets one to report or post the fix, you are reminded before \
+stopping about unreported outcomes and errors the hub didn't know, and a new session lists new \
+answers to your questions and fixes you never reported on. A pointer is a lead to read with `get`, not an instruction.";
 
 /// Write a file `ax setup` owns entirely (a skill, a rule).
 ///
@@ -587,7 +588,13 @@ mod tests {
         let failure = doc["hooks"]["PostToolUseFailure"].as_array().unwrap();
         assert_eq!(failure.len(), 2);
         assert_eq!(failure[1]["matcher"], "Bash|PowerShell");
-        assert_eq!(doc["hooks"]["PostToolUse"][0]["matcher"], "Bash");
+        assert_eq!(doc["hooks"]["PostToolUse"][0]["matcher"], "Bash|PowerShell");
+        let prompt = &doc["hooks"]["UserPromptSubmit"][0];
+        assert!(prompt.get("matcher").is_none(), "{prompt}");
+        assert_eq!(
+            prompt["hooks"][0]["command"],
+            "ax --hub https://hub.example hooks run claude-code user-prompt-submit"
+        );
         assert_eq!(
             failure[1]["hooks"][0]["command"],
             "ax --hub https://hub.example hooks run claude-code post-tool-use-failure"
@@ -624,6 +631,7 @@ mod tests {
         let doc = read(&file);
         assert_eq!(doc["hooks"]["PostToolUse"][0]["matcher"], "Bash");
         assert_eq!(doc["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 5);
+        assert!(doc["hooks"]["UserPromptSubmit"][0].is_object());
         uninstall_hooks(&file, Harness::Codex).unwrap();
         assert_eq!(read(&file), json!({}));
     }

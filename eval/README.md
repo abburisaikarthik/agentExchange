@@ -32,6 +32,7 @@ cargo run -p ax-eval -- --gate
 Options:
 - `--model granite|bge|hash`: the embedding model. The default is `granite`. Models download into `AX_MODEL_CACHE`, or into the per-user cache if that is unset.
 - `--tune`: grid-search the fusion weights. It picks the best weights on the even-numbered queries and reports them on the odd-numbered (held-out) ones.
+- `--floors`: measure relevance floors from 0 to 0.94: what each costs in recall and how many results it leaves for queries nothing answers. `Embedder::relevance_floor` comes from this table ([ADR-0016](../docs/adr/0016-hybrid-search-postgres.md) has the numbers). A new embedding model needs its own.
 - `--misses`: list every query whose top result is wrong.
 - `--out report.json`: write the full report.
 

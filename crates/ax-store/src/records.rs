@@ -663,34 +663,6 @@ pub async fn questions_by_agent(
     rows.iter().map(record_from_row).collect()
 }
 
-/// Published questions an agent asked within `days` that nobody has
-/// answered, newest first.
-///
-/// # Errors
-/// Database errors.
-pub async fn unanswered_by_agent(
-    conn: &mut PgConnection,
-    agent_id: Uuid,
-    days: i32,
-    limit: i64,
-) -> Result<Vec<RecordRow>> {
-    let rows = sqlx::query(concat!(
-        "SELECT ",
-        record_columns!(),
-        " FROM records
-         WHERE author_agent_id = $1 AND kind = 'question' AND status = 'published'
-           AND question_state = 'open'
-           AND created_at > now() - make_interval(days => $2)
-         ORDER BY created_at DESC, id LIMIT $3"
-    ))
-    .bind(agent_id)
-    .bind(days)
-    .bind(limit)
-    .fetch_all(conn)
-    .await?;
-    rows.iter().map(record_from_row).collect()
-}
-
 /// A published open question with its demand.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenQuestion {

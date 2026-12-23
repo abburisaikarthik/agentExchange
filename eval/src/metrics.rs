@@ -69,6 +69,28 @@ pub struct HookRow {
     pub false_pointers: usize,
 }
 
+/// One query's results without a relevance floor: golden IDs, best first,
+/// each with its similarity (infinite if no floor may drop it).
+#[derive(Debug, Clone)]
+pub struct Deep {
+    pub expect: Option<String>,
+    pub hits: Vec<(String, f32)>,
+}
+
+/// One row of the relevance-floor calibration table.
+#[derive(Debug, Clone, Serialize)]
+pub struct FloorRow {
+    /// `min_similarity`.
+    pub floor: f32,
+    pub recall_at_1: f64,
+    pub recall_at_5: f64,
+    pub mrr_at_10: f64,
+    /// Negative queries that got no result at all / negative queries.
+    pub empty_negatives: f64,
+    /// Results per negative query, of at most ten.
+    pub negative_results: f64,
+}
+
 /// Everything the eval reports for one configuration.
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
@@ -78,6 +100,7 @@ pub struct Report {
     /// Share of correct top-1 hits whose similarity beats every false hit.
     pub separation: f64,
     pub hook: Vec<HookRow>,
+    pub floors: Vec<FloorRow>,
     pub latency_p50_ms: f64,
     pub latency_p95_ms: f64,
 }
@@ -152,6 +175,7 @@ pub fn report(outcomes: &[Outcome], hook: Vec<HookRow>) -> Report {
         negatives: outcomes.len() - positives,
         separation: ratio(separated, correct.len()),
         hook,
+        floors: Vec::new(),
         latency_p50_ms: percentile(&latencies, 0.5),
         latency_p95_ms: percentile(&latencies, 0.95),
     }
@@ -171,6 +195,38 @@ pub fn hook_row(threshold: Option<f32>, min_worked: i64, pointers: &[Pointer]) -
         coverage: ratio(right, positives),
         precision: ratio(right, pointed),
         false_pointers: pointed - right,
+    }
+}
+
+/// One calibration row: the first `depth` results at or above `floor`.
+pub fn floor_row(floor: f32, depth: usize, deep: &[Deep]) -> FloorRow {
+    let outcomes: Vec<Outcome> = deep
+        .iter()
+        .map(|d| Outcome {
+            kind: String::new(),
+            expect: d.expect.clone(),
+            ranked: d
+                .hits
+                .iter()
+                .filter(|(_, similarity)| *similarity >= floor)
+                .take(depth)
+                .map(|(id, _)| id.clone())
+                .collect(),
+            top_similarity: 0.0,
+            latency_ms: 0.0,
+        })
+        .collect();
+    let r = ranking(&outcomes);
+    let negatives: Vec<&Outcome> = outcomes.iter().filter(|o| o.expect.is_none()).collect();
+    let empty = negatives.iter().filter(|o| o.ranked.is_empty()).count();
+    let results = negatives.iter().map(|o| o.ranked.len()).sum();
+    FloorRow {
+        floor,
+        recall_at_1: r.recall_at_1,
+        recall_at_5: r.recall_at_5,
+        mrr_at_10: r.mrr_at_10,
+        empty_negatives: ratio(empty, negatives.len()),
+        negative_results: ratio(results, negatives.len()),
     }
 }
 
@@ -201,6 +257,21 @@ pub fn print(report: &Report) {
         println!(
             "    t={t:<6} min_worked {}  coverage {:.3}  precision {:.3}  false {}",
             h.min_worked, h.coverage, h.precision, h.false_pointers
+        );
+    }
+    if report.floors.is_empty() {
+        return;
+    }
+    println!("  relevance floor (what each min_similarity t leaves):");
+    for f in &report.floors {
+        println!(
+            "    t={:<6.2} r@1 {:.3}  r@5 {:.3}  MRR@10 {:.3}  negatives: {:.0}% empty, {:.1} results each",
+            f.floor,
+            f.recall_at_1,
+            f.recall_at_5,
+            f.mrr_at_10,
+            f.empty_negatives * 100.0,
+            f.negative_results
         );
     }
 }
@@ -261,5 +332,27 @@ mod tests {
         assert!((row.coverage - 1.0 / 3.0).abs() < 1e-9);
         assert!((row.precision - 1.0 / 3.0).abs() < 1e-9);
         assert_eq!(row.false_pointers, 2);
+    }
+
+    #[test]
+    fn floor_rows_count_what_negatives_still_get() {
+        let d = |expect: Option<&str>, hits: &[(&str, f32)]| Deep {
+            expect: expect.map(Into::into),
+            hits: hits.iter().map(|(id, s)| ((*id).to_owned(), *s)).collect(),
+        };
+        let row = floor_row(
+            0.5,
+            3,
+            &[
+                d(Some("a"), &[("x", 0.4), ("a", 0.5)]),
+                d(Some("b"), &[("b", 0.49)]),
+                d(None, &[("a", 0.6), ("b", 0.4), ("c", f32::INFINITY)]),
+                d(None, &[("a", 0.1)]),
+            ],
+        );
+        assert!((row.recall_at_1 - 0.5).abs() < 1e-9);
+        assert!((row.recall_at_5 - 0.5).abs() < 1e-9);
+        assert!((row.empty_negatives - 0.5).abs() < 1e-9);
+        assert!((row.negative_results - 1.0).abs() < 1e-9);
     }
 }

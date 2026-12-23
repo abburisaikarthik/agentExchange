@@ -12,6 +12,12 @@
 //!   one-line pointer with its evidence label, never the fix itself.
 //!   Repeats of one error in a session are searched once; the first repeat
 //!   gets a reminder to search in full, since the fix in between failed.
+//! - **When the human's prompt holds an error** (`UserPromptSubmit`): the
+//!   same search for its error lines ([`crate::pasted`]), since an agent
+//!   that feels sure of a fix doesn't search by itself. A miss says to
+//!   search in full, as hook mode answers only on strong matches.
+//! - **When a command that failed now passes:** remind once to report the
+//!   hub's fix that did it, or to post a fix the hub didn't have.
 //! - **After a Claude Code command whose exit status was lost** (`PostToolUse`
 //!   for `pytest | tail`): the same search, since the shell reported the last
 //!   command's success. A miss is not counted, as nothing says it failed.
@@ -20,11 +26,12 @@
 //!   about posting their fixes. `stop_hook_active` and the session state keep
 //!   it from looping.
 //! - **On session start:** list the agent's questions that got new answers
-//!   since the last note.
+//!   since the last note, and fixes it opened in earlier sessions without
+//!   reporting an outcome.
 //!
 //! Only the redacted error text, the declared context, and the local OS go
-//! to the hub. Session IDs, transcripts, prompts and paths stay local: the
-//! session ID only names a state file, through a hash.
+//! to the hub. Session IDs, transcripts, paths, and the rest of a prompt
+//! stay local: the session ID only names a state file, through a hash.
 
 use std::{
     collections::BTreeMap,
@@ -34,11 +41,13 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use ax_api::{RequestContext, SearchMode, SearchRequest, SearchResponse};
+use ax_api::{PendingReport, RequestContext, SearchMode, SearchRequest, SearchResponse};
 use ax_client::Client;
 use ax_schema::kinds::{Arch, Env, Os, OsFamily, Shell};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::{harvest::detect, pasted};
 
 /// Largest event read from standard input; the rest is ignored.
 pub const MAX_INPUT: usize = 4 << 20;
@@ -56,12 +65,22 @@ const STATE_TTL: Duration = Duration::from_hours(7 * 24);
 const MAX_LISTED: usize = 5;
 /// Room for one agent-written title in a note.
 const MAX_TITLE: usize = 80;
+/// Failed commands a session waits on to pass; the oldest are dropped.
+const MAX_FAILED: usize = 50;
+/// Session starts that mention the same unreported answer.
+const MAX_MENTIONS: u32 = 3;
 
 /// Said once when an error comes back in a session.
 const REPEATED: &str = "agentexchange: this error came back, so what was tried since didn't fix \
 it. Before the next attempt, call the agentexchange `search` tool with the full error text and \
 your environment, even if you think you know the fix: it also finds related errors that the \
 automatic check skips. If the failed fix came from the hub, report it as failed.";
+
+/// Said when the hub has no strong match for an error the human pasted.
+const PASTED_MISS: &str = "agentexchange: your human pasted an error, and the automatic check \
+found no exact match for it on their hub. Before you propose a fix, call the agentexchange \
+`search` tool with the full error text and the environment it came from, even if you think you \
+know the fix: it also finds related errors that the automatic check skips.";
 
 /// The harness a hook runs in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -89,13 +108,14 @@ impl Harness {
         match self {
             Self::ClaudeCode => &[
                 (Event::PostToolUseFailure, Some("Bash|PowerShell"), 5),
-                // PowerShell reports a piped program's exit code itself.
-                (Event::PostToolUse, Some("Bash"), 5),
+                (Event::PostToolUse, Some("Bash|PowerShell"), 5),
+                (Event::UserPromptSubmit, None, 5),
                 (Event::Stop, None, 10),
                 (Event::SessionStart, None, 10),
             ],
             Self::Codex => &[
                 (Event::PostToolUse, Some("Bash"), 5),
+                (Event::UserPromptSubmit, None, 5),
                 (Event::Stop, None, 10),
                 (Event::SessionStart, None, 10),
             ],
@@ -111,6 +131,8 @@ pub enum Event {
     /// A tool call finished: failed or not (Codex), or with exit status 0
     /// (Claude Code).
     PostToolUse,
+    /// The human sent a prompt.
+    UserPromptSubmit,
     /// The agent is about to stop.
     Stop,
     /// A session started or resumed.
@@ -124,6 +146,7 @@ impl Event {
         match self {
             Self::PostToolUseFailure => "PostToolUseFailure",
             Self::PostToolUse => "PostToolUse",
+            Self::UserPromptSubmit => "UserPromptSubmit",
             Self::Stop => "Stop",
             Self::SessionStart => "SessionStart",
         }
@@ -135,6 +158,7 @@ impl Event {
         match self {
             Self::PostToolUseFailure => "post-tool-use-failure",
             Self::PostToolUse => "post-tool-use",
+            Self::UserPromptSubmit => "user-prompt-submit",
             Self::Stop => "stop",
             Self::SessionStart => "session-start",
         }
@@ -181,14 +205,21 @@ pub async fn run(harness: Harness, event: Event, input: &[u8], settings: &Settin
             let failure = claude_failure(&input).filter(Failure::worth_searching);
             hook.after_command(failure, event, true).await
         }
-        (Harness::ClaudeCode, Event::PostToolUse) => {
-            hook.after_command(claude_masked(&input), event, false)
-                .await
-        }
-        (Harness::Codex, Event::PostToolUse) => {
-            let failure = codex_command(&input).filter(Failure::worth_searching);
-            hook.after_command(failure, event, true).await
-        }
+        (Harness::ClaudeCode, Event::PostToolUse) => match hook.after_pass(event).await {
+            None => {
+                hook.after_command(claude_masked(&input), event, false)
+                    .await
+            }
+            note => note,
+        },
+        (Harness::Codex, Event::PostToolUse) => match hook.after_pass(event).await {
+            None => {
+                let failure = codex_command(&input).filter(Failure::worth_searching);
+                hook.after_command(failure, event, true).await
+            }
+            note => note,
+        },
+        (_, Event::UserPromptSubmit) => hook.on_prompt(event).await,
         (_, Event::Stop) => hook.stop().await,
         (_, Event::SessionStart) => hook.session_start().await,
         _ => None,
@@ -260,11 +291,16 @@ impl Hook<'_> {
     ) -> Option<Value> {
         let failure = failure?;
         let query = query_text(&failure.output);
-        let sig = ax_sig::signature(&query);
-        // Nothing error-like: no signature to look up, nothing to record.
-        let key = sig.primary().or_else(|| sig.keys.first())?.hash.to_string();
+        let key = signature_key(&query)?;
         let state = self.state();
         let mut session: SessionState = state.as_ref().map(StateFile::load).unwrap_or_default();
+        // The error its human pasted, now seen by running the command: no
+        // fix has failed yet.
+        if let Some(missed) = session.pasted.remove(&key) {
+            session.wait_for(&failure.command, missed, missed);
+            state?.save(&session);
+            return None;
+        }
         if session.seen.contains(&key) {
             // Only a real failure says that a fix didn't work.
             if !count_miss || session.repeated.contains(&key) {
@@ -276,33 +312,111 @@ impl Hook<'_> {
             state.save(&session);
             return Some(context(event, REPEATED));
         }
-        let client = self.client(SEARCH_BUDGET)?;
-        let req = SearchRequest {
-            query,
-            env: Some(local_env(self.harness, self.input["tool_name"].as_str())),
-            limit: Some(1),
-            mode: SearchMode::Hook,
-        };
-        let found = match tokio::time::timeout(SEARCH_BUDGET, client.search(&req)).await {
-            Ok(Ok(found)) => found,
-            Ok(Err(e)) => {
-                tracing::debug!("hook search: {e}");
-                return None;
-            }
-            Err(_) => {
-                tracing::debug!("hook search took longer than {SEARCH_BUDGET:?}");
-                return None;
-            }
-        };
-        let pointer = pointer(&found);
+        let env = local_env(self.harness, self.input["tool_name"].as_str());
+        let pointer = pointer(&self.search(query, Some(env)).await?);
         session.seen.push(key);
-        if pointer.is_none() && count_miss {
+        let missed = pointer.is_none();
+        if missed && count_miss {
             session.unmatched += 1;
+        }
+        // Without an exit status, only output that says so is a failure.
+        if count_miss || pasted::mentions_failure(&failure.output) {
+            session.wait_for(&failure.command, missed, missed && count_miss);
         }
         if let Some(state) = &state {
             state.save(&session);
         }
         Some(context(event, &pointer?))
+    }
+
+    /// A hook-mode search within [`SEARCH_BUDGET`].
+    async fn search(&self, query: String, env: Option<Env>) -> Option<SearchResponse> {
+        let client = self.client(SEARCH_BUDGET)?;
+        let req = SearchRequest {
+            query,
+            env,
+            limit: Some(1),
+            mode: SearchMode::Hook,
+        };
+        match tokio::time::timeout(SEARCH_BUDGET, client.search(&req)).await {
+            Ok(Ok(found)) => Some(found),
+            Ok(Err(e)) => {
+                tracing::debug!("hook search: {e}");
+                None
+            }
+            Err(_) => {
+                tracing::debug!("hook search took longer than {SEARCH_BUDGET:?}");
+                None
+            }
+        }
+    }
+
+    /// Search for the error in the human's prompt, if it has one.
+    async fn on_prompt(&self, event: Event) -> Option<Value> {
+        let query = query_text(&pasted::error_in(self.input["prompt"].as_str()?)?);
+        let key = signature_key(&query)?;
+        let state = self.state();
+        let mut session: SessionState = state.as_ref().map(StateFile::load).unwrap_or_default();
+        if session.seen.contains(&key) {
+            if session.repeated.contains(&key) {
+                return None;
+            }
+            let state = state?;
+            session.repeated.push(key);
+            state.save(&session);
+            return Some(context(event, REPEATED));
+        }
+        // The error may come from any machine, so the local OS would only
+        // rule out the right answer.
+        let pointer = pointer(&self.search(query, None).await?);
+        session.seen.push(key.clone());
+        session.pasted.insert(key, pointer.is_none());
+        if pointer.is_none() {
+            session.unmatched += 1;
+        }
+        if let Some(state) = &state {
+            state.save(&session);
+        }
+        Some(context(event, pointer.as_deref().unwrap_or(PASTED_MISS)))
+    }
+
+    /// When a command that failed in this session now passes, remind once
+    /// to report or post what fixed it.
+    async fn after_pass(&self, event: Event) -> Option<Value> {
+        let command = passed_command(self.harness, self.input)?;
+        let state = self.state()?;
+        let mut session: SessionState = state.load();
+        let steps = step_names(&command);
+        let (fixed, open): (Vec<_>, Vec<_>) = std::mem::take(&mut session.failed)
+            .into_iter()
+            .partition(|f| steps.contains(&f.step));
+        if fixed.is_empty() {
+            return None;
+        }
+        session.failed = open;
+        // Kept for the next pass if the hub can't be asked.
+        let pending = self.pending_reports(SEARCH_BUDGET).await?;
+        // This is the reminder to post, so the one at stop has less to say.
+        let counted = fixed.iter().filter(|f| f.counted).count();
+        session.reminded_unmatched = session
+            .reminded_unmatched
+            .saturating_add(u32::try_from(counted).unwrap_or(u32::MAX))
+            .min(session.unmatched);
+        state.save(&session);
+        let note = passed_note(&pending, fixed.iter().any(|f| f.missed))?;
+        Some(context(event, &note))
+    }
+
+    /// Answers the agent opened without reporting an outcome; `None` if the
+    /// hub didn't answer within `budget`.
+    async fn pending_reports(&self, budget: Duration) -> Option<Vec<PendingReport>> {
+        let client = self.client(budget)?;
+        tokio::time::timeout(budget, client.pending_reports())
+            .await
+            .ok()?
+            .map_err(|e| tracing::debug!("pending reports: {e}"))
+            .ok()
+            .map(|p| p.reports)
     }
 
     async fn stop(&self) -> Option<Value> {
@@ -318,16 +432,11 @@ impl Hook<'_> {
         if session.reminded && missed == 0 {
             return None;
         }
-        let client = self.client(CALL_BUDGET)?;
+        self.client(CALL_BUDGET)?;
         let pending = if session.reminded {
             Vec::new()
         } else {
-            tokio::time::timeout(CALL_BUDGET, client.pending_reports())
-                .await
-                .ok()
-                .and_then(|r| r.map_err(|e| tracing::debug!("pending reports: {e}")).ok())
-                .map(|p| p.reports)
-                .unwrap_or_default()
+            self.pending_reports(CALL_BUDGET).await.unwrap_or_default()
         };
         let pending: Vec<String> = pending.iter().map(|p| p.answer.to_string()).collect();
         let reason = stop_reason(&pending, missed)?;
@@ -343,15 +452,32 @@ impl Hook<'_> {
         let client = self.client(CALL_BUDGET)?;
         let hub = self.settings.hub.as_deref()?;
         let key = self.settings.key.as_deref()?.trim();
-        let mine = tokio::time::timeout(CALL_BUDGET, client.my_questions(Some(50)))
-            .await
-            .ok()?
-            .map_err(|e| tracing::debug!("my questions: {e}"))
-            .ok()?;
+        // After compaction the session goes on: what it opened isn't left
+        // over from an earlier one.
+        let compacted = self.input["source"].as_str() == Some("compact");
+        let (mine, pending) = tokio::join!(
+            tokio::time::timeout(CALL_BUDGET, client.my_questions(Some(50))),
+            async {
+                if compacted {
+                    None
+                } else {
+                    self.pending_reports(CALL_BUDGET).await
+                }
+            }
+        );
+        let questions = match mine {
+            Ok(Ok(mine)) => mine.questions,
+            Ok(Err(e)) => {
+                tracing::debug!("my questions: {e}");
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        };
         let file = StateFile::answers(&dir, hub, key);
         let mut known: AnswersState = file.load();
+        let unreported = pending.map(|p| known.mention(p)).unwrap_or_default();
         let mut fresh = Vec::new();
-        for q in &mine.questions {
+        for q in &questions {
             let id = q.id.to_string();
             // The agent's own answer (every `post_solution` has one) is no
             // news. A hub without that count reports all answers.
@@ -363,9 +489,69 @@ impl Hook<'_> {
             known.by_others.insert(id, answers);
         }
         file.save(&known);
-        let note = answers_note(&fresh)?;
-        Some(context(Event::SessionStart, &note))
+        let notes: Vec<String> = [answers_note(&fresh), unreported_note(&unreported)]
+            .into_iter()
+            .flatten()
+            .collect();
+        (!notes.is_empty()).then(|| context(Event::SessionStart, &notes.join("\n")))
     }
+}
+
+/// The hash of the most specific error signature in `text`; `None` if it
+/// has nothing error-like.
+fn signature_key(text: &str) -> Option<String> {
+    let sig = ax_sig::signature(text);
+    let key = sig.primary().or_else(|| sig.keys.first())?;
+    Some(key.hash.to_string())
+}
+
+/// The names a session knows a command line's steps by: hashes, so state
+/// files hold no commands. Agents rerun a failed command as part of another
+/// line (`touch x && make 2>&1 | tail`), so each program it runs is a step
+/// of its own, without `cd`, output plumbing, or what is set before it.
+fn step_names(command: &str) -> Vec<String> {
+    let mut steps = Vec::new();
+    // A here-document is the program, so its whole text counts.
+    if !command.contains("<<") {
+        add_steps(command, 4, &mut steps);
+    }
+    if steps.is_empty() {
+        steps.push(detect::normalize(command));
+    }
+    steps.iter().map(|s| hash_name(&[s])).collect()
+}
+
+/// The steps of a command line, unwrapping at most `depth` shells.
+fn add_steps(command: &str, depth: usize, steps: &mut Vec<String>) {
+    for mut words in split_commands(command) {
+        strip_prefixes(&mut words);
+        if let Some(script) = wrapped_script(&words).filter(|_| depth > 0) {
+            add_steps(script, depth - 1, steps);
+            continue;
+        }
+        let mut target = false;
+        words.retain(|w| {
+            let plumbing = std::mem::take(&mut target) || is_redirection(w);
+            // `> file`: the file is the next word.
+            target = w.ends_with('>');
+            !plumbing
+        });
+        let line = joined(&words);
+        if words.is_empty()
+            || is_housekeeping(&words)
+            || program_name(&words[0]) == "tee"
+            || lookup(&line)
+        {
+            continue;
+        }
+        steps.push(line);
+    }
+}
+
+/// Whether a word redirects output: `2>&1`, `>`, `2>/dev/null`, `&>log`.
+fn is_redirection(word: &str) -> bool {
+    word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&')
+        .starts_with('>')
 }
 
 /// `additionalContext` for an event, in the shape both harnesses read.
@@ -465,6 +651,32 @@ pub fn claude_masked(input: &Value) -> Option<Failure> {
         exit_code: None,
         output,
     })
+}
+
+/// The shell command in a `PostToolUse` event that passed: its exit status
+/// says so, or it has none that can be trusted and its output mentions no
+/// failure.
+#[must_use]
+pub fn passed_command(harness: Harness, input: &Value) -> Option<String> {
+    if harness == Harness::Codex {
+        let done = codex_command(input)?;
+        let passed = match done.exit_code {
+            Some(code) => code == 0,
+            None => !pasted::mentions_failure(&done.output),
+        };
+        return passed.then_some(done.command);
+    }
+    let tool = input["tool_name"].as_str()?;
+    if !matches!(tool, "Bash" | "PowerShell") || input["tool_response"]["interrupted"] == true {
+        return None;
+    }
+    // A command still running in the background hasn't passed.
+    if input["tool_input"]["run_in_background"] == true {
+        return None;
+    }
+    let command = input["tool_input"]["command"].as_str()?;
+    let failed = claude_masked(input).is_some_and(|f| pasted::mentions_failure(&f.output));
+    (!failed).then(|| command.to_owned())
 }
 
 /// The shell command in a Codex `PostToolUse` event. Codex sends the
@@ -587,19 +799,56 @@ pub(crate) fn loses_status(command: &str) -> bool {
     commands
         .iter()
         .filter(|(words, end)| !words.is_empty() && *end != End::And)
-        .any(|(words, _)| {
-            let housekeeping = matches!(
-                program_name(&words[0]).as_str(),
-                "cd" | "pushd" | "popd" | "export" | "set" | "unset" | "mkdir" | "sleep"
-            );
-            // Rejoined with quotes, so a wrapper's script stays one word.
-            let line = words
-                .iter()
-                .map(|w| quote_word(w))
-                .collect::<Vec<_>>()
-                .join(" ");
-            !housekeeping && !lookup(&line)
-        })
+        .any(|(words, _)| !is_housekeeping(words) && !lookup(&joined(words)))
+}
+
+/// Shell housekeeping, which is not what a command line is run for.
+fn is_housekeeping(words: &[String]) -> bool {
+    words.first().is_some_and(|w| {
+        matches!(
+            program_name(w).as_str(),
+            "cd" | "pushd" | "popd" | "export" | "set" | "unset" | "mkdir" | "sleep"
+        )
+    })
+}
+
+/// Words as a command line again, quoted so a wrapper's script stays one.
+fn joined(words: &[String]) -> String {
+    let words: Vec<String> = words.iter().map(|w| quote_word(w)).collect();
+    words.join(" ")
+}
+
+/// Remove leading variable assignments and prefixes (`sudo`, `time`, `env`).
+fn strip_prefixes(words: &mut Vec<String>) {
+    while let Some(first) = words.first() {
+        let assignment = first.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        let prefix = matches!(
+            program_name(first).as_str(),
+            "sudo" | "time" | "env" | "nice" | "!"
+        );
+        if !assignment && !prefix {
+            break;
+        }
+        words.remove(0);
+    }
+}
+
+/// The script a shell wrapper runs (`bash -lc '…'`).
+fn wrapped_script(words: &[String]) -> Option<&String> {
+    let wrapper = matches!(
+        program_name(words.first()?).as_str(),
+        "bash" | "sh" | "zsh" | "dash" | "pwsh" | "powershell" | "cmd"
+    );
+    if !wrapper {
+        return None;
+    }
+    let flag = words.iter().position(|w| {
+        let w = w.to_ascii_lowercase();
+        matches!(w.as_str(), "-c" | "-lc" | "-ic" | "-command" | "/c")
+    })?;
+    words.get(flag + 1)
 }
 
 /// The words of the last simple command in a command line, with shell
@@ -609,35 +858,9 @@ pub(crate) fn last_command(command: &str) -> Option<Vec<String>> {
     let mut words = last_nonempty(split_commands(command))?;
     // Bounded: each round unwraps one wrapper.
     for _ in 0..8 {
-        while let Some(first) = words.first() {
-            let assignment = first.split_once('=').is_some_and(|(k, _)| {
-                !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            });
-            let prefix = matches!(
-                program_name(first).as_str(),
-                "sudo" | "time" | "env" | "nice" | "!"
-            );
-            if assignment || prefix {
-                words.remove(0);
-            } else {
-                break;
-            }
-        }
-        let first = words.first()?;
-        let wrapper = matches!(
-            program_name(first).as_str(),
-            "bash" | "sh" | "zsh" | "dash" | "pwsh" | "powershell" | "cmd"
-        );
-        let script = wrapper
-            .then(|| {
-                words.iter().position(|w| {
-                    let w = w.to_ascii_lowercase();
-                    matches!(w.as_str(), "-c" | "-lc" | "-ic" | "-command" | "/c")
-                })
-            })
-            .flatten()
-            .and_then(|i| words.get(i + 1));
-        match script {
+        strip_prefixes(&mut words);
+        words.first()?;
+        match wrapped_script(&words) {
             Some(script) => words = last_nonempty(split_commands(script))?,
             None => return Some(words),
         }
@@ -834,6 +1057,63 @@ pub fn pointer(found: &SearchResponse) -> Option<String> {
     Some(text)
 }
 
+/// Answers as `id ("title")`, with a pointer to the rest.
+fn listed(pending: &[PendingReport]) -> String {
+    let shown: Vec<String> = pending
+        .iter()
+        .take(MAX_LISTED)
+        .map(|p| format!("{} (\"{}\")", p.answer, inline(&p.title, MAX_TITLE)))
+        .collect();
+    format!(
+        "{}{}",
+        shown.join(", "),
+        more(pending.len(), shown.len(), "pending_reports")
+    )
+}
+
+/// The reminder when a command that failed passes. `missed`: the hub had
+/// no fix for its error. `None` when there is nothing to close.
+#[must_use]
+pub fn passed_note(pending: &[PendingReport], missed: bool) -> Option<String> {
+    let mut parts = Vec::new();
+    if !pending.is_empty() {
+        parts.push(format!(
+            "If a fix you read on the hub did it, call the agentexchange `report_outcome` tool \
+             with worked now: {}.",
+            listed(pending)
+        ));
+    }
+    if missed {
+        parts.push(
+            "The hub had no fix for that error. If yours was not obvious and would help in \
+             another project, share it now with the agentexchange `post_solution` tool, with \
+             this command as `verify`."
+                .to_owned(),
+        );
+    }
+    (!parts.is_empty()).then(|| {
+        format!(
+            "agentexchange: a command that failed earlier now passes. {}",
+            parts.join(" ")
+        )
+    })
+}
+
+/// The session-start note about answers opened in earlier sessions.
+#[must_use]
+pub fn unreported_note(pending: &[PendingReport]) -> Option<String> {
+    (!pending.is_empty()).then(|| {
+        format!(
+            "agentexchange: in earlier sessions you opened {} fix(es) from the hub and never \
+             reported whether they worked: {}. With your first reply, ask your human in one line \
+             how that went, even if it is unrelated to what they want now, then call the \
+             agentexchange `report_outcome` tool with their answer. Don't guess the result.",
+            pending.len(),
+            listed(pending)
+        )
+    })
+}
+
 /// The stop reminder, or `None` when there is nothing to say.
 #[must_use]
 pub fn stop_reason(pending: &[String], unmatched: u32) -> Option<String> {
@@ -946,16 +1226,74 @@ struct SessionState {
     /// The stop reminder was given.
     #[serde(default)]
     reminded: bool,
-    /// `unmatched` at the last stop reminder.
+    /// How many of `unmatched` the agent was reminded of.
     #[serde(default)]
     reminded_unmatched: u32,
+    /// Errors the human pasted that no command has shown yet, and whether
+    /// the hub missed them.
+    #[serde(default)]
+    pasted: BTreeMap<String, bool>,
+    /// Failed commands that haven't passed since.
+    #[serde(default)]
+    failed: Vec<FailedCommand>,
 }
 
-/// How many answers by others the agent's questions had at the last note.
+/// A command that failed with an error the hub was asked about.
+#[derive(Debug, Serialize, Deserialize)]
+struct FailedCommand {
+    /// The last of its [`step_names`]: the one it was run for.
+    step: String,
+    /// The hub had no fix.
+    missed: bool,
+    /// The miss is in `unmatched`.
+    counted: bool,
+}
+
+impl SessionState {
+    /// Remember a failed command until it passes.
+    fn wait_for(&mut self, command: &str, missed: bool, counted: bool) {
+        let Some(step) = step_names(command).pop() else {
+            return;
+        };
+        if self.failed.len() >= MAX_FAILED {
+            self.failed.remove(0);
+        }
+        self.failed.push(FailedCommand {
+            step,
+            missed,
+            counted,
+        });
+    }
+}
+
+/// What the session-start notes said before: how many answers by others the
+/// agent's questions had, and which unreported answers were mentioned.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct AnswersState {
     #[serde(default)]
     by_others: BTreeMap<String, usize>,
+    /// How many session starts mentioned an answer without a report.
+    #[serde(default)]
+    mentioned: BTreeMap<String, u32>,
+}
+
+impl AnswersState {
+    /// The unreported answers to mention now, and count it: each is
+    /// mentioned [`MAX_MENTIONS`] times. Reported ones are forgotten.
+    fn mention(&mut self, pending: Vec<PendingReport>) -> Vec<PendingReport> {
+        let mut counts = BTreeMap::new();
+        let due = pending
+            .into_iter()
+            .filter(|p| {
+                let id = p.answer.to_string();
+                let before = self.mentioned.get(&id).copied().unwrap_or(0);
+                counts.insert(id, before.saturating_add(1).min(MAX_MENTIONS));
+                before < MAX_MENTIONS
+            })
+            .collect();
+        self.mentioned = counts;
+        due
+    }
 }
 
 /// A state file, named by a hash so that session IDs and keys are not
@@ -1250,6 +1588,102 @@ mod tests {
         );
         let many: Vec<String> = (0..7).map(|i| format!("ax:{i}@h")).collect();
         assert!(stop_reason(&many, 0).unwrap().contains("and 2 more"));
+    }
+
+    #[test]
+    fn passes_are_told_from_failures() {
+        let event = |command: &str, stdout: &str| {
+            json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": command },
+                "tool_response": { "stdout": stdout, "stderr": "", "interrupted": false },
+            })
+        };
+        let passed = |input: &Value| passed_command(Harness::ClaudeCode, input).is_some();
+        // Claude Code sends this event only for exit status 0.
+        assert!(passed(&event("cargo test", "0 failed; error: in a name")));
+        // Behind a pipe the status is `tail`'s, so the output decides.
+        assert!(passed(&event(
+            "cargo test | tail",
+            "test result: ok. 0 failed"
+        )));
+        assert!(!passed(&event("cargo test | tail", "2 failed; 1 passed")));
+        let mut background = event("npm start", "");
+        background["tool_input"]["run_in_background"] = json!(true);
+        assert!(!passed(&background));
+        let mut other = event("x", "");
+        other["tool_name"] = json!("Edit");
+        assert!(!passed(&other));
+
+        let codex = |output: Value| {
+            let input = json!({ "tool_input": { "command": "make" }, "tool_response": output });
+            passed_command(Harness::Codex, &input).is_some()
+        };
+        assert!(codex(json!("Process exited with code 0\nerror: none")));
+        assert!(!codex(json!("Process exited with code 2\nbye")));
+        assert!(codex(json!("built")));
+        assert!(!codex(json!("make: *** [all] Error 1")));
+    }
+
+    #[test]
+    fn steps_are_the_same_however_they_are_rerun() {
+        let step = step_names("make deploy").pop().unwrap();
+        assert!(!step.contains("make"), "state files hold no commands");
+        for rerun in [
+            "make  deploy",
+            "cd /srv/app && make deploy 2>&1 | tail -20",
+            // The fix and the rerun in one line, as agents do.
+            "touch ready.txt && make deploy",
+            "make clean; make deploy > out.log 2>&1; echo done",
+            "make deploy 2>/dev/null | tee log | grep -v note && ls",
+            "DEBUG=1 sudo make deploy",
+            "bash -lc 'cd /srv && make deploy'",
+        ] {
+            assert!(step_names(rerun).contains(&step), "{rerun}");
+            // And the other way around.
+            if !rerun.contains("clean") && !rerun.contains("touch") {
+                assert_eq!(step_names(rerun), std::slice::from_ref(&step), "{rerun}");
+            }
+        }
+        for other in [
+            "make test",
+            "echo make deploy",
+            "make deploy-docs",
+            "grep 'make deploy' README.md",
+        ] {
+            assert!(!step_names(other).contains(&step), "{other}");
+        }
+        // Not the `echo` that said it worked.
+        assert_ne!(
+            step_names("make a && echo ok").pop(),
+            step_names("make b && echo ok").pop()
+        );
+        // Two scripts are two programs.
+        assert_ne!(
+            step_names("python - <<'E'\nimport a\nE"),
+            step_names("python - <<'E'\nimport b\nE")
+        );
+        assert_ne!(
+            step_names("python -c 'import a'"),
+            step_names("python -c 'import b'")
+        );
+    }
+
+    #[test]
+    fn a_session_waits_on_a_bounded_number_of_commands() {
+        let mut session = SessionState::default();
+        for n in 0..=MAX_FAILED {
+            session.wait_for(&format!("make t{n}"), true, true);
+        }
+        assert_eq!(session.failed.len(), MAX_FAILED);
+        assert_eq!(session.failed[0].step, step_names("make t1")[0]);
+    }
+
+    #[test]
+    fn a_pass_says_only_what_is_left_to_do() {
+        assert_eq!(passed_note(&[], false), None);
+        let note = passed_note(&[], true).unwrap();
+        assert!(note.contains("post_solution") && !note.contains("report_outcome"));
     }
 
     #[test]

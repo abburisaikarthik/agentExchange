@@ -74,6 +74,15 @@ impl LocalModel {
         }
     }
 
+    /// See [`Embedder::relevance_floor`].
+    #[must_use]
+    pub const fn relevance_floor(self) -> f32 {
+        match self {
+            Self::GraniteSmallEnglishR2 => 0.84,
+            Self::BgeBaseEnV15 => 0.62,
+        }
+    }
+
     const fn query_prefix(self) -> &'static str {
         match self {
             Self::GraniteSmallEnglishR2 => "",
@@ -133,6 +142,19 @@ impl std::fmt::Debug for LocalEmbedder {
     }
 }
 
+/// Whether this CPU runs the prebuilt ONNX Runtime. On x86 it uses AVX2
+/// without checking, and would end the process with an illegal instruction.
+fn cpu_supported() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        true
+    }
+}
+
 fn model_err(e: impl std::fmt::Display) -> EmbedError {
     EmbedError::Model(e.to_string())
 }
@@ -141,8 +163,14 @@ impl LocalEmbedder {
     /// Load `model`, downloading it into `cache_dir` if needed.
     ///
     /// # Errors
-    /// The download or model load failed.
+    /// The CPU can't run it, or the download or model load failed.
     pub fn load(model: LocalModel, cache_dir: &Path) -> Result<Self, EmbedError> {
+        if !cpu_supported() {
+            return Err(model_err(
+                "this CPU has no AVX2, which the ONNX models need; use the hashing embedder \
+                 (AX_EMBEDDER=hash)",
+            ));
+        }
         let source = model.source();
         let api =
             hf_hub::api::sync::ApiBuilder::from_cache(hf_hub::Cache::new(cache_dir.to_path_buf()))
@@ -202,6 +230,10 @@ impl Embedder for LocalEmbedder {
         self.model.dims()
     }
 
+    fn relevance_floor(&self) -> f32 {
+        self.model.relevance_floor()
+    }
+
     fn embed(&self, texts: &[&str], role: Role) -> Result<Vec<Vec<f32>>, EmbedError> {
         let prefix = match role {
             Role::Query => self.model.query_prefix(),
@@ -250,5 +282,7 @@ mod tests {
             .unwrap();
         assert_eq!(q[0].len(), 384);
         assert!(cosine(&q[0], &docs[0]) > cosine(&q[0], &docs[1]));
+        assert!(cosine(&q[0], &docs[0]) > e.relevance_floor());
+        assert!(cosine(&q[0], &docs[1]) < e.relevance_floor());
     }
 }

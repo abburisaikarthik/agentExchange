@@ -37,9 +37,10 @@ fn same_origin(hub: &Hub, headers: &HeaderMap) -> ApiResult<()> {
     if origin_is(headers, hub.auth_settings().origin()) {
         Ok(())
     } else {
-        Err(Problem::forbidden(
-            "sign-in requests must come from the hub's own pages (Origin)",
-        ))
+        Err(Problem::forbidden(&format!(
+            "signing in works only at the hub's own address: open {}",
+            hub.auth_settings().page("/sign-in")
+        )))
     }
 }
 
@@ -105,6 +106,7 @@ pub async fn status(
         }),
         fresh_until: owner.and_then(|o| hub.fresh_until(o)),
         rp_id: hub.auth_settings().rp_id().to_owned(),
+        public_url: Some(hub.auth_settings().origin().to_owned()),
     }))
 }
 

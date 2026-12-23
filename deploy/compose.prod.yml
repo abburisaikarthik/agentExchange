@@ -145,6 +145,10 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
+      args:
+        # The embedding models to build in; set but empty for none (a CPU
+        # without AVX2 can't run them, not even to fetch them).
+        AX_MODELS: ${AX_MODELS-granite bge}
     restart: unless-stopped
     environment:
       # A role that owns nothing and can't rewrite signed history; the

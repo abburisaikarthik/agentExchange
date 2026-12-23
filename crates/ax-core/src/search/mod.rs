@@ -52,17 +52,20 @@ pub const MISS_NOTICE: &str = "No record on the hub has this exact error. If not
      solve it yourself; once a check you or your human ran confirms a fix that wasn't obvious, \
      share it with post_solution.";
 
-/// Added to the notice when the response lists `unfinished` records. Humans
-/// rarely come back to say a fix worked, so the next search asks.
-pub const UNFINISHED_NOTICE: &str = "unfinished lists answers you opened without reporting an \
-     outcome and questions of yours still open. If your human would know, ask in one line how each \
-     went, then call report_outcome for an answer you applied, or answer for a question that got \
-     solved. Don't guess, and skip what you never applied.";
+/// Added to the notice when the response lists an `unfinished` record.
+/// Humans rarely come back to say a fix worked, so the next search asks. It
+/// says where the record comes from: an agent in a new chat took it for
+/// somebody else's, unrelated to its task, and skipped it.
+pub const UNFINISHED_NOTICE: &str = "unfinished is a fix or question left open earlier, usually in \
+     another chat you can't see, so it won't match what you are doing now. Ask your human anyway, \
+     in one line at the end of your reply: did it work? Then call report_outcome for an answer \
+     they tried, or answer for a question that got solved. Don't guess the result.";
 
 /// How far back `unfinished` and `pending_reports` look.
 const UNFINISHED_DAYS: i32 = 7;
-/// Most answers, and most questions, in `unfinished`.
-const MAX_UNFINISHED: i64 = 3;
+/// Most searches that bring up the same `unfinished` record. A human who
+/// didn't answer by then won't.
+const MAX_REMINDERS: i32 = 3;
 
 /// Fusion and ranking parameters. Defaults come from the retrieval eval
 /// (`eval/`); re-tune whenever the embedding model changes.
@@ -86,6 +89,9 @@ pub struct SearchTuning {
     /// Minimum `worked` reports for a non-exact hook pointer, weighted
     /// (a report imported from a peer counts its trust, ADR-0028).
     pub hook_min_worked: i64,
+    /// Minimum cosine similarity for a result whose error signature doesn't
+    /// match; the embedding model's own floor if absent.
+    pub min_similarity: Option<f32>,
 }
 
 impl Default for SearchTuning {
@@ -99,6 +105,7 @@ impl Default for SearchTuning {
             rerank_depth: 40,
             hook_similarity: 0.9,
             hook_min_worked: 3,
+            min_similarity: None,
         }
     }
 }
@@ -494,16 +501,29 @@ impl Hub {
             .pop()
     }
 
-    /// Hybrid search over the caller's readable spaces.
+    /// Hybrid search over the caller's readable spaces. A full search also
+    /// brings up something the agent left `unfinished`.
     ///
     /// # Errors
     /// [`CoreError::BadRequest`] for an empty query; storage errors.
     pub async fn search(&self, caller: &Caller, req: SearchRequest) -> Result<SearchResponse> {
-        self.search_tuned(caller, req, self.tuning).await
+        let mode = req.mode;
+        let mut found = self.search_tuned(caller, req, self.tuning).await?;
+        if mode == SearchMode::Full {
+            let mut tx = self.store.begin().await?;
+            let left = unfinished(&mut tx, caller).await?;
+            tx.commit().await?;
+            if let Some(left) = left {
+                found.notice = format!("{} {UNFINISHED_NOTICE}", found.notice);
+                found.unfinished.push(left);
+            }
+        }
+        Ok(found)
     }
 
-    /// [`Hub::search`] with explicit tuning, so the retrieval eval can try
-    /// weights without rebuilding the hub.
+    /// The results of [`Hub::search`] with explicit tuning, for the
+    /// retrieval eval and the hub's own searches. It doesn't bring up
+    /// `unfinished` records, which would use up a reminder nobody reads.
     ///
     /// # Errors
     /// As [`Hub::search`].
@@ -587,6 +607,33 @@ impl Hub {
         add(&lexical, Pass::Lexical, t.w_lexical, &|i, _| i);
         add(&vector, Pass::Vector, t.w_vector, &|i, _| i);
 
+        // Something is always nearest, and any error shares words with
+        // another: without a floor, a search nothing answers returns
+        // unrelated fixes.
+        if let Some(e) = &embedding {
+            let unknown: Vec<String> = cands
+                .iter()
+                .filter(|(_, c)| c.similarity.is_none())
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !unknown.is_empty() {
+                let model = self.embedder.model_id();
+                for (id, s) in search::similarities(&mut tx, model, e, &unknown).await? {
+                    if let Some(c) = cands.get_mut(&id) {
+                        c.similarity = Some(s);
+                    }
+                }
+            }
+            let floor = t
+                .min_similarity
+                .unwrap_or_else(|| self.embedder.relevance_floor());
+            // A document that isn't embedded yet (posted seconds ago) can't
+            // be judged, so it stays.
+            cands.retain(|_, c| {
+                c.passes.contains(&Pass::Signature) || c.similarity.is_none_or(|s| s >= floor)
+            });
+        }
+
         let mut ranked: Vec<(String, Candidate)> = cands.into_iter().collect();
         ranked.sort_by(|a, b| b.1.fused.total_cmp(&a.1.fused).then_with(|| a.0.cmp(&b.0)));
         ranked.truncate(t.rerank_depth);
@@ -641,23 +688,16 @@ impl Hub {
         for (score, id, c, f) in scored {
             results.push(self.hit(&mut tx, &id, c, f, score).await?);
         }
-        let unfinished = match req.mode {
-            SearchMode::Full => unfinished(&mut tx, caller).await?,
-            SearchMode::Hook => Vec::new(),
-        };
         tx.commit().await?;
         let mut notice = UNTRUSTED_NOTICE.to_owned();
         if signature_matches == 0 {
             notice = format!("{notice} {MISS_NOTICE}");
         }
-        if !unfinished.is_empty() {
-            notice = format!("{notice} {UNFINISHED_NOTICE}");
-        }
         Ok(SearchResponse {
             notice,
             results,
             signature_matches,
-            unfinished,
+            unfinished: Vec::new(),
         })
     }
 
@@ -835,27 +875,23 @@ async fn unreported(
     Ok(out)
 }
 
-/// The caller's unreported answers, then its unanswered questions.
-async fn unfinished(conn: &mut PgConnection, caller: &Caller) -> Result<Vec<Unfinished>> {
-    let mut out: Vec<Unfinished> = unreported(conn, caller, MAX_UNFINISHED)
-        .await?
-        .into_iter()
-        .map(|p| Unfinished {
-            kind: "answer".into(),
-            id: p.answer,
-            title: p.title,
-        })
-        .collect();
-    let open = records::unanswered_by_agent(conn, caller.agent.id, UNFINISHED_DAYS, MAX_UNFINISHED)
-        .await?;
-    for q in open {
-        out.push(Unfinished {
-            kind: "question".into(),
-            title: title(&body_of(&records::head(conn, &q.id).await?.envelope)),
-            id: q.id,
-        });
-    }
-    Ok(out)
+/// The caller's latest loose end, unless it was brought up often enough.
+async fn unfinished(conn: &mut PgConnection, caller: &Caller) -> Result<Option<Unfinished>> {
+    let found =
+        search::remind_unfinished(conn, caller.agent.id, UNFINISHED_DAYS, MAX_REMINDERS).await?;
+    let Some((kind, id)) = found else {
+        return Ok(None);
+    };
+    let id: RecordId = id
+        .parse()
+        .map_err(|e: ax_schema::IdError| CoreError::Internal(e.to_string()))?;
+    let question = records::get(conn, &id).await?.parent_id;
+    let head = records::head(conn, question.as_ref().unwrap_or(&id)).await?;
+    Ok(Some(Unfinished {
+        kind,
+        id,
+        title: title(&body_of(&head.envelope)),
+    }))
 }
 
 /// The query and environment used to find similar records on `ask`. The

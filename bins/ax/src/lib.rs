@@ -16,6 +16,7 @@ pub mod hooks;
 pub mod ingest;
 pub mod mcp;
 pub mod output;
+pub mod pasted;
 pub mod setup;
 
 pub use cli::Cli;
